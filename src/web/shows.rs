@@ -4,7 +4,8 @@ use crate::models::{Episode, Show};
 use crate::services::shows as show_service;
 use crate::state::AppState;
 use crate::web::csrf::{self, CsrfToken};
-use crate::web::library::{LibraryRow, Pagination};
+use crate::web::library::LibraryRow;
+use crate::web::pagination::Pagination;
 use askama::Template;
 use axum::body::{Body, Bytes};
 use axum::extract::{Multipart, Path, Query, State};
@@ -231,7 +232,7 @@ pub async fn detail(
         })
         .collect();
     let episode_count = rows.len();
-    let pagination = Pagination::single(episode_count as i64);
+    let pagination = Pagination::single(episode_count as i64, "tập");
     let feed_url = state
         .effective_public_base_url()?
         .map(|url| {

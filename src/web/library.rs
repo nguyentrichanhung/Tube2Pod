@@ -4,6 +4,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{status, Episode, Show};
 use crate::state::AppState;
 use crate::web::csrf::{self, CsrfToken};
+use crate::web::pagination::{total_pages, Pagination};
 use crate::web::shows::purge_episode_files;
 use askama::Template;
 use axum::body::Bytes;
@@ -22,58 +23,6 @@ const STATUSES: [&str; 6] = [
     status::CANCELLED,
 ];
 const PAGE_SIZE: i64 = 50;
-
-#[derive(Debug, Clone)]
-pub struct Pagination {
-    pub page: i64,
-    pub total_pages: i64,
-    pub total: i64,
-    start: i64,
-    end: i64,
-    pub prev_url: Option<String>,
-    pub next_url: Option<String>,
-    pub show_total: bool,
-}
-
-impl Pagination {
-    pub fn single(total: i64) -> Self {
-        Self {
-            page: 1,
-            total_pages: 1,
-            total,
-            start: if total == 0 { 0 } else { 1 },
-            end: total,
-            prev_url: None,
-            next_url: None,
-            show_total: false,
-        }
-    }
-
-    fn new(query: &LibraryQuery, total: i64, page: i64) -> Self {
-        let total_pages = total_pages(total);
-        let offset = page.saturating_sub(1).saturating_mul(PAGE_SIZE);
-        let start = if total == 0 { 0 } else { offset + 1 };
-        let end = (offset + PAGE_SIZE).min(total);
-        Self {
-            page,
-            total_pages,
-            total,
-            start,
-            end,
-            prev_url: (page > 1).then(|| page_url(query, page - 1)),
-            next_url: (page < total_pages).then(|| page_url(query, page + 1)),
-            show_total: true,
-        }
-    }
-
-    pub fn label(&self) -> String {
-        if self.total == 0 {
-            "0 tập".into()
-        } else {
-            format!("{}–{} / {} tập", self.start, self.end, self.total)
-        }
-    }
-}
 
 fn empty_as_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -132,10 +81,6 @@ impl LibraryQuery {
             offset: Some(page.saturating_sub(1).saturating_mul(PAGE_SIZE)),
         }
     }
-}
-
-fn total_pages(total: i64) -> i64 {
-    ((total + PAGE_SIZE - 1) / PAGE_SIZE).max(1)
 }
 
 fn page_url(query: &LibraryQuery, page: i64) -> String {
@@ -232,7 +177,7 @@ pub async fn index(
     let filter = query.filter();
     let selected_status = filter.status.clone().unwrap_or_default();
     let (rows, shows, total, page) = load_rows(&state, &query).await?;
-    let pagination = Pagination::new(&query, total, page);
+    let pagination = Pagination::new(total, page, PAGE_SIZE, "tập", |p| page_url(&query, p));
     let bulk_message = query.deleted.map(|deleted| {
         let skipped = query.skipped.unwrap_or(0);
         if skipped > 0 {
@@ -262,7 +207,7 @@ pub async fn rows(
     Query(query): Query<LibraryQuery>,
 ) -> AppResult<impl IntoResponse> {
     let (rows, _, total, page) = load_rows(&state, &query).await?;
-    let pagination = Pagination::new(&query, total, page);
+    let pagination = Pagination::new(total, page, PAGE_SIZE, "tập", |p| page_url(&query, p));
     Ok(Html(
         RowsTemplate {
             rows,
@@ -380,7 +325,7 @@ async fn load_rows(
     query: &LibraryQuery,
 ) -> AppResult<(Vec<LibraryRow>, Vec<Show>, i64, i64)> {
     let total = episodes::count(&state.pool, &query.filter_at(1)).await?;
-    let page = query.page().min(total_pages(total));
+    let page = query.page().min(total_pages(total, PAGE_SIZE));
     let episodes = episodes::list(&state.pool, &query.filter_at(page)).await?;
     let shows = shows::list(&state.pool).await?;
     Ok((build_rows(episodes, &shows), shows, total, page))
