@@ -5,7 +5,7 @@
 <table>
   <thead><tr>
     {% if selectable %}<th class="select-col"><input type="checkbox" id="select-all" aria-label="Chọn tất cả tập có thể xoá"></th>{% endif %}
-    <th>Tập</th><th>Show</th><th>Trạng thái</th><th>Thời lượng</th><th>Tạo lúc</th>
+    <th>Tập</th>{% if show_column %}<th>Show</th>{% endif %}<th>Trạng thái</th><th>Thời lượng</th><th>Tạo lúc</th>
   </tr></thead>
   <tbody>
   {% for row in rows %}
@@ -18,12 +18,12 @@
       </td>
       {% endif %}
       <td><div class="library-title"><object data="/shows/{{ row.episode.show_id }}/cover" type="image/jpeg" aria-hidden="true"><span class="cover-fallback">♫</span></object><a href="/episodes/{{ row.episode.uuid }}">{{ row.episode.source_title }}</a></div></td>
-      <td>{{ row.show_title }}</td>
+      {% if show_column %}<td>{{ row.show_title }}</td>{% endif %}
       <td>
         <span class="badge{% if row.episode.status == "published" || row.episode.status == "ready" %} badge-ok{% else if row.episode.status == "failed" %} badge-err{% endif %}">{{ row.episode.status_label() }}</span>
-        <div class="progress" role="progressbar" aria-label="Tiến trình {{ row.episode.source_title }}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ row.episode.progress_percent() }}">
-          <div class="progress-bar{% if row.episode.status == "failed" || row.episode.status == "cancelled" %} err{% else if row.episode.status == "published" || row.episode.status == "ready" %} ok{% endif %}" style="width:{{ row.episode.progress_percent() }}%"></div>
-        </div>
+        {% if row.episode.status == "queued" || row.episode.status == "running" %}
+        <progress class="progress progress-native" max="100" value="{{ row.episode.progress_percent() }}" aria-label="Tiến trình {{ row.episode.source_title }}"></progress>
+        {% endif %}
         {% if row.episode.error_label().is_some() %}<div class="error">{{ row.episode.error_label().unwrap() }}</div>{% endif %}
       </td>
       <td>{% if let Some(seconds) = row.episode.audio_duration_s %}{{ seconds / 60 }} phút {{ seconds % 60 }} giây{% else %}—{% endif %}</td>

@@ -131,12 +131,29 @@ pub async fn count(pool: &SqlitePool, filter: &EpisodeFilter) -> AppResult<i64> 
     Ok(total)
 }
 
-pub async fn list_for_show(pool: &SqlitePool, show_id: i64, limit: i64) -> AppResult<Vec<Episode>> {
+pub async fn list_for_show_page(
+    pool: &SqlitePool,
+    show_id: i64,
+    limit: i64,
+    offset: i64,
+) -> AppResult<Vec<Episode>> {
     list(
         pool,
         &EpisodeFilter {
             show_id: Some(show_id),
             limit: Some(limit),
+            offset: Some(offset),
+            ..EpisodeFilter::default()
+        },
+    )
+    .await
+}
+
+pub async fn count_for_show(pool: &SqlitePool, show_id: i64) -> AppResult<i64> {
+    count(
+        pool,
+        &EpisodeFilter {
+            show_id: Some(show_id),
             ..EpisodeFilter::default()
         },
     )

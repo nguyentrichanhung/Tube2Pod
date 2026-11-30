@@ -4,7 +4,8 @@ use crate::models::{Episode, Show};
 use crate::services::shows as show_service;
 use crate::state::AppState;
 use crate::web::csrf::{self, CsrfToken};
-use crate::web::library::{LibraryRow, Pagination};
+use crate::web::library::LibraryRow;
+use crate::web::pagination::Pagination;
 use askama::Template;
 use axum::body::{Body, Bytes};
 use axum::extract::{Multipart, Path, Query, State};
@@ -70,11 +71,23 @@ pub fn card_initial(title: &str) -> String {
         .unwrap_or_else(|| "?".into())
 }
 
+const SHOW_PAGE_SIZE: i64 = 12;
+
+#[derive(Debug, Clone)]
+pub struct ShowCounts {
+    pub total: i64,
+    pub feed_on: i64,
+    pub feed_off: i64,
+}
+
 #[derive(Template)]
 #[template(path = "shows.html")]
 pub struct ShowsTemplate {
     csrf: String,
     cards: Vec<ShowCard>,
+    query: ShowsQuery,
+    counts: ShowCounts,
+    pagination: Pagination,
 }
 
 impl ShowsTemplate {
@@ -96,6 +109,7 @@ pub struct ShowDetailTemplate {
     feed_url: String,
     cover_url: String,
     selectable: bool,
+    show_column: bool,
     pagination: Pagination,
 }
 
@@ -142,15 +156,109 @@ pub struct FeedToggleForm {
 #[derive(Debug, Deserialize)]
 pub struct TabQuery {
     pub tab: Option<String>,
+    pub page: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ShowsQuery {
+    pub q: Option<String>,
+    pub filter: Option<String>,
+    pub sort: Option<String>,
+    pub page: Option<i64>,
+}
+
+impl ShowsQuery {
+    fn page(&self) -> i64 {
+        self.page.unwrap_or(1).max(1)
+    }
+
+    fn search(&self) -> Option<&str> {
+        self.q.as_deref().map(str::trim).filter(|v| !v.is_empty())
+    }
+
+    fn feed(&self) -> Option<bool> {
+        match self.filter.as_deref() {
+            Some("feed_on") => Some(true),
+            Some("feed_off") => Some(false),
+            _ => None,
+        }
+    }
+
+    fn newest_first(&self) -> bool {
+        self.sort.as_deref() != Some("title")
+    }
+
+    fn is_filter(&self, filter: &str) -> bool {
+        match filter {
+            "feed_on" => self.filter.as_deref() == Some("feed_on"),
+            "feed_off" => self.filter.as_deref() == Some("feed_off"),
+            _ => self.feed().is_none(),
+        }
+    }
+
+    fn url_for(&self, page: i64) -> String {
+        self.url(page, self.filter.as_deref().unwrap_or("all"), self.sort_value())
+    }
+
+    fn filter_url(&self, filter: &str) -> String {
+        self.url(1, filter, self.sort_value())
+    }
+
+    fn sort_value(&self) -> &str {
+        if self.newest_first() {
+            "newest"
+        } else {
+            "title"
+        }
+    }
+
+    fn url(&self, page: i64, filter: &str, sort: &str) -> String {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        if let Some(value) = self.search() {
+            serializer.append_pair("q", value);
+        }
+        if filter != "all" {
+            serializer.append_pair("filter", filter);
+        }
+        if sort != "newest" {
+            serializer.append_pair("sort", sort);
+        }
+        if page > 1 {
+            serializer.append_pair("page", &page.to_string());
+        }
+        let params = serializer.finish();
+        if params.is_empty() {
+            "/shows".into()
+        } else {
+            format!("/shows?{params}")
+        }
+    }
 }
 
 pub async fn index(
     State(state): State<AppState>,
     Extension(token): Extension<CsrfToken>,
+    Query(query): Query<ShowsQuery>,
 ) -> AppResult<Html<String>> {
-    let shows = shows::list(&state.pool).await?;
+    let search = query.search().map(str::to_string);
+    let feed = query.feed();
+    let total_matching = shows::count_matching(&state.pool, search.as_deref(), feed).await?;
+    let pagination = Pagination::new(total_matching, query.page(), SHOW_PAGE_SIZE, "show", |p| {
+        query.url_for(p)
+    });
+    let page_shows = shows::list_page(
+        &state.pool,
+        &shows::ShowPageQuery {
+            search,
+            feed,
+            newest_first: query.newest_first(),
+            limit: SHOW_PAGE_SIZE,
+            offset: (pagination.page - 1) * SHOW_PAGE_SIZE,
+        },
+    )
+    .await?;
     let mut cards = Vec::new();
-    for show in shows {
+    for show in page_shows {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM episodes WHERE show_id = ?1")
             .bind(show.id)
             .fetch_one(&state.pool)
@@ -175,10 +283,18 @@ pub async fn index(
             initial,
         });
     }
+    let (feed_on, feed_off) = shows::feed_counts(&state.pool).await?;
     Ok(Html(
         ShowsTemplate {
             csrf: token.0,
             cards,
+            counts: ShowCounts {
+                total: feed_on + feed_off,
+                feed_on,
+                feed_off,
+            },
+            query,
+            pagination,
         }
         .render()?,
     ))
@@ -222,7 +338,17 @@ pub async fn detail(
         Some("feed") => "feed",
         _ => "episodes",
     };
-    let episodes = episodes::list_for_show(&state.pool, id, 200).await?;
+    let total = episodes::count_for_show(&state.pool, id).await?;
+    let pagination = Pagination::new(total, query.page.unwrap_or(1), 25, "tập", |page| {
+        format!("/shows/{id}?tab=episodes&page={page}")
+    });
+    let episodes = episodes::list_for_show_page(
+        &state.pool,
+        id,
+        25,
+        (pagination.page - 1) * 25,
+    )
+    .await?;
     let rows: Vec<LibraryRow> = episodes
         .into_iter()
         .map(|episode| LibraryRow {
@@ -230,8 +356,7 @@ pub async fn detail(
             show_title: show.title.clone(),
         })
         .collect();
-    let episode_count = rows.len();
-    let pagination = Pagination::single(episode_count as i64);
+    let episode_count = total as usize;
     let feed_url = state
         .effective_public_base_url()?
         .map(|url| {
@@ -257,6 +382,7 @@ pub async fn detail(
             feed_url,
             cover_url,
             selectable: false,
+            show_column: false,
             pagination,
         }
         .render()?,
@@ -1445,7 +1571,7 @@ mod tests {
         )
         .unwrap();
         assert!(html.contains(&format!(
-            "<img class=\"cover\" src=\"/shows/{}/cover\"",
+            "<img class=\"show-cover\" src=\"/shows/{}/cover\"",
             show.id
         )));
         assert!(!html.contains("aria-label=\"Bìa Show bìa\""));
@@ -1529,8 +1655,7 @@ mod tests {
         assert!(html.contains("Technology"));
         assert!(html.contains("Tiếng Việt"));
         assert!(html.contains(&format!("href=\"/shows/{}\"", show.id)));
-        assert!(html.contains(&format!("href=\"/shows/{}?tab=feed\"", show.id)));
-        assert!(html.contains("Tạo tập"));
+        assert!(html.contains("<article class=\"card show-card\">"));
         assert!(!html.contains(&format!("src=\"/shows/{}/cover\"", show.id)));
 
         shows::set_cover(&context.state.pool, show.id, "/tmp/cover.jpg", false, false)
@@ -1552,5 +1677,219 @@ mod tests {
         assert_eq!(card_initial("  lich su"), "L");
         assert_eq!(card_initial("한국어"), "한");
         assert_eq!(card_initial("   "), "?");
+    }
+
+    async fn show_at(context: &Ctx, title: &str, created_at: i64) -> Show {
+        let show = shows::create(
+            &context.state.pool,
+            shows::NewShow {
+                title: title.into(),
+                ..shows::NewShow::default()
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE shows SET created_at = ?2 WHERE id = ?1")
+            .bind(show.id)
+            .bind(created_at)
+            .execute(&context.state.pool)
+            .await
+            .unwrap();
+        show
+    }
+
+    async fn shows_html(context: &Ctx, uri: &str) -> String {
+        let response = send(context, Method::GET, uri, "", Vec::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        String::from_utf8(
+            to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn show_list_defaults_to_newest_first() {
+        let context = ctx().await;
+        show_at(&context, "Cũ", 100).await;
+        show_at(&context, "Mới", 300).await;
+        show_at(&context, "Giữa", 200).await;
+        let html = shows_html(&context, "/shows").await;
+        let pos = |needle: &str| html.find(needle).unwrap();
+        assert!(pos("Mới") < pos("Giữa"));
+        assert!(pos("Giữa") < pos("Cũ"));
+        assert!(html.contains("value=\"title\""));
+        assert!(html.contains("0 tập"));
+    }
+
+    #[tokio::test]
+    async fn show_list_paginates_twelve_per_page() {
+        let context = ctx().await;
+        for index in 0..13 {
+            show_at(&context, &format!("Show {index:02}"), 1000 + index).await;
+        }
+        let first = shows_html(&context, "/shows").await;
+        assert_eq!(first.matches("<article class=\"card show-card\">").count(), 12);
+        assert!(first.contains("1–12 / 13 show"));
+        assert!(first.contains("page=2"));
+        let second = shows_html(&context, "/shows?page=2").await;
+        assert_eq!(second.matches("<article class=\"card show-card\">").count(), 1);
+        assert!(second.contains("13–13 / 13 show"));
+    }
+
+    #[tokio::test]
+    async fn show_list_clamps_page_past_the_end() {
+        let context = ctx().await;
+        show_at(&context, "Một", 100).await;
+        let html = shows_html(&context, "/shows?page=99").await;
+        assert_eq!(html.matches("<article class=\"card show-card\">").count(), 1);
+        assert!(html.contains("1–1 / 1 show"));
+    }
+
+    #[tokio::test]
+    async fn show_list_search_and_filter_keep_query() {
+        let context = ctx().await;
+        let on = show_at(&context, "Lịch Sử Việt Nam", 100).await;
+        let off = show_at(&context, "Lịch Sử Thế Giới", 200).await;
+        show_at(&context, "Khoa Học Vui", 300).await;
+        sqlx::query("UPDATE shows SET feed_enabled = 1 WHERE id = ?1")
+            .bind(on.id)
+            .execute(&context.state.pool)
+            .await
+            .unwrap();
+        let searched = shows_html(&context, "/shows?q=l%E1%BB%8Bch+s%E1%BB%AD").await;
+        assert_eq!(searched.matches("<article class=\"card show-card\">").count(), 2);
+        assert!(!searched.contains("Khoa Học Vui"));
+        assert!(searched.contains("filter=feed_on"));
+        let filtered = shows_html(&context, "/shows?filter=feed_off").await;
+        assert_eq!(filtered.matches("<article class=\"card show-card\">").count(), 2);
+        assert!(filtered.contains(&format!("href=\"/shows/{}\"", off.id)));
+        assert!(!filtered.contains(&format!("href=\"/shows/{}\"", on.id)));
+    }
+
+    #[tokio::test]
+    async fn show_list_keeps_create_form_and_empty_search_state() {
+        let context = ctx().await;
+        show_at(&context, "Một", 100).await;
+        let html = shows_html(&context, "/shows").await;
+        assert!(html.contains("<details"));
+        assert!(html.contains("action=\"/shows\""));
+        assert!(html.contains("name=\"_csrf\""));
+        let empty = shows_html(&context, "/shows?q=khong-co-gi").await;
+        assert!(empty.contains("Không có show khớp"));
+    }
+
+    async fn add_episodes(context: &Ctx, show: &Show, count: usize) {
+        for index in 0..count {
+            episodes::create(
+                &context.state.pool,
+                episodes::NewEpisode {
+                    show_id: show.id,
+                    video_id: format!("video{index:03}"),
+                    source_url: format!("https://www.youtube.com/watch?v=video{index:03}"),
+                    source_title: format!("Tập {index:02}"),
+                    source_channel: String::new(),
+                    source_duration_s: None,
+                    source_thumbnail_url: None,
+                    source_upload_date: None,
+                    language: "vi".into(),
+                    source_audio_track: None,
+                    source_description: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn show_detail_paginates_episodes_twenty_five_per_page() {
+        let context = ctx().await;
+        let show = complete_show(&context, "Nhiều tập").await;
+        add_episodes(&context, &show, 30).await;
+        let first = shows_html(&context, &format!("/shows/{}?tab=episodes", show.id)).await;
+        assert_eq!(first.matches("href=\"/episodes/").count(), 25);
+        assert!(first.contains("1–25 / 30 tập"));
+        assert!(first.contains("page=2"));
+        assert!(!first.contains("Xem trong Thư viện"));
+        let second =
+            shows_html(&context, &format!("/shows/{}?tab=episodes&page=2", show.id)).await;
+        assert_eq!(second.matches("href=\"/episodes/").count(), 5);
+        assert!(second.contains("26–30 / 30 tập"));
+    }
+
+    #[tokio::test]
+    async fn show_detail_clamps_page_and_ignores_it_on_other_tabs() {
+        let context = ctx().await;
+        let show = complete_show(&context, "Nhiều tập").await;
+        add_episodes(&context, &show, 30).await;
+        let last = shows_html(&context, &format!("/shows/{}?tab=episodes&page=99", show.id)).await;
+        assert!(last.contains("26–30 / 30 tập"));
+        let info = shows_html(&context, &format!("/shows/{}?tab=info&page=2", show.id)).await;
+        assert!(info.contains(&format!("action=\"/shows/{}/edit\"", show.id)));
+        assert!(!info.contains("href=\"/episodes/"));
+    }
+
+    #[tokio::test]
+    async fn show_detail_hides_show_column_and_finished_progress() {
+        let context = ctx().await;
+        let show = complete_show(&context, "Một show").await;
+        let published = episodes::create(
+            &context.state.pool,
+            episodes::NewEpisode {
+                show_id: show.id,
+                video_id: "pub00001".into(),
+                source_url: "https://www.youtube.com/watch?v=pub00001".into(),
+                source_title: "Đã xong".into(),
+                source_channel: String::new(),
+                source_duration_s: None,
+                source_thumbnail_url: None,
+                source_upload_date: None,
+                language: "vi".into(),
+                source_audio_track: None,
+                source_description: None,
+            },
+        )
+        .await
+        .unwrap();
+        episodes::fixture_finish(
+            &context.state.pool,
+            &published.uuid,
+            crate::models::stage::READY,
+            crate::models::status::READY,
+            false,
+        )
+        .await
+        .unwrap();
+        let running = episodes::create(
+            &context.state.pool,
+            episodes::NewEpisode {
+                show_id: show.id,
+                video_id: "run00001".into(),
+                source_url: "https://www.youtube.com/watch?v=run00001".into(),
+                source_title: "Đang chạy".into(),
+                source_channel: String::new(),
+                source_duration_s: None,
+                source_thumbnail_url: None,
+                source_upload_date: None,
+                language: "vi".into(),
+                source_audio_track: None,
+                source_description: None,
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE episodes SET status = 'running' WHERE uuid = ?1")
+            .bind(&running.uuid)
+            .execute(&context.state.pool)
+            .await
+            .unwrap();
+        let detail = shows_html(&context, &format!("/shows/{}?tab=episodes", show.id)).await;
+        assert!(!detail.contains("<th>Show</th>"));
+        assert_eq!(detail.matches("<progress").count(), 1);
+        let library = shows_html(&context, "/library").await;
+        assert!(library.contains("<th>Show</th>"));
     }
 }
