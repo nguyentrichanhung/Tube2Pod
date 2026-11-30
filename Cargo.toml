@@ -45,6 +45,9 @@ uuid = { version = "1", features = ["v4"] }
 tar = "0.4"
 xz2 = "0.1"
 
+[build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 http-body-util = "0.1"
 quickcheck = "1"

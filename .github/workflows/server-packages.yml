@@ -74,6 +74,14 @@ jobs:
           python tests/package_scripts.py
           python tests/native_package_scripts.py
           cargo build --release --locked --bin tube2pod
+      - name: Check Windows version resource
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $info = (Get-Item target/release/tube2pod.exe).VersionInfo
+          if ($info.ProductName -ne 'Tube2Pod') { throw "ProductName=$($info.ProductName)" }
+          if ($info.ProductVersion -ne '0.1.0') { throw "ProductVersion=$($info.ProductVersion)" }
+          if ($info.LegalCopyright -ne 'Apache-2.0') { throw "Copyright=$($info.LegalCopyright)" }
       - name: Inspect Windows runtime dependencies
         if: runner.os == 'Windows'
         shell: pwsh
