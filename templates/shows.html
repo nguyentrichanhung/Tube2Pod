@@ -2,54 +2,86 @@
 {% block title %}Show{% endblock %}
 {% block content %}
 <header class="page-header">
-  <h1>Show</h1>
-</header>
-<div class="grid two">
-  <section class="stack">
-    {% if cards.is_empty() %}
-    <div class="card empty">Tạo show đầu tiên để bắt đầu.</div>
-    {% else %}
-    <div class="show-list">
-      {% for card in cards %}
-      <article class="card show-card">
-        {% if card.has_cover %}
-        <img class="cover" src="/shows/{{ card.show.id }}/cover" alt="Bìa {{ card.show.title }}">
-        {% else %}
-        <div class="cover-fallback" role="img" aria-label="Chưa có ảnh bìa cho {{ card.show.title }}">{{ card.initial }}</div>
-        {% endif %}
-        <div class="stack">
-        <div class="row between">
-          <h2><a href="/shows/{{ card.show.id }}">{{ card.show.title }}</a></h2>
-          {% if card.show.feed_enabled %}<span class="badge badge-ok">Feed bật</span>{% else %}<span class="badge">Feed tắt</span>{% endif %}
-        </div>
-        <div class="muted">{{ card.show.category }} · {{ self.language_label(card.show.language.as_str()) }} · {{ card.episode_count }} tập</div>
-        {% if card.last_episode.is_some() %}<div class="muted">Mới nhất: {{ card.last_episode.as_deref().unwrap_or_default() }}</div>{% endif %}
-        <div class="row">
-          <a class="btn" href="/?show={{ card.show.id }}">Tạo tập</a>
-          <a class="btn btn-secondary" href="/shows/{{ card.show.id }}?tab=feed">Feed RSS</a>
-        </div>
-        </div>
-      </article>
-      {% endfor %}
+  <div>
+    <h1>Show</h1>
+    <div class="muted">{{ counts.total }} show</div>
+  </div>
+  <details class="create-show">
+    <summary class="btn">Tạo show</summary>
+    <div class="card create-show-panel">
+      <h2>Tạo show mới</h2>
+      <form method="post" action="/shows" class="stack">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <label>Tên show<input name="title" required></label>
+        <label>Mô tả<textarea name="description" required></textarea></label>
+        <label>Ngôn ngữ mặc định
+          <select name="language"><option value="vi">Tiếng Việt</option><option value="en">English</option><option value="ko">한국어</option></select>
+        </label>
+        <label>Danh mục
+          <select name="category">
+            <option>Technology</option><option>Business</option><option>Education</option><option>News</option><option>Society &amp; Culture</option><option>Science</option><option>Arts</option><option>Health &amp; Fitness</option>
+          </select>
+        </label>
+        <button class="btn" type="submit">Tạo show</button>
+      </form>
     </div>
-    {% endif %}
-  </section>
-  <aside class="card">
-    <h2>Tạo show mới</h2>
-    <form method="post" action="/shows" class="stack">
-      <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <label>Tên show<input name="title" required></label>
-      <label>Mô tả<textarea name="description" required></textarea></label>
-      <label>Ngôn ngữ mặc định
-        <select name="language"><option value="vi">Tiếng Việt</option><option value="en">English</option><option value="ko">한국어</option></select>
-      </label>
-      <label>Danh mục
-        <select name="category">
-          <option>Technology</option><option>Business</option><option>Education</option><option>News</option><option>Society &amp; Culture</option><option>Science</option><option>Arts</option><option>Health &amp; Fitness</option>
-        </select>
-      </label>
-      <button class="btn" type="submit">Tạo show</button>
-    </form>
-  </aside>
+  </details>
+</header>
+
+<form class="show-toolbar" method="get" action="/shows">
+  <input type="search" name="q" value="{{ query.q.as_deref().unwrap_or("") }}" placeholder="Tìm show" aria-label="Tìm show">
+  <input type="hidden" name="filter" value="{{ query.filter.as_deref().unwrap_or("all") }}">
+  <label class="show-sort">Sắp xếp
+    <select name="sort" onchange="this.form.submit()">
+      <option value="newest" {% if query.newest_first() %}selected{% endif %}>Mới nhất</option>
+      <option value="title" {% if !query.newest_first() %}selected{% endif %}>A–Z</option>
+    </select>
+  </label>
+  <button class="btn btn-secondary" type="submit">Tìm</button>
+</form>
+
+<nav class="row show-chips" aria-label="Lọc show">
+  <a class="chip{% if query.is_filter("all") %} on{% endif %}" href="{{ query.filter_url("all") }}">Tất cả {{ counts.total }}</a>
+  <a class="chip{% if query.is_filter("feed_on") %} on{% endif %}" href="{{ query.filter_url("feed_on") }}">Feed bật {{ counts.feed_on }}</a>
+  <a class="chip{% if query.is_filter("feed_off") %} on{% endif %}" href="{{ query.filter_url("feed_off") }}">Feed tắt {{ counts.feed_off }}</a>
+</nav>
+
+{% if cards.is_empty() %}
+{% if query.q.is_some() || !query.is_filter("all") %}
+<div class="card empty">Không có show khớp. <a href="/shows">Xoá lọc</a></div>
+{% else %}
+<div class="card empty">Tạo show đầu tiên để bắt đầu.</div>
+{% endif %}
+{% else %}
+<div class="show-grid">
+  {% for card in cards %}
+  <article class="card show-card">
+    <a class="show-cover-link" href="/shows/{{ card.show.id }}">
+      {% if card.has_cover %}
+      <img class="show-cover" src="/shows/{{ card.show.id }}/cover" alt="Bìa {{ card.show.title }}">
+      {% else %}
+      <div class="show-cover cover-fallback" role="img" aria-label="Chưa có ảnh bìa cho {{ card.show.title }}">{{ card.initial }}</div>
+      {% endif %}
+    </a>
+    <div class="show-card-body">
+      <h2><a href="/shows/{{ card.show.id }}">{{ card.show.title }}</a></h2>
+      <div class="muted">{{ card.show.category }} · {{ self.language_label(card.show.language.as_str()) }} · {{ card.episode_count }} tập</div>
+      <div class="muted feed-line"><span class="feed-dot{% if card.show.feed_enabled %} on{% endif %}"></span>{% if card.show.feed_enabled %}Feed bật{% else %}Feed tắt{% endif %}{% if card.last_episode.is_some() %} · {{ card.last_episode.as_deref().unwrap_or_default() }}{% endif %}</div>
+    </div>
+  </article>
+  {% endfor %}
 </div>
+{% if pagination.total_pages > 1 %}
+<div class="row between show-pager">
+  <span class="muted">{{ pagination.label() }}</span>
+  <div class="row">
+    {% if pagination.prev_url.is_some() %}<a class="btn btn-secondary" href="{{ pagination.prev_url.as_deref().unwrap_or("") }}">Trước</a>{% endif %}
+    <span class="muted">Trang {{ pagination.page }}/{{ pagination.total_pages }}</span>
+    {% if pagination.next_url.is_some() %}<a class="btn btn-secondary" href="{{ pagination.next_url.as_deref().unwrap_or("") }}">Sau</a>{% endif %}
+  </div>
+</div>
+{% else %}
+<div class="row between show-pager"><span class="muted">{{ pagination.label() }}</span></div>
+{% endif %}
+{% endif %}
 {% endblock %}
