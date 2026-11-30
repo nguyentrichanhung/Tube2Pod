@@ -83,6 +83,60 @@ pub async fn list(pool: &SqlitePool) -> AppResult<Vec<Show>> {
     )
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ShowPageQuery {
+    pub search: Option<String>,
+    pub feed: Option<bool>,
+    pub newest_first: bool,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+pub async fn list_page(pool: &SqlitePool, query: &ShowPageQuery) -> AppResult<Vec<Show>> {
+    let order = if query.newest_first {
+        "created_at DESC, id DESC"
+    } else {
+        "title COLLATE NOCASE, id"
+    };
+    let sql = format!(
+        "SELECT * FROM shows
+         WHERE (?1 IS NULL OR instr(lower(title), lower(?1)) > 0)
+           AND (?2 IS NULL OR feed_enabled = ?2)
+         ORDER BY {order} LIMIT ?3 OFFSET ?4"
+    );
+    Ok(sqlx::query_as::<_, Show>(&sql)
+        .bind(query.search.as_deref())
+        .bind(query.feed)
+        .bind(query.limit)
+        .bind(query.offset)
+        .fetch_all(pool)
+        .await?)
+}
+
+pub async fn count_matching(
+    pool: &SqlitePool,
+    search: Option<&str>,
+    feed: Option<bool>,
+) -> AppResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM shows
+         WHERE (?1 IS NULL OR instr(lower(title), lower(?1)) > 0)
+           AND (?2 IS NULL OR feed_enabled = ?2)",
+    )
+    .bind(search)
+    .bind(feed)
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn feed_counts(pool: &SqlitePool) -> AppResult<(i64, i64)> {
+    Ok(sqlx::query_as(
+        "SELECT COALESCE(SUM(feed_enabled), 0), COALESCE(SUM(1 - feed_enabled), 0) FROM shows",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
 pub async fn get(pool: &SqlitePool, id: i64) -> AppResult<Option<Show>> {
     Ok(
         sqlx::query_as::<_, Show>("SELECT * FROM shows WHERE id = ?1")
@@ -304,5 +358,123 @@ mod tests {
 
         let disabled = set_feed_enabled(&pool, complete.id, false).await.unwrap();
         assert!(!disabled.feed_enabled);
+    }
+
+    async fn seed_show(pool: &SqlitePool, title: &str, created_at: i64, feed: bool) -> Show {
+        let show = create(
+            pool,
+            NewShow {
+                title: title.into(),
+                ..NewShow::default()
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE shows SET created_at = ?2, feed_enabled = ?3 WHERE id = ?1")
+            .bind(show.id)
+            .bind(created_at)
+            .bind(feed as i64)
+            .execute(pool)
+            .await
+            .unwrap();
+        show
+    }
+
+    #[tokio::test]
+    async fn list_page_newest_first_and_title_order() {
+        let pool = crate::db::test_pool().await;
+        seed_show(&pool, "B show", 100, false).await;
+        seed_show(&pool, "A show", 300, true).await;
+        seed_show(&pool, "C show", 200, false).await;
+        let newest = list_page(
+            &pool,
+            &ShowPageQuery {
+                search: None,
+                feed: None,
+                newest_first: true,
+                limit: 12,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            newest.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
+            ["A show", "C show", "B show"]
+        );
+        let titled = list_page(
+            &pool,
+            &ShowPageQuery {
+                search: None,
+                feed: None,
+                newest_first: false,
+                limit: 12,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            titled.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
+            ["A show", "B show", "C show"]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_page_filters_search_feed_and_window() {
+        let pool = crate::db::test_pool().await;
+        seed_show(&pool, "Lịch Sử Việt Nam", 100, true).await;
+        seed_show(&pool, "Lịch Sử Thế Giới", 200, false).await;
+        seed_show(&pool, "Khoa Học Vui", 300, false).await;
+        let found = list_page(
+            &pool,
+            &ShowPageQuery {
+                search: Some("lịch sử".into()),
+                feed: None,
+                newest_first: true,
+                limit: 12,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 2);
+        let off = list_page(
+            &pool,
+            &ShowPageQuery {
+                search: None,
+                feed: Some(false),
+                newest_first: true,
+                limit: 12,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(off.len(), 2);
+        assert!(off.iter().all(|s| !s.feed_enabled));
+        let second = list_page(
+            &pool,
+            &ShowPageQuery {
+                search: None,
+                feed: None,
+                newest_first: true,
+                limit: 2,
+                offset: 2,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(count_matching(&pool, None, None).await.unwrap(), 3);
+        assert_eq!(count_matching(&pool, Some("lịch sử"), None).await.unwrap(), 2);
+        let (on, off_count) = feed_counts(&pool).await.unwrap();
+        assert_eq!((on, off_count), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn feed_counts_on_empty_database() {
+        let pool = crate::db::test_pool().await;
+        assert_eq!(feed_counts(&pool).await.unwrap(), (0, 0));
     }
 }
