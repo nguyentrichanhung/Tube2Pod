@@ -4,6 +4,7 @@ pub mod episodes;
 pub mod errors;
 pub mod library;
 pub mod observability;
+pub mod pagination;
 pub mod public;
 pub mod settings;
 pub mod shows;

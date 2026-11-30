@@ -88,6 +88,10 @@ Dùng `yt-dlp_linux` cho Linux x64, `yt-dlp_macos` cho macOS, `yt-dlp.exe` cho W
 
 Các gói Windows và macOS chưa có chữ ký nhà phát hành. [Hướng dẫn cài thủ công và cấu hình gói portable](docs/guide.md#installation)
 
+Nếu Windows Defender cách ly file hoặc SmartScreen cảnh báo, xem
+[docs/install/windows.md](docs/install/windows.md). Nếu macOS chặn gói chưa ký,
+xem [docs/install/macos.md](docs/install/macos.md) để mở bằng Open Anyway.
+
 <a id="usage"></a>
 ## Tạo và chia sẻ podcast
 
