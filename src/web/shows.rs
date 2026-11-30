@@ -1888,7 +1888,7 @@ mod tests {
             .unwrap();
         let detail = shows_html(&context, &format!("/shows/{}?tab=episodes", show.id)).await;
         assert!(!detail.contains("<th>Show</th>"));
-        assert_eq!(detail.matches("role=\"progressbar\"").count(), 1);
+        assert_eq!(detail.matches("<progress").count(), 1);
         let library = shows_html(&context, "/library").await;
         assert!(library.contains("<th>Show</th>"));
     }

@@ -259,3 +259,8 @@ h2 { font-size:19px; font-weight:600; }
 .show-pager { margin-top:16px; }
 @media (max-width:1100px) { .show-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media (max-width:640px) { .show-grid { grid-template-columns:1fr; } }
+
+progress.progress-native { width:120px; height:5px; appearance:none; border:0; border-radius:4px; overflow:hidden; background:var(--tint); }
+progress.progress-native::-webkit-progress-bar { background:var(--tint); }
+progress.progress-native::-webkit-progress-value { background:var(--accent); border-radius:4px; }
+progress.progress-native::-moz-progress-bar { background:var(--accent); border-radius:4px; }

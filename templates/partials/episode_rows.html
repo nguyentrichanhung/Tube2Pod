@@ -22,9 +22,7 @@
       <td>
         <span class="badge{% if row.episode.status == "published" || row.episode.status == "ready" %} badge-ok{% else if row.episode.status == "failed" %} badge-err{% endif %}">{{ row.episode.status_label() }}</span>
         {% if row.episode.status == "queued" || row.episode.status == "running" %}
-        <div class="progress" role="progressbar" aria-label="Tiến trình {{ row.episode.source_title }}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ row.episode.progress_percent() }}">
-          <div class="progress-bar" style="width:{{ row.episode.progress_percent() }}%"></div>
-        </div>
+        <progress class="progress progress-native" max="100" value="{{ row.episode.progress_percent() }}" aria-label="Tiến trình {{ row.episode.source_title }}"></progress>
         {% endif %}
         {% if row.episode.error_label().is_some() %}<div class="error">{{ row.episode.error_label().unwrap() }}</div>{% endif %}
       </td>
