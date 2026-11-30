@@ -65,7 +65,7 @@
     </a>
     <div class="show-card-body">
       <h2><a href="/shows/{{ card.show.id }}">{{ card.show.title }}</a></h2>
-      <div class="muted">{{ card.show.category }} · {{ self.language_label(card.show.language.as_str()) }} · {{ card.episode_count }} tập</div>
+      <div class="muted show-meta">{{ card.show.category }} · {{ self.language_label(card.show.language.as_str()) }} · {{ card.episode_count }} tập</div>
       <div class="muted feed-line"><span class="feed-dot{% if card.show.feed_enabled %} on{% endif %}"></span>{% if card.show.feed_enabled %}Feed bật{% else %}Feed tắt{% endif %}{% if card.last_episode.is_some() %} · {{ card.last_episode.as_deref().unwrap_or_default() }}{% endif %}</div>
     </div>
   </article>

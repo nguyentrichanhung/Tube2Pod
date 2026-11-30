@@ -107,7 +107,6 @@ td .progress { margin-top:8px; }
 details.card > :is(h2,.metrics-list) { margin-top:16px; }
 
 .show-list { display:grid; gap:16px; }
-.show-card { display:grid; grid-template-columns:clamp(68px,9vw,112px) minmax(0,1fr); align-items:start; gap:16px; }
 .show-card h2 a { color:var(--ink); }
 .cover,.cover-fallback { display:block; width:100%; aspect-ratio:1; object-fit:cover; border:1px solid var(--line); border-radius:var(--radius-sm); }
 .cover-fallback { display:grid; place-items:center; background:var(--tint); color:var(--accent); font:400 2rem Georgia,serif; }
@@ -142,8 +141,6 @@ details.card > :is(h2,.metrics-list) { margin-top:16px; }
 }
 @media (max-width:380px) {
   .library-filters { grid-template-columns:minmax(0,1fr); }
-  .show-card { grid-template-columns:minmax(0,1fr); }
-  .show-card > :is(.cover,.cover-fallback) { width:68px; }
 }
 
 .audio-track { display:flex; align-items:center; gap:8px; }
@@ -247,20 +244,30 @@ h2 { font-size:19px; font-weight:600; }
 .chip.on { background:var(--accent); border-color:var(--accent); color:#fff; }
 .show-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:16px; margin-top:16px; }
 .show-card { display:flex; flex-direction:column; padding:0; overflow:hidden; }
-.show-card h2 { font-size:1rem; margin:0; }
+.show-card h2 { font-size:1rem; margin:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .show-card h2 a { color:var(--ink); }
 .show-card-body { display:grid; gap:4px; padding:12px 14px 14px; }
 .show-cover-link { display:block; }
 .show-cover { display:block; width:100%; aspect-ratio:1/1; object-fit:cover; border:0; border-radius:0; }
-.show-card .cover-fallback { aspect-ratio:1/1; font-size:2rem; border:0; border-bottom:1px solid var(--line); border-radius:0; }
-.feed-line { display:flex; align-items:center; gap:6px; font-size:.82rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.feed-dot { width:7px; height:7px; border-radius:50%; background:var(--line-strong); flex:none; }
+.show-card .cover-fallback { display:grid; place-items:center; aspect-ratio:1/1; font-size:2rem; border:0; border-bottom:1px solid var(--line); border-radius:0; }
+.feed-line { font-size:.82rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.feed-dot { display:inline-block; width:7px; height:7px; margin-right:6px; border-radius:50%; background:var(--line-strong); vertical-align:middle; }
 .feed-dot.on { background:var(--accent); }
 .show-pager { margin-top:16px; }
 @media (max-width:1100px) { .show-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
-@media (max-width:640px) { .show-grid { grid-template-columns:1fr; } }
+.show-meta { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+@media (max-width:640px) {
+  .show-grid { grid-template-columns:1fr; }
+  .show-card { flex-direction:row; align-items:center; }
+  .show-cover-link { flex:none; width:96px; }
+  .show-card .show-cover, .show-card .cover-fallback { width:96px; height:96px; aspect-ratio:auto; border-bottom:0; }
+  .show-card-body { padding:10px 12px; }
+}
 
 progress.progress-native { width:120px; height:5px; appearance:none; border:0; border-radius:4px; overflow:hidden; background:var(--tint); }
 progress.progress-native::-webkit-progress-bar { background:var(--tint); }
 progress.progress-native::-webkit-progress-value { background:var(--accent); border-radius:4px; }
 progress.progress-native::-moz-progress-bar { background:var(--accent); border-radius:4px; }
+
+/* Show detail: keep tabs in reach while the episode table scrolls */
+.tabs { position:sticky; top:0; z-index:3; background:var(--cream); padding-top:8px; }
