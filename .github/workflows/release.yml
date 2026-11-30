@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ytdlp: yt-dlp_linux
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            ytdlp: yt-dlp.exe
+          - os: macos-15
+            target: aarch64-apple-darwin
+            ytdlp: yt-dlp_macos
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            ytdlp: yt-dlp_macos
+    runs-on: ${{ matrix.os }}
+    env:
+      WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust stable
+        shell: bash
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Media tools (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          YTDLP_ASSET: ${{ matrix.ytdlp }}
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          else
+            brew install ffmpeg
+          fi
+          mkdir -p "$RUNNER_TEMP/media tools"
+          curl -fL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/$YTDLP_ASSET" -o "$RUNNER_TEMP/media tools/yt-dlp"
+          chmod +x "$RUNNER_TEMP/media tools/yt-dlp"
+          echo "YTDLP_PATH=$RUNNER_TEMP/media tools/yt-dlp" >> "$GITHUB_ENV"
+      - name: Media tools (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'media tools'
+          New-Item -ItemType Directory -Path $tools | Out-Null
+          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile "$tools/yt-dlp.exe"
+          Invoke-WebRequest https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip -OutFile "$tools/ffmpeg.zip"
+          Expand-Archive "$tools/ffmpeg.zip" "$tools/ffmpeg"
+          $ffmpeg = (Get-ChildItem "$tools/ffmpeg" -Recurse -Filter ffmpeg.exe | Select-Object -First 1).FullName
+          $ffprobe = (Get-ChildItem "$tools/ffmpeg" -Recurse -Filter ffprobe.exe | Select-Object -First 1).FullName
+          "YTDLP_PATH=$tools/yt-dlp.exe" >> $env:GITHUB_ENV
+          "FFMPEG_PATH=$ffmpeg" >> $env:GITHUB_ENV
+          "FFPROBE_PATH=$ffprobe" >> $env:GITHUB_ENV
+      - name: Test and build
+        shell: bash
+        run: |
+          cargo test --locked --all-targets
+          python tests/package_scripts.py
+          python tests/native_package_scripts.py
+          cargo build --release --locked --bin tube2pod
+      - name: Check Windows version resource
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $info = (Get-Item target/release/tube2pod.exe).VersionInfo
+          if ($info.ProductName -ne 'Tube2Pod') { throw "ProductName=$($info.ProductName)" }
+          if ($info.ProductVersion -ne '0.1.0') { throw "ProductVersion=$($info.ProductVersion)" }
+          if ($info.LegalCopyright -ne 'Apache-2.0') { throw "Copyright=$($info.LegalCopyright)" }
+      - name: Package native installer (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: deploy/installers/package.sh "${{ matrix.target }}" target/release/tube2pod dist
+      - name: Package native installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: deploy/installers/package.ps1 -Binary target/release/tube2pod.exe -OutDir dist
+      - name: Upload unsigned artifacts
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: dist/*
+      - name: Sign Windows artifacts (SignPath)
+        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist
+      - name: Sign Windows artifacts (certificate fallback)
+        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID == '' && env.WINDOWS_CERT_PFX != ''
+        shell: pwsh
+        run: |
+          $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -like '*\x64\signtool.exe' } | Select-Object -First 1).FullName
+          $pfx = Join-Path $env:RUNNER_TEMP 'cert.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+          Get-ChildItem dist -Filter *.exe | ForEach-Object {
+            & $signtool sign /fd sha256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td sha256 $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "sign failed: $($_.Name)" }
+          }
+      - name: Verify Authenticode
+        if: runner.os == 'Windows' && (vars.SIGNPATH_ORGANIZATION_ID != '' || env.WINDOWS_CERT_PFX != '')
+        shell: pwsh
+        run: |
+          $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -like '*\x64\signtool.exe' } | Select-Object -First 1).FullName
+          Get-ChildItem dist -Filter *.exe | ForEach-Object {
+            & $signtool verify /pa /v $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signature check failed: $($_.Name)" }
+            $sig = Get-AuthenticodeSignature $_.FullName
+            if ($sig.Status -ne 'Valid') { throw "$($_.Name): $($sig.Status)" }
+          }
+      - name: Note unsigned build
+        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID == '' && env.WINDOWS_CERT_PFX == ''
+        shell: pwsh
+        run: Write-Host "::warning::Windows artifacts are unsigned (no SignPath variables and no certificate secret)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        shell: bash
+        run: |
+          cd artifacts
+          find . -type f ! -name 'SHA256SUMS*' -exec shasum -a 256 {} + | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

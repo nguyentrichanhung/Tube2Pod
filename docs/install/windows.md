@@ -47,3 +47,15 @@ Gửi cả `tube2pod.exe` và bộ cài `.exe` đã ký lên
 | Ngày | Phiên bản | File gửi | Kết quả |
 | --- | --- | --- | --- |
 |  |  |  |  |
+
+## Bật ký số trong pipeline (việc của chủ repo)
+
+1. Đăng ký dự án tại <https://signpath.org> (miễn phí cho dự án mã nguồn mở).
+2. Cài SignPath GitHub App cho repo, tạo project và signing policy `release-signing`.
+3. Thêm secret `SIGNPATH_API_TOKEN` và các biến `SIGNPATH_ORGANIZATION_ID`,
+   `SIGNPATH_PROJECT_SLUG`.
+4. Chạy workflow **Release** bằng tag `v*`. Nếu chưa cấu hình, workflow vẫn chạy
+   nhưng ghi cảnh báo "unsigned".
+
+Phương án dự phòng: đặt `WINDOWS_CERT_PFX` (base64 của file `.pfx`) và
+`WINDOWS_CERT_PASSWORD`; workflow sẽ ký bằng `signtool` với timestamp.
