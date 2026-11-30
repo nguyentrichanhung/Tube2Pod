@@ -155,6 +155,7 @@ pub struct FeedToggleForm {
 #[derive(Debug, Deserialize)]
 pub struct TabQuery {
     pub tab: Option<String>,
+    pub page: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -336,7 +337,17 @@ pub async fn detail(
         Some("feed") => "feed",
         _ => "episodes",
     };
-    let episodes = episodes::list_for_show(&state.pool, id, 200).await?;
+    let total = episodes::count_for_show(&state.pool, id).await?;
+    let pagination = Pagination::new(total, query.page.unwrap_or(1), 25, "tập", |page| {
+        format!("/shows/{id}?tab=episodes&page={page}")
+    });
+    let episodes = episodes::list_for_show_page(
+        &state.pool,
+        id,
+        25,
+        (pagination.page - 1) * 25,
+    )
+    .await?;
     let rows: Vec<LibraryRow> = episodes
         .into_iter()
         .map(|episode| LibraryRow {
@@ -344,8 +355,7 @@ pub async fn detail(
             show_title: show.title.clone(),
         })
         .collect();
-    let episode_count = rows.len();
-    let pagination = Pagination::single(episode_count as i64, "tập");
+    let episode_count = total as usize;
     let feed_url = state
         .effective_public_base_url()?
         .map(|url| {
@@ -1767,5 +1777,56 @@ mod tests {
         assert!(html.contains("name=\"_csrf\""));
         let empty = shows_html(&context, "/shows?q=khong-co-gi").await;
         assert!(empty.contains("Không có show khớp"));
+    }
+
+    async fn add_episodes(context: &Ctx, show: &Show, count: usize) {
+        for index in 0..count {
+            episodes::create(
+                &context.state.pool,
+                episodes::NewEpisode {
+                    show_id: show.id,
+                    video_id: format!("video{index:03}"),
+                    source_url: format!("https://www.youtube.com/watch?v=video{index:03}"),
+                    source_title: format!("Tập {index:02}"),
+                    source_channel: String::new(),
+                    source_duration_s: None,
+                    source_thumbnail_url: None,
+                    source_upload_date: None,
+                    language: "vi".into(),
+                    source_audio_track: None,
+                    source_description: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn show_detail_paginates_episodes_twenty_five_per_page() {
+        let context = ctx().await;
+        let show = complete_show(&context, "Nhiều tập").await;
+        add_episodes(&context, &show, 30).await;
+        let first = shows_html(&context, &format!("/shows/{}?tab=episodes", show.id)).await;
+        assert_eq!(first.matches("href=\"/episodes/").count(), 25);
+        assert!(first.contains("1–25 / 30 tập"));
+        assert!(first.contains("page=2"));
+        assert!(!first.contains("Xem trong Thư viện"));
+        let second =
+            shows_html(&context, &format!("/shows/{}?tab=episodes&page=2", show.id)).await;
+        assert_eq!(second.matches("href=\"/episodes/").count(), 5);
+        assert!(second.contains("26–30 / 30 tập"));
+    }
+
+    #[tokio::test]
+    async fn show_detail_clamps_page_and_ignores_it_on_other_tabs() {
+        let context = ctx().await;
+        let show = complete_show(&context, "Nhiều tập").await;
+        add_episodes(&context, &show, 30).await;
+        let last = shows_html(&context, &format!("/shows/{}?tab=episodes&page=99", show.id)).await;
+        assert!(last.contains("26–30 / 30 tập"));
+        let info = shows_html(&context, &format!("/shows/{}?tab=info&page=2", show.id)).await;
+        assert!(info.contains(&format!("action=\"/shows/{}/edit\"", show.id)));
+        assert!(!info.contains("href=\"/episodes/"));
     }
 }
