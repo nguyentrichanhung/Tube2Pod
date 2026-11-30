@@ -109,6 +109,7 @@ pub struct ShowDetailTemplate {
     feed_url: String,
     cover_url: String,
     selectable: bool,
+    show_column: bool,
     pagination: Pagination,
 }
 
@@ -381,6 +382,7 @@ pub async fn detail(
             feed_url,
             cover_url,
             selectable: false,
+            show_column: false,
             pagination,
         }
         .render()?,
@@ -1828,5 +1830,66 @@ mod tests {
         let info = shows_html(&context, &format!("/shows/{}?tab=info&page=2", show.id)).await;
         assert!(info.contains(&format!("action=\"/shows/{}/edit\"", show.id)));
         assert!(!info.contains("href=\"/episodes/"));
+    }
+
+    #[tokio::test]
+    async fn show_detail_hides_show_column_and_finished_progress() {
+        let context = ctx().await;
+        let show = complete_show(&context, "Một show").await;
+        let published = episodes::create(
+            &context.state.pool,
+            episodes::NewEpisode {
+                show_id: show.id,
+                video_id: "pub00001".into(),
+                source_url: "https://www.youtube.com/watch?v=pub00001".into(),
+                source_title: "Đã xong".into(),
+                source_channel: String::new(),
+                source_duration_s: None,
+                source_thumbnail_url: None,
+                source_upload_date: None,
+                language: "vi".into(),
+                source_audio_track: None,
+                source_description: None,
+            },
+        )
+        .await
+        .unwrap();
+        episodes::fixture_finish(
+            &context.state.pool,
+            &published.uuid,
+            crate::models::stage::READY,
+            crate::models::status::READY,
+            false,
+        )
+        .await
+        .unwrap();
+        let running = episodes::create(
+            &context.state.pool,
+            episodes::NewEpisode {
+                show_id: show.id,
+                video_id: "run00001".into(),
+                source_url: "https://www.youtube.com/watch?v=run00001".into(),
+                source_title: "Đang chạy".into(),
+                source_channel: String::new(),
+                source_duration_s: None,
+                source_thumbnail_url: None,
+                source_upload_date: None,
+                language: "vi".into(),
+                source_audio_track: None,
+                source_description: None,
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE episodes SET status = 'running' WHERE uuid = ?1")
+            .bind(&running.uuid)
+            .execute(&context.state.pool)
+            .await
+            .unwrap();
+        let detail = shows_html(&context, &format!("/shows/{}?tab=episodes", show.id)).await;
+        assert!(!detail.contains("<th>Show</th>"));
+        assert_eq!(detail.matches("role=\"progressbar\"").count(), 1);
+        let library = shows_html(&context, "/library").await;
+        assert!(library.contains("<th>Show</th>"));
     }
 }

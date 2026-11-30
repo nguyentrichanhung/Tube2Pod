@@ -143,6 +143,7 @@ pub struct LibraryTemplate {
     selected_status: String,
     query: String,
     selectable: bool,
+    show_column: bool,
     bulk_message: Option<String>,
     pagination: Pagination,
 }
@@ -166,6 +167,7 @@ impl LibraryTemplate {
 pub struct RowsTemplate {
     rows: Vec<LibraryRow>,
     selectable: bool,
+    show_column: bool,
     pagination: Pagination,
 }
 
@@ -195,6 +197,7 @@ pub async fn index(
             selected_status,
             query: query.q.clone().unwrap_or_default(),
             selectable: true,
+            show_column: true,
             bulk_message,
             pagination,
         }
@@ -212,6 +215,7 @@ pub async fn rows(
         RowsTemplate {
             rows,
             selectable: true,
+            show_column: true,
             pagination,
         }
         .render()?,
