@@ -79,8 +79,9 @@ jobs:
         shell: pwsh
         run: |
           $info = (Get-Item target/release/tube2pod.exe).VersionInfo
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           if ($info.ProductName -ne 'Tube2Pod') { throw "ProductName=$($info.ProductName)" }
-          if ($info.ProductVersion -ne '0.1.0') { throw "ProductVersion=$($info.ProductVersion)" }
+          if ($info.ProductVersion -ne $version) { throw "ProductVersion=$($info.ProductVersion) expected $version" }
           if ($info.LegalCopyright -ne 'Apache-2.0') { throw "Copyright=$($info.LegalCopyright)" }
       - name: Inspect Windows runtime dependencies
         if: runner.os == 'Windows'

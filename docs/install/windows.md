@@ -1,7 +1,7 @@
 # Cài Tube2Pod trên Windows
 
-Tải `Tube2Pod-<phiên bản>-Windows-x64.zip` trong mục **Assets** của bản phát hành
-mới nhất, giải nén, rồi chạy file cài đặt `.exe` bên trong.
+Tải `tube2pod-x86_64-pc-windows-msvc.exe` trong mục **Assets** của bản phát hành
+mới nhất rồi chạy file cài đặt đó.
 
 Bộ cài không cần quyền quản trị: chương trình vào `%LOCALAPPDATA%\Programs\Tube2Pod`,
 dữ liệu vào `%LOCALAPPDATA%\Tube2Pod\data`.

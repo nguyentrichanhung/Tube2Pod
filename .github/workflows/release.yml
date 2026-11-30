@@ -27,9 +27,6 @@ jobs:
             target: x86_64-apple-darwin
             ytdlp: yt-dlp_macos
     runs-on: ${{ matrix.os }}
-    env:
-      WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
-      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - name: Rust stable
@@ -77,9 +74,57 @@ jobs:
         shell: pwsh
         run: |
           $info = (Get-Item target/release/tube2pod.exe).VersionInfo
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           if ($info.ProductName -ne 'Tube2Pod') { throw "ProductName=$($info.ProductName)" }
-          if ($info.ProductVersion -ne '0.1.0') { throw "ProductVersion=$($info.ProductVersion)" }
+          if ($info.ProductVersion -ne $version) { throw "ProductVersion=$($info.ProductVersion) expected $version" }
           if ($info.LegalCopyright -ne 'Apache-2.0') { throw "Copyright=$($info.LegalCopyright)" }
+      - name: Choose signing mode
+        id: signing
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+        run: |
+          $mode = 'unsigned'
+          if ('${{ vars.SIGNPATH_ORGANIZATION_ID }}' -and '${{ vars.SIGNPATH_PROJECT_SLUG }}' -and $env:SIGNPATH_TOKEN) {
+            $mode = 'signpath'
+          } elseif ($env:CERT_PFX) {
+            $mode = 'cert'
+          }
+          "mode=$mode" >> $env:GITHUB_OUTPUT
+          Write-Host "Signing mode: $mode"
+      - name: Upload app binary for signing
+        if: runner.os == 'Windows' && steps.signing.outputs.mode == 'signpath'
+        id: upload-binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-binary-${{ matrix.target }}
+          path: target/release/tube2pod.exe
+      - name: Sign app binary (SignPath)
+        if: runner.os == 'Windows' && steps.signing.outputs.mode == 'signpath'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload-binary.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: target/release
+      - name: Sign app binary (certificate)
+        if: runner.os == 'Windows' && steps.signing.outputs.mode == 'cert'
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX }}
+          PFX_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -like '*\x64\signtool.exe' } | Select-Object -First 1).FullName
+          $pfx = Join-Path $env:RUNNER_TEMP 'cert.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
+          & $signtool sign /fd sha256 /f $pfx /p $env:PFX_PASSWORD /tr http://timestamp.digicert.com /td sha256 target/release/tube2pod.exe
+          if ($LASTEXITCODE -ne 0) { throw 'signing the app binary failed' }
       - name: Package native installer (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -88,51 +133,62 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: deploy/installers/package.ps1 -Binary target/release/tube2pod.exe -OutDir dist
-      - name: Upload unsigned artifacts
-        id: upload-unsigned
+      - name: Install and exercise native installer
+        shell: bash
+        run: |
+          shopt -s nullglob
+          installer=(dist/*.deb dist/*.pkg dist/*.exe)
+          python tests/native_package_smoke.py "${installer[0]}"
+      - name: Upload installer for signing
+        if: runner.os == 'Windows' && steps.signing.outputs.mode == 'signpath'
+        id: upload-installer
         uses: actions/upload-artifact@v4
         with:
-          name: unsigned-${{ matrix.target }}
-          path: dist/*
-      - name: Sign Windows artifacts (SignPath)
-        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
+          name: unsigned-installer-${{ matrix.target }}
+          path: dist/*.exe
+      - name: Sign installer (SignPath)
+        if: runner.os == 'Windows' && steps.signing.outputs.mode == 'signpath'
         uses: signpath/github-action-submit-signing-request@v1
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: release-signing
-          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          github-artifact-id: ${{ steps.upload-installer.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: dist
-      - name: Sign Windows artifacts (certificate fallback)
-        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID == '' && env.WINDOWS_CERT_PFX != ''
+      - name: Sign installer (certificate)
+        if: runner.os == 'Windows' && steps.signing.outputs.mode == 'cert'
         shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX }}
+          PFX_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
             Where-Object { $_.FullName -like '*\x64\signtool.exe' } | Select-Object -First 1).FullName
           $pfx = Join-Path $env:RUNNER_TEMP 'cert.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
           Get-ChildItem dist -Filter *.exe | ForEach-Object {
-            & $signtool sign /fd sha256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td sha256 $_.FullName
+            & $signtool sign /fd sha256 /f $pfx /p $env:PFX_PASSWORD /tr http://timestamp.digicert.com /td sha256 $_.FullName
             if ($LASTEXITCODE -ne 0) { throw "sign failed: $($_.Name)" }
           }
       - name: Verify Authenticode
-        if: runner.os == 'Windows' && (vars.SIGNPATH_ORGANIZATION_ID != '' || env.WINDOWS_CERT_PFX != '')
+        if: runner.os == 'Windows' && steps.signing.outputs.mode != 'unsigned'
         shell: pwsh
         run: |
           $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
             Where-Object { $_.FullName -like '*\x64\signtool.exe' } | Select-Object -First 1).FullName
-          Get-ChildItem dist -Filter *.exe | ForEach-Object {
-            & $signtool verify /pa /v $_.FullName
-            if ($LASTEXITCODE -ne 0) { throw "signature check failed: $($_.Name)" }
-            $sig = Get-AuthenticodeSignature $_.FullName
-            if ($sig.Status -ne 'Valid') { throw "$($_.Name): $($sig.Status)" }
+          $files = @('target/release/tube2pod.exe') + (Get-ChildItem dist -Filter *.exe | ForEach-Object { $_.FullName })
+          foreach ($file in $files) {
+            & $signtool verify /pa /v $file
+            if ($LASTEXITCODE -ne 0) { throw "signature check failed: $file" }
+            $sig = Get-AuthenticodeSignature $file
+            if ($sig.Status -ne 'Valid') { throw "${file}: $($sig.Status)" }
           }
       - name: Note unsigned build
-        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID == '' && env.WINDOWS_CERT_PFX == ''
+        if: runner.os == 'Windows' && steps.signing.outputs.mode == 'unsigned'
         shell: pwsh
-        run: Write-Host "::warning::Windows artifacts are unsigned (no SignPath variables and no certificate secret)"
+        run: Write-Host "::warning::Windows artifacts are unsigned (no complete SignPath config and no certificate secret)"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
@@ -140,6 +196,7 @@ jobs:
 
   publish:
     needs: build
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -158,5 +215,8 @@ jobs:
           files: artifacts/**/*
           generate_release_notes: true
           fail_on_unmatched_files: true
+          body: |
+            Bộ cài Windows được ký Authenticode khi pipeline có cấu hình chữ ký; kiểm tra
+            Digital Signatures sau khi tải. Gói macOS chưa ký, xem docs/install/macos.md.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

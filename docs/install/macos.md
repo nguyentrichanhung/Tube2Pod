@@ -6,8 +6,8 @@ phải dấu hiệu file hỏng. Bạn vẫn cài được bằng các bước d
 
 ## Mở gói cài đặt
 
-1. Tải `Tube2Pod-<phiên bản>-Mac-Apple-Silicon.zip` (chip M1 trở lên) hoặc
-   `Tube2Pod-<phiên bản>-Mac-Intel.zip` (chip Intel), giải nén.
+1. Tải `tube2pod-aarch64-apple-darwin.pkg` (chip M1 trở lên) hoặc
+   `tube2pod-x86_64-apple-darwin.pkg` (chip Intel) từ mục **Assets**.
 2. Mở file `.pkg`. macOS hiện: *"Apple could not verify … is free of malware"*.
 3. Mở **System Settings → Privacy & Security**, cuộn xuống mục vừa bị chặn, bấm
    **Open Anyway**.
