@@ -75,6 +75,7 @@ pub async fn serve_https(
             start_after,
             failures: 0,
             check_now: false,
+            verified: false,
             recheck: Arc::new(Recheck::new(start_after)),
             #[cfg(test)]
             cache_write_pause: None,
@@ -91,6 +92,7 @@ pub(super) struct Listener {
     pub start_after: Instant,
     pub failures: u32,
     pub check_now: bool,
+    pub verified: bool,
     pub recheck: Arc<Recheck>,
     #[cfg(test)]
     pub cache_write_pause: Option<Arc<tests::CacheWritePause>>,
@@ -135,10 +137,14 @@ impl Recheck {
         Ok(())
     }
 
-    fn idle(&self) -> oneshot::Receiver<()> {
+    fn idle(&self, manual_wait: Duration) -> oneshot::Receiver<()> {
         let (wake, receiver) = oneshot::channel();
         let mut schedule = self.0.lock().unwrap();
-        if matches!(schedule.phase, Phase::Starting { requested: true }) {
+        let now = Instant::now();
+        schedule.not_before = schedule.not_before.max(now + manual_wait);
+        if matches!(schedule.phase, Phase::Starting { requested: true })
+            && schedule.not_before <= now
+        {
             let _ = wake.send(());
             schedule.phase = Phase::Active;
         } else {
@@ -153,7 +159,7 @@ impl Recheck {
 
     fn backoff(&self, deadline: Instant) {
         let mut schedule = self.0.lock().unwrap();
-        schedule.not_before = deadline;
+        schedule.not_before = schedule.not_before.max(deadline);
         schedule.phase = Phase::Active;
     }
 }
@@ -172,6 +178,7 @@ pub(super) async fn serve_https_listener(
         start_after,
         mut failures,
         check_now,
+        mut verified,
         recheck,
         #[cfg(test)]
         cache_write_pause,
@@ -276,7 +283,19 @@ pub(super) async fn serve_https_listener(
                             };
                             let renew_at = chrono::Utc::now().timestamp()
                                 + due.saturating_duration_since(Instant::now()).as_secs() as i64;
-                            renewal = Some((due, recheck.idle()));
+                            let manual_wait = if restored {
+                                Duration::ZERO
+                            } else {
+                                verified |= fresh_validation;
+                                if verified {
+                                    manual_cooldown(chrono::Utc::now().timestamp(), not_after)
+                                } else {
+                                    Duration::ZERO
+                                }
+                            };
+                            // Install the manual gate before publishing issuance. The
+                            // scheduled renewal still uses its own deadline (`due`).
+                            renewal = Some((due, recheck.idle(manual_wait)));
                             let event = if restored {
                                 CertEvent::Restored {
                                     not_after,
@@ -364,6 +383,12 @@ pub(super) async fn serve_https_listener(
     drop(writes.lock().await);
     result?;
     Ok(())
+}
+
+pub(super) fn manual_cooldown(issued_at: i64, not_after: i64) -> Duration {
+    const DAY: i64 = 86_400;
+    let until = issued_at.saturating_add(DAY).min(not_after);
+    Duration::from_secs(until.saturating_sub(chrono::Utc::now().timestamp()).max(0) as u64)
 }
 
 /// Delay following the given number of consecutive failed orders.
@@ -612,6 +637,7 @@ pub(super) mod tests {
                 start_after: now,
                 failures: 0,
                 check_now: false,
+                verified: false,
                 recheck: recheck.clone(),
                 cache_write_pause: None,
             },
@@ -641,7 +667,7 @@ pub(super) mod tests {
         cache: &Path,
         directory: &Url,
         domain: &str,
-    ) {
+    ) -> String {
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -656,6 +682,7 @@ pub(super) mod tests {
             .store_cert(&[domain.to_owned()], directory.as_str(), pem.as_bytes())
             .await
             .unwrap();
+        cert.pem()
     }
 
     pub(super) fn pebble_client_config(
@@ -902,13 +929,25 @@ pub(super) mod tests {
             };
             let handle = axum_server::Handle::new();
             let (tx, mut rx) = mpsc::channel(4);
-            let mut server = tokio::spawn(serve_https(
+            let socket = TcpListener::bind(addr).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let start_after = Instant::now();
+            let recheck = Arc::new(Recheck::new(start_after));
+            let mut server = tokio::spawn(serve_https_listener(
                 domain.clone(),
                 cache_dir.clone(),
                 directory.clone(),
-                addr,
+                Listener {
+                    socket,
+                    handle: handle.clone(),
+                    start_after,
+                    failures: 0,
+                    check_now: false,
+                    verified: run != 0,
+                    recheck: recheck.clone(),
+                    cache_write_pause: None,
+                },
                 super::super::runtime::sharing_router(state.clone(), domain.clone()),
-                handle.clone(),
                 tx,
             ));
             let event = timeout(limit, async {
@@ -939,6 +978,16 @@ pub(super) mod tests {
                 ) => not_after,
                 (_, event) => panic!("unexpected certificate source in run {run}: {event:?}"),
             };
+            // No Runtime consumes these events. TLS must already enforce the
+            // cooldown even while issuance metadata is still unrecorded.
+            if run != 1 {
+                for _ in 0..2 {
+                    let wait = recheck
+                        .request()
+                        .expect_err("TLS accepted a manual wake immediately after issuance");
+                    assert!(wait > Duration::from_secs(86_390));
+                }
+            }
             let listening = timeout(Duration::from_secs(2), handle.listening())
                 .await
                 .unwrap()

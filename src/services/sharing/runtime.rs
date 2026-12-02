@@ -41,7 +41,6 @@ const ISSUED: &str = "sharing_cert_issued_at";
 const EXPIRY: &str = "sharing_cert_not_after";
 const FAILURES: &str = "sharing_cert_failures";
 const RETRY_AT: &str = "sharing_retry_at";
-const MANUAL_RECHECK_COOLDOWN_SECS: i64 = 86_400;
 const DNS_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Default)]
@@ -91,13 +90,8 @@ struct Metadata {
 impl Metadata {
     fn manual_cooldown(&self) -> Duration {
         // Last verification may be older than the latest issuance if the CA reused authorization.
-        if self.verified_at > 0 && self.status.expires_at > now_ts() {
-            remaining(
-                self.issued_at
-                    .max(self.verified_at)
-                    .saturating_add(MANUAL_RECHECK_COOLDOWN_SECS)
-                    .min(self.status.expires_at),
-            )
+        if self.verified_at > 0 {
+            tls::manual_cooldown(self.issued_at.max(self.verified_at), self.status.expires_at)
         } else {
             Duration::ZERO
         }
@@ -397,16 +391,18 @@ impl Runtime {
         self.meta.write().unwrap().status.port_in_use = false;
         let handle = Handle::new();
         let (tx, mut rx) = mpsc::channel(4);
-        let (retry_at, failures, check_now) = {
+        let (retry_at, failures, verified, cooldown) = {
             let meta = self.meta.read().unwrap();
             (
                 meta.retry_at,
                 meta.failures,
-                check_now && meta.manual_cooldown().is_zero(),
+                meta.verified_at > 0,
+                meta.manual_cooldown(),
             )
         };
-        let start_after = Instant::now() + remaining(retry_at).min(Duration::from_secs(21_600));
-        let recheck = Arc::new(tls::Recheck::new(start_after));
+        let now = Instant::now();
+        let start_after = now + remaining(retry_at).min(Duration::from_secs(21_600));
+        let recheck = Arc::new(tls::Recheck::new(start_after.max(now + cooldown)));
         let server = tls::serve_https_listener(
             domain.clone(),
             state.cfg.data_dir.join("sharing/acme"),
@@ -416,7 +412,8 @@ impl Runtime {
                 handle: handle.clone(),
                 start_after,
                 failures,
-                check_now,
+                check_now: check_now && cooldown.is_zero(),
+                verified,
                 recheck: recheck.clone(),
                 #[cfg(test)]
                 cache_write_pause: self.cache_write_pause.lock().unwrap().take(),
@@ -555,40 +552,39 @@ impl Runtime {
         state: &AppState,
         workers: &mut Option<Workers>,
     ) -> Result<(), Duration> {
+        let certificate_wait = || {
+            let meta = self.meta.read().unwrap();
+            (meta.manual_cooldown(), remaining(meta.retry_at))
+        };
         if let Some(workers) = workers.as_mut() {
             workers.recheck_dns.notify_one();
-            {
-                let meta = self.meta.read().unwrap();
-                let cooldown = meta.manual_cooldown();
-                if !cooldown.is_zero() {
-                    return Err(cooldown.max(remaining(meta.retry_at)));
-                }
-            }
+            let (cooldown, backoff) = certificate_wait();
             if let Some(https) = workers
                 .https
                 .as_ref()
                 .filter(|https| !https.task.is_finished())
             {
-                return https.recheck.request();
+                return if cooldown.is_zero() {
+                    https.recheck.request()
+                } else {
+                    Err(cooldown.max(backoff))
+                };
             }
-        }
-        let wait = remaining(self.meta.read().unwrap().retry_at);
-        if !wait.is_zero() {
-            return Err(wait);
-        }
-        if let Some(workers) = workers.as_mut() {
+            // A wait gates certificate attempts, not serving the cached certificate.
+            let wait = cooldown.max(backoff);
             if let Some(domain) = self.status().domain {
-                workers.https = self.start_https(state, domain, true);
+                workers.https = self.start_https(state, domain, wait.is_zero());
+            }
+            if !wait.is_zero() {
+                return Err(wait);
             }
         } else {
             if let Err(error) = self.start_if_enabled_locked(state, workers, true).await {
                 tracing::warn!(%error, "Không khởi động được chia sẻ ra Internet.");
             }
-            // A cold start can discover previously persisted backoff.
-            let wait = {
-                let meta = self.meta.read().unwrap();
-                meta.manual_cooldown().max(remaining(meta.retry_at))
-            };
+            // A cold start can discover a persisted wait.
+            let (cooldown, backoff) = certificate_wait();
+            let wait = cooldown.max(backoff);
             if !wait.is_zero() {
                 return Err(wait);
             }
@@ -1490,6 +1486,79 @@ pub(crate) mod tests {
         let connection = tokio::time::timeout(Duration::from_secs(2), ca.accept()).await;
         state.sharing.shutdown().await;
         assert!(connection.is_ok(), "recheck did not restart the listener");
+    }
+
+    #[tokio::test]
+    async fn recheck_restores_https_during_certificate_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, ca) = fixture_with_ca(dir.path()).await;
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap();
+        Arc::make_mut(&mut state.cfg).bind_sharing = addr;
+        let now = now_ts();
+        seed(
+            &state,
+            &[
+                (VERIFIED, &now.to_string()),
+                (ISSUED, &now.to_string()),
+                (EXPIRY, &(now + 30 * 86_400).to_string()),
+            ],
+        )
+        .await;
+        let domain = "mypod.duckdns.org";
+        let pem = tls::tests::seed_cached_cert(
+            &dir.path().join("sharing/acme"),
+            &state.cfg.acme_directory,
+            domain,
+        )
+        .await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        assert!(state.sharing.status().port_in_use);
+        drop(occupied);
+
+        let wait = state.sharing.recheck(state.clone()).await.unwrap_err();
+        let handle = state
+            .sharing
+            .workers
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .https
+            .as_ref()
+            .expect("recheck did not restart HTTPS during cooldown")
+            .handle
+            .clone();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(handle.listening().await, Some(addr));
+            while state.sharing.status().renew_at == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+            .resolve(domain, addr)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("https://{domain}:{}/healthz", addr.port()))
+            .header(header::HOST, domain)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(wait > Duration::from_secs(86_390));
+        assert!(!state.sharing.status().port_in_use);
+        let order = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
+        state.sharing.shutdown().await;
+        assert!(
+            order.is_err(),
+            "restoring HTTPS must not contact ACME during cooldown"
+        );
     }
 
     #[tokio::test]
