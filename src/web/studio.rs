@@ -112,6 +112,11 @@ pub(crate) fn selected_track(
     key: &str,
     language: Option<&str>,
 ) -> AppResult<(ytdlp::AudioTrack, String)> {
+    if key.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "Hãy chờ thông tin video hiện ra và chọn một bản audio.".into(),
+        ));
+    }
     let tracks = ytdlp::audio_tracks(meta);
     let index = tracks
         .iter()
@@ -631,6 +636,41 @@ mod tests {
     #[test]
     fn create_rejects_a_track_that_disappeared_from_preview() {
         assert!(selected_track(&audio_metadata(Some("en")), "ko", "missing", None).is_err());
+    }
+
+    #[test]
+    fn selected_track_rejects_empty_key_with_choose_message() {
+        for key in ["", "  "] {
+            let error = selected_track(&audio_metadata(Some("en")), "ko", key, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("chọn một bản audio"), "{error}");
+            assert!(!error.contains("không còn khả dụng"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_track_asks_to_choose_and_does_not_queue() {
+        let (state, _dir) = state_with_probe().await;
+        let show = create_show(&state).await;
+        let response = post(
+            &state,
+            "/episodes",
+            form(&[
+                ("_csrf", TOKEN),
+                ("url", WATCH),
+                ("show_id", &show.to_string()),
+            ]),
+            &[],
+        )
+        .await;
+        let html = response_body(response).await;
+        assert!(html.contains("chọn một bản audio"));
+        assert!(!html.contains("không còn khả dụng"));
+        assert!(episodes::list(&state.pool, &Default::default())
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     async fn state_with_probe() -> (AppState, tempfile::TempDir) {
