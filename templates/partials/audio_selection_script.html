@@ -11,6 +11,66 @@
   }
   syncLanguage();
 
+  const submit = form.querySelector("[data-requires-audio]");
+  function syncSubmit() {
+    if (!submit) return;
+    const chosen = form.querySelector("input[name='source_audio_track']:checked");
+    submit.disabled = submit.dataset.noShows === "true" || !chosen;
+  }
+  syncSubmit();
+  form.addEventListener("change", syncSubmit);
+
+  const preview = document.getElementById("preview");
+  function isPreview(event) {
+    return preview && event.detail.target === preview;
+  }
+  document.body.addEventListener("htmx:beforeRequest", (event) => {
+    if (!isPreview(event)) return;
+    preview.setAttribute("aria-busy", "true");
+    if (!preview.querySelector("[data-preview-loading]")) {
+      const loading = document.createElement("p");
+      loading.className = "muted";
+      loading.dataset.previewLoading = "";
+      loading.textContent = "Đang tải thông tin video…";
+      // Keep an existing audio choice visible; replace only prompts and errors.
+      if (preview.querySelector("input")) preview.prepend(loading);
+      else preview.replaceChildren(loading);
+    }
+    if (submit) submit.disabled = true;
+  });
+  document.body.addEventListener("htmx:afterRequest", (event) => {
+    if (!isPreview(event)) return;
+    preview.removeAttribute("aria-busy");
+    preview.querySelector("[data-preview-loading]")?.remove();
+    syncSubmit();
+  });
+  function previewFailed(text) {
+    const notice = document.createElement("div");
+    notice.className = "notice error";
+    notice.setAttribute("role", "alert");
+    notice.textContent = text + " ";
+    const show = form.querySelector("select[name='show_id']");
+    if (show && window.htmx) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = "Thử lại";
+      retry.addEventListener("click", () => htmx.trigger(show, "change"));
+      notice.append(retry);
+    }
+    preview.replaceChildren(notice);
+    syncSubmit();
+  }
+  document.body.addEventListener("htmx:responseError", (event) => {
+    if (!isPreview(event)) return;
+    previewFailed(event.detail.xhr.status === 403
+      ? "Phiên làm việc đã hết hạn. Hãy tải lại trang rồi dán link lại."
+      : "Không tải được thông tin video. Vui lòng thử lại.");
+  });
+  document.body.addEventListener("htmx:sendError", (event) => {
+    if (!isPreview(event)) return;
+    previewFailed("Không kết nối được tới Tube2Pod. Hãy kiểm tra ứng dụng còn đang chạy.");
+  });
+
   form.addEventListener("change", (event) => {
     const language = form.querySelector("select[name='language']");
     if (event.target.name === "language" && track) languages.set(track, event.target.value);
@@ -30,5 +90,6 @@
     const language = form.querySelector("select[name='language']");
     if (track && language) languages.set(track, language.value);
     syncLanguage();
+    syncSubmit();
   });
 </script>

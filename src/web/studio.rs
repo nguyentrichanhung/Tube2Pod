@@ -399,6 +399,9 @@ fn duration_label(seconds: Option<i64>) -> String {
 fn preview_error_message(error: &AppError) -> String {
     match error {
         AppError::BadRequest(message) | AppError::Conflict(message) => message.clone(),
+        AppError::Forbidden => {
+            "Phiên làm việc đã hết hạn. Hãy tải lại trang rồi dán link lại.".into()
+        }
         _ => "Không xem trước được video. Vui lòng thử lại sau.".into(),
     }
 }
@@ -992,7 +995,6 @@ mod tests {
             AppError::Upstream("secret upstream".into()),
             AppError::Internal(anyhow::anyhow!("secret internal")),
             AppError::NotFound,
-            AppError::Forbidden,
         ] {
             assert_eq!(
                 preview_error_message(&error),
@@ -1015,6 +1017,26 @@ mod tests {
         assert!(content_type(&response).starts_with("text/html"));
         let html = response_body(response).await;
         assert!(html.contains("Chỉ nhận link video YouTube."));
+    }
+
+    #[tokio::test]
+    async fn studio_marks_submit_as_requiring_audio() {
+        let (state, _dir) = state_with_probe().await;
+        create_show(&state).await;
+        let html = response_body(get(&state, "/").await).await;
+        assert!(html.contains("data-requires-audio"));
+        assert!(html.contains("Đang tải thông tin video…"));
+        assert!(html.contains("htmx:responseError"));
+        assert!(html.contains("htmx:sendError"));
+    }
+
+    #[tokio::test]
+    async fn preview_csrf_failure_says_session_expired() {
+        let state = test_state().await;
+        let body = form(&[("_csrf", "wrong"), ("url", WATCH)]);
+        let response = post(&state, "/api/preview", body, &[("hx-request", "true")]).await;
+        let html = response_body(response).await;
+        assert!(html.contains("Phiên làm việc đã hết hạn"), "{html}");
     }
 
     #[tokio::test]
