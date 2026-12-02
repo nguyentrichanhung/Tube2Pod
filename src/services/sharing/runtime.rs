@@ -87,8 +87,9 @@ pub struct Runtime {
     meta: RwLock<Metadata>,
     // Serialize settings and worker lifecycle changes, not status reads.
     workers: Mutex<Option<Workers>>,
-    // Pause certificate writes while changing settings, then retire the old worker.
-    accept_cert_events: Mutex<bool>,
+    // Pause certificate writes during reconfiguration. Once committed, the
+    // retiring worker can still record failures, but not proof for the old domain.
+    accept_certificates: Mutex<bool>,
 }
 
 struct Workers {
@@ -153,7 +154,7 @@ impl Runtime {
         }
         let mut workers = self.workers.lock().await;
         let client = dns_client()?;
-        let mut accept_cert_events = self.accept_cert_events.lock().await;
+        let mut accept_certificates = self.accept_certificates.lock().await;
         let mut tx = state.pool.begin().await?;
         let old: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?1")
             .bind(SUBDOMAIN)
@@ -168,7 +169,7 @@ impl Runtime {
                 .await?;
         }
         settings::set_many_in_tx(&mut tx, &[(ENABLED, "1"), (SUBDOMAIN, &subdomain)]).await?;
-        let metadata = read_metadata(&mut *tx, &subdomain).await?;
+        let mut metadata = read_metadata(&mut *tx, &subdomain).await?;
         let backup = store::replace_token(&state.cfg.data_dir, &token)?;
         if let Err(error) = tx.commit().await {
             store::restore_token(&state.cfg.data_dir, backup).map_err(|rollback| {
@@ -177,9 +178,20 @@ impl Runtime {
             return Err(error.into());
         }
         drop(backup);
-        *accept_cert_events = false;
-        drop(accept_cert_events);
+        *accept_certificates = false;
+        drop(accept_certificates);
+        let had_workers = workers.is_some();
         Self::stop_workers(&mut workers).await;
+        if had_workers {
+            // The join drains queued failures. Read their retry state now, not
+            // from the pre-commit snapshot (and keep it even if its write failed).
+            let retired = self.meta.read().unwrap();
+            metadata.failures = metadata.failures.max(retired.failures);
+            metadata.retry_at = metadata.retry_at.max(retired.retry_at);
+            if metadata.verified_at <= 0 && metadata.retry_at > now_ts() {
+                metadata.status.cert = retry_status(metadata.retry_at);
+            }
+        }
         *workers = Some(
             self.start(&state, subdomain, Some(token), true, client, metadata)
                 .await,
@@ -225,7 +237,7 @@ impl Runtime {
                     .await;
             }
         });
-        *self.accept_cert_events.lock().await = true;
+        *self.accept_certificates.lock().await = true;
         let https = self.start_https(state, domain);
         Workers {
             dns,
@@ -337,8 +349,8 @@ impl Runtime {
     }
 
     async fn record_cert_event(&self, pool: &SqlitePool, event: CertEvent) {
-        let accepting = self.accept_cert_events.lock().await;
-        if !*accepting {
+        let accepting = self.accept_certificates.lock().await;
+        if !*accepting && !matches!(&event, CertEvent::Failed { .. }) {
             return;
         }
         if let Err(error) = self.apply_cert_event(pool, event).await {
@@ -496,10 +508,7 @@ async fn read_metadata<'e>(
     let verified_at = read(VERIFIED);
     let retry_at = read(RETRY_AT);
     let cert = if verified_at <= 0 && retry_at > now_ts() {
-        CertState::Failed {
-            kind: CertFailure::Other("Chưa cấp được chứng chỉ HTTPS.".into()),
-            retry_at,
-        }
+        retry_status(retry_at)
     } else {
         cert_status(verified_at, read(EXPIRY))
     };
@@ -514,6 +523,13 @@ async fn read_metadata<'e>(
         failures: read(FAILURES).clamp(0, i64::from(u32::MAX)) as u32,
         retry_at,
     })
+}
+
+fn retry_status(retry_at: i64) -> CertState {
+    CertState::Failed {
+        kind: CertFailure::Other("Chưa cấp được chứng chỉ HTTPS.".into()),
+        retry_at,
+    }
 }
 
 fn remaining(at: i64) -> Duration {
@@ -757,6 +773,78 @@ pub(crate) mod tests {
             "failed enable stopped the previous listener"
         );
         assert_eq!(origin.as_str(), "https://mypod.duckdns.org/");
+    }
+
+    #[tokio::test]
+    async fn reenable_honors_failure_queued_during_settings_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        let ca = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::make_mut(&mut state.cfg).acme_directory =
+            format!("https://{}/directory", ca.local_addr().unwrap())
+                .parse()
+                .unwrap();
+        seed(&state, &[(FAILURES, "1")]).await;
+
+        // Stand in for the retiring listener at the certificate event boundary.
+        let runtime = state.sharing.clone();
+        *runtime.meta.write().unwrap() = read_metadata(&state.pool, "mypod").await.unwrap();
+        *runtime.accept_certificates.lock().await = true;
+        let (failed, failure) = tokio::sync::oneshot::channel();
+        let (queued, waiting) = tokio::sync::oneshot::channel();
+        let pool = state.pool.clone();
+        let old_runtime = runtime.clone();
+        let cert_worker = tokio::spawn(async move {
+            failure.await.unwrap();
+            let record = old_runtime.record_cert_event(
+                &pool,
+                CertEvent::Failed {
+                    kind: CertFailure::Unreachable,
+                },
+            );
+            tokio::pin!(record);
+            assert!(futures_util::poll!(&mut record).is_pending());
+            queued.send(()).unwrap();
+            record.await;
+        });
+        *runtime.workers.lock().await = Some(Workers {
+            dns: tokio::spawn(std::future::pending()),
+            recheck_dns: Default::default(),
+            https: Some((Handle::new(), cert_worker)),
+        });
+
+        // Hold the sole connection until enable acquires its certificate guard
+        // and the retiring worker tries to record its failure behind that guard.
+        let conn = state.pool.acquire().await.unwrap();
+        let enable = runtime.enable(state.clone(), "otherpod".into(), TOKEN.into());
+        tokio::pin!(enable);
+        assert!(futures_util::poll!(&mut enable).is_pending());
+        assert!(runtime.accept_certificates.try_lock().is_err());
+        failed.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(conn);
+        tokio::time::timeout(Duration::from_secs(3), enable)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let wait = runtime.recheck(state.clone()).await;
+        let early_attempt = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
+        runtime.shutdown().await;
+        assert_eq!(
+            settings::read_i64(&state.pool, FAILURES, 0).await.unwrap(),
+            2
+        );
+        assert!(settings::read_i64(&state.pool, RETRY_AT, 0).await.unwrap() > now_ts());
+        let wait = wait.expect_err("replacement listener ignored the queued failure");
+        assert!(wait > Duration::from_secs(29 * 60));
+        assert!(
+            early_attempt.is_err(),
+            "replacement listener contacted ACME during backoff"
+        );
     }
 
     #[tokio::test]
