@@ -53,6 +53,13 @@ enum Kind {
     Other,
 }
 
+enum Removal {
+    FileOnly,
+    DirectoryOnly,
+    #[cfg(unix)]
+    Any,
+}
+
 struct Target {
     input: PathBuf,
     path: PathBuf,
@@ -180,7 +187,7 @@ fn purge_target(mut target: Target) -> anyhow::Result<PurgeReport> {
     let mut removed = Vec::new();
     for (_, name) in allowed {
         let path = target.path.join(&name);
-        let recursive = matches!(
+        let removal = if matches!(
             name.to_str(),
             Some(
                 "audio"
@@ -192,8 +199,12 @@ fn purge_target(mut target: Target) -> anyhow::Result<PurgeReport> {
                     | "tools"
                     | "sharing"
             )
-        );
-        match target.dir().remove(&name, recursive) {
+        ) {
+            Removal::DirectoryOnly
+        } else {
+            Removal::FileOnly
+        };
+        match target.dir().remove(&name, removal) {
             Ok(true) => removed.push(path),
             Ok(false) => kept.push(path),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -339,6 +350,21 @@ mod tests {
                 b"personal file"
             );
         }
+    }
+
+    #[test]
+    fn keeps_regular_files_at_directory_only_names() {
+        let data = tempdir().unwrap();
+        let dir = data.path().canonicalize().unwrap();
+        let db = dir.join("tube2pod.db");
+        let audio = dir.join("audio");
+        fs::write(&db, "db").unwrap();
+        fs::write(&audio, "personal file").unwrap();
+
+        let report = purge_data(&dir, None).unwrap();
+        assert_eq!(report.kept, std::slice::from_ref(&audio));
+        assert_eq!(report.removed, [db]);
+        assert_eq!(fs::read(audio).unwrap(), b"personal file");
     }
 
     #[test]

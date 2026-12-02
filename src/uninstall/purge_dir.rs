@@ -1,4 +1,4 @@
-use super::{io, Kind, OsStr, OsString, Path};
+use super::{io, Kind, OsStr, OsString, Path, Removal};
 use std::fs::File;
 
 #[cfg(unix)]
@@ -41,7 +41,7 @@ mod imp {
         pub(in super::super) fn child_on_same_mount(&self, name: &OsStr) -> io::Result<Self> {
             #[cfg(target_os = "linux")]
             {
-                // A device ID alone misses bind mounts of the same filesystem.
+                // Require Linux 5.6+ for openat2: a device ID alone misses same-filesystem bind mounts.
                 Ok(Self(fs::openat2(
                     &self.0,
                     name,
@@ -103,19 +103,20 @@ mod imp {
             })
         }
 
-        pub(in super::super) fn remove(&self, name: &OsStr, recursive: bool) -> io::Result<bool> {
-            if self.kind(name)? != Kind::Directory {
-                self.remove_file(name)?;
-                return Ok(true);
+        pub(in super::super) fn remove(&self, name: &OsStr, removal: Removal) -> io::Result<bool> {
+            match (self.kind(name)?, removal) {
+                (Kind::Directory, Removal::FileOnly) | (Kind::File(_), Removal::DirectoryOnly) => {
+                    return Ok(false);
+                }
+                (Kind::Directory, _) => {
+                    let child = self.child_on_same_mount(name)?;
+                    for entry in child.names()? {
+                        child.remove(&entry, Removal::Any)?;
+                    }
+                    child.remove_empty(self, name)?;
+                }
+                _ => self.remove_file(name)?,
             }
-            if !recursive {
-                return Ok(false);
-            }
-            let child = self.child_on_same_mount(name)?;
-            for entry in child.names()? {
-                child.remove(&entry, true)?;
-            }
-            child.remove_empty(self, name)?;
             Ok(true)
         }
 
@@ -271,18 +272,26 @@ mod imp {
             })
         }
 
-        pub(in super::super) fn remove(&self, name: &OsStr, recursive: bool) -> io::Result<bool> {
+        pub(in super::super) fn remove(&self, name: &OsStr, removal: Removal) -> io::Result<bool> {
             let path = self.path.join(name);
             let meta = path.symlink_metadata()?;
-            if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            let directory = meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let reparse_point = is_reparse_point(&meta);
+            if !reparse_point
+                && matches!(
+                    (directory, removal),
+                    (true, Removal::FileOnly) | (false, Removal::DirectoryOnly)
+                )
+            {
+                return Ok(false);
+            }
+            if !directory {
                 self.remove_file(name)?;
-            } else if is_reparse_point(&meta) {
+            } else if reparse_point {
                 fs::remove_dir(path)?;
-            } else if recursive {
+            } else {
                 // Windows std does not follow nested symbolic links or junctions.
                 fs::remove_dir_all(path)?;
-            } else {
-                return Ok(false);
             }
             Ok(true)
         }
