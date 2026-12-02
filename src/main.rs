@@ -16,6 +16,8 @@ mod setup;
 mod state;
 #[cfg(test)]
 mod test_tools;
+#[allow(dead_code)] // The helper and settings page are added in later tasks.
+mod uninstall;
 mod web;
 mod worker;
 
