@@ -82,7 +82,11 @@ Use `yt-dlp_linux` for Linux x64, `yt-dlp_macos` for macOS and `yt-dlp.exe` for 
 
 1. Open [Tube2Pod 0.1.0](https://github.com/nguyentrichanhung/Tube2Pod/releases/tag/v0.1.0) and select the installer for your computer under **Assets**. On a Mac, check the chip under **About This Mac** in the Apple menu.
 2. Extract the downloaded archive, open the installer and follow its instructions. Launch **Tube2Pod** from Windows Start, the Ubuntu applications list or macOS Applications.
-3. Connect to the Internet and select **Cài đặt** (Install). Tube2Pod downloads yt-dlp, FFmpeg and ffprobe. When setup is ready, select **Mở Tube2Pod** (Open Tube2Pod). Uninstalling and reinstalling preserves your data and settings.
+3. Connect to the Internet and select **Cài đặt** (Install). Tube2Pod downloads yt-dlp, FFmpeg and ffprobe. When setup is ready, select **Mở Tube2Pod** (Open Tube2Pod). 
+4. There are two ways to uninstall:
+   - **Full uninstall:** open **Cài đặt › Gỡ cài đặt** (Settings › Uninstall) and type `GỠ CÀI ĐẶT` to confirm. Tube2Pod removes the program, then deletes shows, episodes, audio files, downloaded tools and settings. Your own files in the data folder are kept. From a terminal: `tube2pod --uninstall`.
+   - **Operating system uninstaller** (Windows Settings › Apps, removing the Ubuntu package, deleting the Mac app): removes only the program and keeps your data for a later reinstall. On Windows the uninstaller also asks whether to delete the data (default: No).
+   - systemd server install: `sudo sh /opt/tube2pod/uninstall-linux-x86_64.sh`. Portable copy: quit Tube2Pod, run `tube2pod --uninstall-data`, then delete the extracted folder.
 
 [Installer checks](https://github.com/nguyentrichanhung/Tube2Pod/actions/runs/45599981342) passed on all four targets. Each runner downloaded the tools, converted a sample to MP3 and retrieved the RSS feed and MP3 after reinstall. On a local Ubuntu machine, version 0.1.0 also published a 67-second episode from the sample YouTube video. When GitHub Actions tried the same video, YouTube required yt-dlp to sign in for a bot check during preview. [Diagnostic log](https://github.com/nguyentrichanhung/Tube2Pod/actions/runs/45616026027/job/139211516893)
 

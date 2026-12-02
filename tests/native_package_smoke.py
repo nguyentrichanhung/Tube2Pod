@@ -117,6 +117,29 @@ def uninstall_app():
     else:
         subprocess.run(uninstall, check=True)
 
+def installed_binary():
+    return (app / 'tube2pod.exe') if windows else (app / 'Contents/MacOS/tube2pod') if mac else Path('/usr/bin/tube2pod')
+
+def package_registered():
+    if windows:
+        return windows_registered()
+    probe = ['pkgutil', '--pkg-info', 'org.tube2pod.desktop'] if mac else ['dpkg', '-s', 'tube2pod']
+    return subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+def uninstall_everything():
+    # A data folder shared with the user's own files: only Tube2Pod entries go.
+    shared = root / 'shared data'
+    shared.mkdir()
+    (shared / 'tube2pod.db').write_bytes((data / 'tube2pod.db').read_bytes())
+    (shared / 'notes.txt').write_text('personal notes')
+    subprocess.run([str(installed_binary()), '--uninstall-data', '--yes'], check=True,
+                   env={**env, 'DATA_DIR': str(shared)})
+    assert (shared / 'notes.txt').read_text() == 'personal notes'
+    assert not (shared / 'tube2pod.db').exists()
+
+    subprocess.run([str(installed_binary()), '--uninstall', '--yes'], check=True, env=env)
+    wait_for(lambda: not installed_binary().exists() and not data.exists() and not package_registered(), 120)
+
 def session():
     return json.loads((data / 'desktop-session.json').read_text())
 
@@ -238,6 +261,9 @@ try:
     assert public_get(audio_path) == before_audio
     request(info, '/action', 'stop')
     expect(info, 'ready')
+    shutdown()
+    uninstall_everything()
+    installed = False
 finally:
     original_error = sys.exc_info()[0] is not None
     cleanup_error = None
@@ -252,4 +278,4 @@ finally:
             print('Cleanup failed:', error, file=sys.stderr)
     if cleanup_error and not original_error:
         raise cleanup_error
-print('Native install, tool setup, start, stop, uninstall and reinstall passed; published fixture RSS and MP3 preserved (no real source)')
+print('Native install, tool setup, start, stop, uninstall and reinstall passed; published fixture RSS and MP3 preserved (no real source); full uninstall removed program and data and kept shared files')
