@@ -2,6 +2,7 @@ use crate::lock::InstanceLock;
 use anyhow::Context;
 use std::{
     ffi::{OsStr, OsString},
+    fs::File,
     io::{self, Write},
     path::{Component, Path, PathBuf},
 };
@@ -378,6 +379,24 @@ fn purge_target(mut target: Target, before_unlock: impl FnOnce()) -> anyhow::Res
             .context("Không xoá được thư mục dữ liệu")?;
     }
     Ok(PurgeReport { removed, kept })
+}
+
+/// Opens the failure note left by an earlier uninstall, without following links or
+/// touching a hard-linked file. Returns its text and the open handle, so the caller
+/// can clear exactly this file (by truncating) once the note has been shown.
+pub fn open_failed_note(dir: &Path) -> Option<(String, File)> {
+    let dir = Dir::open_root(dir).ok()?;
+    let name = OsStr::new(FAILED_NOTE);
+    // A lookup alone may match a case-only alias on this volume.
+    if !dir.names().ok()?.iter().any(|entry| entry == name)
+        || !matches!(dir.kind(name).ok()?, Kind::File(_))
+    {
+        return None;
+    }
+    let mut file = dir.open_single_link_file_for_write(name).ok()?;
+    let mut text = String::new();
+    io::Read::read_to_string(&mut file, &mut text).ok()?;
+    (!text.trim().is_empty()).then_some((text, file))
 }
 
 fn write_failed_note(dir: &Dir, error: &anyhow::Error) -> io::Result<()> {

@@ -143,7 +143,7 @@ mod imp {
             &self,
             name: &OsStr,
         ) -> io::Result<File> {
-            let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             let fd = fs::openat(&self.0, name, flags, Mode::empty())?;
             let stat = fs::fstat(&fd)?;
             if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1
@@ -346,6 +346,7 @@ mod imp {
             name: &OsStr,
         ) -> io::Result<File> {
             let file = fs::OpenOptions::new()
+                .read(true)
                 .write(true)
                 .share_mode(FILE_SHARE_READ)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)

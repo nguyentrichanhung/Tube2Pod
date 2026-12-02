@@ -2,7 +2,7 @@ use crate::db::settings;
 use crate::db::shows;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
-use crate::uninstall::purge::FAILED_NOTE;
+use crate::uninstall::purge::open_failed_note;
 use crate::web::csrf::{self, CsrfToken};
 use askama::Template;
 use axum::extract::State;
@@ -11,7 +11,6 @@ use axum::response::{Html, Redirect};
 use axum::Extension;
 use axum::Form;
 use serde::Deserialize;
-use std::path::Path;
 
 const OWNER_NAME: &str = "owner_name";
 const OWNER_EMAIL: &str = "owner_email";
@@ -69,29 +68,22 @@ pub async fn index(
     Extension(token): Extension<CsrfToken>,
 ) -> AppResult<Html<String>> {
     let settings = load(&state.pool).await?;
-    let failed_note = read_failed_note(&state.cfg.data_dir).await;
-    let clear_note = failed_note.is_some();
+    let dir = state.cfg.data_dir.clone();
+    let note = tokio::task::spawn_blocking(move || open_failed_note(&dir))
+        .await
+        .map_err(anyhow::Error::from)?;
+    let (failed_note, note_file) = note.unzip();
     let html = SettingsTemplate {
         csrf: token.0,
         settings,
         failed_note,
     }
     .render()?;
-    if clear_note {
-        let _ = tokio::fs::remove_file(state.cfg.data_dir.join(FAILED_NOTE)).await;
+    if let Some(file) = note_file {
+        // Clear through the handle that was read, never by path.
+        let _ = tokio::task::spawn_blocking(move || file.set_len(0)).await;
     }
     Ok(Html(html))
-}
-
-async fn read_failed_note(dir: &Path) -> Option<String> {
-    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
-    while let Some(entry) = entries.next_entry().await.ok()? {
-        // Looking up the expected path directly could match a user's case-only variant.
-        if entry.file_name() == FAILED_NOTE && entry.file_type().await.ok()?.is_file() {
-            return tokio::fs::read_to_string(entry.path()).await.ok();
-        }
-    }
-    None
 }
 
 pub async fn save(
@@ -357,7 +349,41 @@ mod tests {
                 || html.contains("Đã huỷ &#60;hộp thoại&#62;")
         );
         assert!(html.contains("href=\"/uninstall\""));
-        assert!(!note.exists());
+        // Cleared through the open handle; the empty file is removed by a later uninstall.
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "");
+        let response = send(&context, "GET", "/settings", "", Vec::new(), &[]).await;
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert!(!std::str::from_utf8(&body).unwrap().contains("Đã huỷ"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_ignores_linked_failed_note() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        for hard in [false, true] {
+            std::fs::write(&secret, "bí mật ngoài thư mục").unwrap();
+            let context = ctx().await;
+            let note = context._dir.path().join(FAILED_NOTE);
+            if hard {
+                std::fs::hard_link(&secret, &note).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&secret, &note).unwrap();
+            }
+            let response = send(&context, "GET", "/settings", "", Vec::new(), &[]).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            assert!(
+                !std::str::from_utf8(&body).unwrap().contains("bí mật"),
+                "hard: {hard}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&secret).unwrap(),
+                "bí mật ngoài thư mục"
+            );
+            assert!(note.symlink_metadata().is_ok());
+            std::fs::remove_file(&note).unwrap();
+        }
     }
 
     #[tokio::test]
