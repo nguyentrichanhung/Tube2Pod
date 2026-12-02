@@ -5,6 +5,7 @@ use std::{
 
 const DEB_EXE: &str = "/usr/bin/tube2pod";
 const MAC_APP: &str = "/Applications/Tube2Pod.app";
+const MAC_PACKAGE_ID: &str = "org.tube2pod.desktop";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InstallKind {
@@ -21,12 +22,7 @@ pub fn detect(exe: &Path, os: &str, siblings: &[String], dpkg_owns_exe: bool) ->
         "windows" => {
             if let (Some(parent), Some(name)) = (
                 parent,
-                siblings.iter().find(|name| {
-                    let name = name.to_ascii_lowercase();
-                    name.starts_with("unins")
-                        && name.ends_with(".exe")
-                        && !name.contains(['/', '\\', ':'])
-                }),
+                siblings.iter().find(|name| is_inno_uninstaller(name)),
             ) {
                 InstallKind::WindowsInno {
                     uninstaller: parent.join(name),
@@ -44,6 +40,11 @@ pub fn detect(exe: &Path, os: &str, siblings: &[String], dpkg_owns_exe: bool) ->
         },
         _ => InstallKind::Portable,
     }
+}
+
+fn is_inno_uninstaller(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("unins") && name.ends_with(".exe") && !name.contains(['/', '\\', ':'])
 }
 
 pub fn current_kind(exe: &Path) -> InstallKind {
@@ -74,13 +75,110 @@ pub fn current_kind(exe: &Path) -> InstallKind {
                         })
                     })
             });
-    detect(exe, os, &siblings, dpkg_owns_exe)
+    confirm_kind(
+        exe,
+        os,
+        detect(exe, os, &siblings, dpkg_owns_exe),
+        || {
+            Command::new("/usr/sbin/pkgutil")
+                .args(["--pkg-info", MAC_PACKAGE_ID])
+                .output()
+                .is_ok_and(|output| output.status.success())
+        },
+        registered_uninstall_string,
+    )
+}
+
+fn confirm_kind(
+    exe: &Path,
+    os: &str,
+    candidate: InstallKind,
+    mac_receipt: impl FnOnce() -> bool,
+    inno_registry: impl FnOnce() -> Option<String>,
+) -> InstallKind {
+    match candidate {
+        InstallKind::MacPkg { .. } if !mac_receipt() => InstallKind::Portable,
+        InstallKind::Portable if os == "windows" => inno_registry()
+            .and_then(|value| registered_inno_uninstaller(exe, &value))
+            .map_or(InstallKind::Portable, |uninstaller| {
+                InstallKind::WindowsInno { uninstaller }
+            }),
+        _ => candidate,
+    }
+}
+
+fn registered_inno_uninstaller(exe: &Path, value: &str) -> Option<PathBuf> {
+    // Inno stores a path, not arguments we should pass on to the uninstaller.
+    let value = value.trim();
+    let path = value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(value);
+    let uninstaller = Path::new(path);
+    if path.contains('"')
+        || !uninstaller.is_absolute()
+        || !is_inno_uninstaller(uninstaller.file_name()?.to_str()?)
+        || !uninstaller.symlink_metadata().ok()?.is_file()
+        || uninstaller.canonicalize().ok()?.parent()? != exe.canonicalize().ok()?.parent()?
+    {
+        return None;
+    }
+    Some(uninstaller.to_path_buf())
+}
+
+#[cfg(windows)]
+fn registered_uninstall_string() -> Option<String> {
+    use std::{ffi::c_void, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ},
+    };
+
+    // Match the AppId in deploy/installers/tube2pod.iss (a per-user install).
+    let key: Vec<_> = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{A56FC2D1-5EBB-48E1-A8B0-6DDB59F8B171}_is1"
+        .encode_utf16().chain([0]).collect();
+    let name: Vec<_> = "UninstallString".encode_utf16().chain([0]).collect();
+    let query = |data: *mut c_void, size: &mut u32| {
+        // SAFETY: key and name are NUL-terminated; data is null for the size query
+        // or points to a writable buffer of *size bytes.
+        unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                data,
+                size,
+            )
+        }
+    };
+    let mut size = 0;
+    if query(null_mut(), &mut size) != ERROR_SUCCESS || size == 0 || size % 2 != 0 {
+        return None;
+    }
+    let mut value = vec![0u16; (size / 2) as usize];
+    if query(value.as_mut_ptr().cast(), &mut size) != ERROR_SUCCESS {
+        return None;
+    }
+    String::from_utf16(&value[..value.iter().position(|&unit| unit == 0)?]).ok()
+}
+
+#[cfg(not(windows))]
+fn registered_uninstall_string() -> Option<String> {
+    None
 }
 
 pub fn removal_command(kind: &InstallKind, interactive: bool) -> Option<Command> {
     let command = match kind {
         InstallKind::WindowsInno { uninstaller } => {
             let mut command = Command::new(uninstaller);
+            if let Some(parent) = uninstaller
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+            {
+                command.current_dir(parent);
+            }
             command.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]);
             command
         }
@@ -174,6 +272,72 @@ mod tests {
         );
         assert!(removal_command(&InstallKind::Portable, true).is_none());
         assert!(removal_command(&InstallKind::Systemd, false).is_none());
+    }
+
+    #[test]
+    fn mac_app_requires_a_package_receipt_at_runtime() {
+        let exe = Path::new("/Applications/Tube2Pod.app/Contents/MacOS/tube2pod");
+        let candidate = || detect(exe, "macos", &[], false);
+        assert_eq!(
+            confirm_kind(exe, "macos", candidate(), || false, || None),
+            InstallKind::Portable
+        );
+        assert_eq!(
+            confirm_kind(exe, "macos", candidate(), || true, || None),
+            InstallKind::MacPkg {
+                app: PathBuf::from("/Applications/Tube2Pod.app")
+            }
+        );
+    }
+
+    #[test]
+    fn windows_registry_fallback_only_accepts_a_local_inno_uninstaller() {
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("Nguyễn Văn");
+        std::fs::create_dir(&installed).unwrap();
+        let exe = installed.join("tube2pod.exe");
+        let local = installed.join("unins000.exe");
+        let foreign = temp.path().join("unins000.exe");
+        let unrelated = installed.join("other.exe");
+        for path in [&exe, &local, &foreign, &unrelated] {
+            std::fs::write(path, "fixture").unwrap();
+        }
+        let by_registry = |value: String| {
+            confirm_kind(
+                &exe,
+                "windows",
+                InstallKind::Portable,
+                || false,
+                || Some(value),
+            )
+        };
+        assert_eq!(
+            by_registry(format!("\"{}\"", local.display())),
+            InstallKind::WindowsInno {
+                uninstaller: local.clone()
+            }
+        );
+        for value in [
+            format!("\"{}\"", foreign.display()),
+            format!("\"{}\"", unrelated.display()),
+            format!("\"{}\" /OTHER", local.display()),
+            "unins000.exe".into(),
+        ] {
+            assert_eq!(by_registry(value), InstallKind::Portable);
+        }
+    }
+
+    #[test]
+    fn windows_uninstaller_runs_in_the_install_directory() {
+        let install_dir = Path::new("install/Tube2Pod");
+        let command = removal_command(
+            &InstallKind::WindowsInno {
+                uninstaller: install_dir.join("unins000.exe"),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(command.get_current_dir(), Some(install_dir));
     }
 
     #[test]
