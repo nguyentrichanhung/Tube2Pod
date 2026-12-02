@@ -86,7 +86,7 @@ Linux x64 使用 `yt-dlp_linux`，macOS 使用 `yt-dlp_macos`，Windows 使用 `
 4. 卸载有两种方式：
    - **完全卸载：**打开 **Cài đặt › Gỡ cài đặt**（设置 › 卸载），输入 `GỠ CÀI ĐẶT` 确认。Tube2Pod 会先卸载程序，再删除节目、单集、音频文件、已下载的工具和配置。数据文件夹中你自己的文件会保留。命令行：`tube2pod --uninstall`。
    - **使用系统卸载程序**（Windows 设置 › 应用、在 Ubuntu 上移除软件包、在 Mac 上删除应用）：只卸载程序，保留数据，重新安装后可继续使用。在 Windows 上，卸载程序还会询问是否同时删除数据（默认：否）。
-   - systemd 服务器安装：`sudo sh /opt/tube2pod/uninstall-linux-x86_64.sh`。便携版：退出 Tube2Pod，运行 `tube2pod --uninstall-data`，然后删除解压出的文件夹。
+   - systemd 服务器安装：`sudo sh /opt/tube2pod/uninstall-linux-x86_64.sh`。便携版：退出 Tube2Pod，运行 `tube2pod --uninstall-data`（如果用配置文件启动 Tube2Pod，请加上 `--config <文件>`），然后删除解压出的文件夹。
 
 四个平台都通过了[安装包测试](https://github.com/nguyentrichanhung/Tube2Pod/actions/runs/45599981342)。每台机器均下载了所需工具，将音频样本转换为 MP3，卸载并重装后仍能读取 RSS 和 MP3。在本地 Ubuntu 上，0.1.0 版还成功将 YouTube 示例视频发布为 67 秒的播客节目。GitHub Actions 预览同一视频时，YouTube 要求 yt-dlp 登录以验证请求并非来自机器人。[诊断日志](https://github.com/nguyentrichanhung/Tube2Pod/actions/runs/45616026027/job/139211516893)
 

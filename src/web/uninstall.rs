@@ -133,7 +133,7 @@ fn instructions(kind: InstallKind, desktop_session: Option<&Path>) -> Option<&'s
             Some("Để gỡ bản cài máy chủ, chạy lệnh sudo sh /opt/tube2pod/uninstall-linux-x86_64.sh")
         }
         _ if kind == InstallKind::Portable || desktop_session.is_none() => {
-            Some("Tắt Tube2Pod, chạy tube2pod --uninstall-data, rồi xoá thư mục đã giải nén.")
+            Some("Tắt Tube2Pod, chạy tube2pod --uninstall-data với cùng tệp cấu hình đã dùng để mở Tube2Pod (thêm --config <tệp> nếu có), kiểm tra thư mục dữ liệu nó báo khớp với thư mục bên dưới, rồi xoá thư mục đã giải nén.")
         }
         _ => None,
     }
@@ -145,10 +145,12 @@ async fn index(
     Extension(detect): Extension<DetectInstall>,
     owner: Option<Extension<url::Url>>,
 ) -> AppResult<Response> {
-    let instructions = if owner.is_some() {
-        instructions(detect(), state.cfg.desktop_session.as_deref())
+    let instructions = instructions(detect(), state.cfg.desktop_session.as_deref());
+    // The admin listener is read-only: an install that needs the app gets pointed to it.
+    let instructions = if owner.is_none() {
+        instructions.or(Some(OPEN_FROM_APP))
     } else {
-        Some(OPEN_FROM_APP)
+        instructions
     };
     UninstallPage {
         csrf: token.0,
@@ -263,17 +265,19 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
+            // Purge refuses symlinked ancestors (e.g. macOS /var/folders), so use the real path.
             let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().canonicalize().unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let session = dir.path().join("desktop-session.json");
+            let session = real.as_path().join("desktop-session.json");
             std::fs::write(
                 &session,
                 format!(r#"{{"url":"http://localhost:{port}","token":"launcher-secret"}}"#),
             )
             .unwrap();
             let cfg = Config::from_lookup(|key| match key {
-                "DATA_DIR" => Some(dir.path().display().to_string()),
+                "DATA_DIR" => Some(real.as_path().display().to_string()),
                 "TUBE2POD_DESKTOP_SESSION" => Some(session.display().to_string()),
                 "PUBLIC_BASE_URL" => Some("https://pod.duckdns.org".into()),
                 _ => None,
@@ -431,13 +435,23 @@ mod tests {
         }
         assert_eq!(fixture.calls(), 0);
 
-        let page = html(
-            admin.clone().oneshot(preview_request()).await.unwrap(),
-            StatusCode::OK,
-        )
-        .await;
-        assert!(page.contains("mở Tube2Pod bằng biểu tượng ứng dụng"));
-        assert!(!page.contains(r#"name="confirm""#));
+        // Read-only page: install-specific guidance, otherwise point to the app.
+        for (detect, expected) in [
+            (
+                (|| InstallKind::Deb) as DetectInstall,
+                "mở Tube2Pod bằng biểu tượng ứng dụng",
+            ),
+            (|| InstallKind::Systemd, "uninstall-linux-x86_64.sh"),
+        ] {
+            let legacy = routes(detect).with_state(fixture.state.clone());
+            let page = html(
+                legacy.oneshot(preview_request()).await.unwrap(),
+                StatusCode::OK,
+            )
+            .await;
+            assert!(page.contains(expected), "{expected}");
+            assert!(!page.contains(r#"name="confirm""#));
+        }
 
         let response = admin.oneshot(
             Request::post("/settings")

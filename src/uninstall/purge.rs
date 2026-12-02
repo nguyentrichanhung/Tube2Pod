@@ -381,10 +381,26 @@ fn purge_target(mut target: Target, before_unlock: impl FnOnce()) -> anyhow::Res
     Ok(PurgeReport { removed, kept })
 }
 
+/// The failure note left by an earlier uninstall, opened without following links.
+pub struct FailedNote {
+    pub text: String,
+    dir: Dir,
+    file: File,
+}
+
+impl FailedNote {
+    /// Empties the file that was read, then removes its name from the data folder.
+    /// Unlinking relative to the open folder only drops that one entry, whatever it is now.
+    pub fn clear(self) -> io::Result<()> {
+        self.file.set_len(0)?;
+        drop(self.file);
+        self.dir.remove_file(OsStr::new(FAILED_NOTE))
+    }
+}
+
 /// Opens the failure note left by an earlier uninstall, without following links or
-/// touching a hard-linked file. Returns its text and the open handle, so the caller
-/// can clear exactly this file (by truncating) once the note has been shown.
-pub fn open_failed_note(dir: &Path) -> Option<(String, File)> {
+/// touching a hard-linked file.
+pub fn open_failed_note(dir: &Path) -> Option<FailedNote> {
     let dir = Dir::open_root(dir).ok()?;
     let name = OsStr::new(FAILED_NOTE);
     // A lookup alone may match a case-only alias on this volume.
@@ -396,7 +412,7 @@ pub fn open_failed_note(dir: &Path) -> Option<(String, File)> {
     let mut file = dir.open_single_link_file_for_write(name).ok()?;
     let mut text = String::new();
     io::Read::read_to_string(&mut file, &mut text).ok()?;
-    (!text.trim().is_empty()).then_some((text, file))
+    Some(FailedNote { text, dir, file })
 }
 
 fn write_failed_note(dir: &Dir, error: &anyhow::Error) -> io::Result<()> {

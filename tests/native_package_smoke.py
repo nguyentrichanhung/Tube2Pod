@@ -15,7 +15,8 @@ import time
 import urllib.request
 
 package = Path(sys.argv[1]).resolve()
-root = Path(tempfile.mkdtemp(prefix='native installer smoke '))
+# Resolve symlinked temp roots (macOS /var/folders); purge refuses linked ancestors.
+root = Path(tempfile.mkdtemp(prefix='native installer smoke ')).resolve()
 data = root / 'persistent data'
 env = os.environ.copy()
 for key in list(env):

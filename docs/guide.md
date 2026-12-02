@@ -82,11 +82,11 @@ Dùng `yt-dlp_linux` cho Linux x64, `yt-dlp_macos` cho macOS, `yt-dlp.exe` cho W
 
 1. Mở [Tube2Pod 0.1.0](https://github.com/nguyentrichanhung/Tube2Pod/releases/tag/v0.1.0) và chọn bộ cài khớp với máy trong mục **Assets**. Trên Mac, xem loại chip trong menu Apple → **Giới thiệu về máy Mac này**.
 2. Giải nén tệp tải về, mở bộ cài rồi làm theo hướng dẫn. Sau đó mở **Tube2Pod** từ Start trên Windows, danh sách ứng dụng trên Ubuntu hoặc Applications trên Mac.
-3. Kết nối Internet và bấm **Cài đặt**. Tube2Pod tự tải yt-dlp, FFmpeg và ffprobe. Khi màn hình báo sẵn sàng, bấm **Mở Tube2Pod**. 
+3. Kết nối Internet và bấm **Cài đặt**. Tube2Pod tự tải yt-dlp, FFmpeg và ffprobe. Khi màn hình báo sẵn sàng, bấm **Mở Tube2Pod**.
 4. Gỡ cài đặt có hai cách:
    - **Gỡ sạch:** vào **Cài đặt › Gỡ cài đặt**, gõ `GỠ CÀI ĐẶT` để xác nhận. Tube2Pod gỡ chương trình rồi xoá show, tập, file audio, công cụ đã tải và cấu hình. Tệp riêng của bạn trong thư mục dữ liệu được giữ lại. Từ dòng lệnh: `tube2pod --uninstall`.
    - **Gỡ bằng hệ điều hành** (Cài đặt Windows › Ứng dụng, gỡ gói trên Ubuntu, xoá app trên Mac): chỉ gỡ chương trình, dữ liệu còn nguyên để cài lại dùng tiếp. Trên Windows, trình gỡ hỏi thêm có xoá cả dữ liệu không (mặc định là Không).
-   - Bản máy chủ systemd: `sudo sh /opt/tube2pod/uninstall-linux-x86_64.sh`. Bản giải nén (portable): tắt Tube2Pod, chạy `tube2pod --uninstall-data`, rồi xoá thư mục đã giải nén.
+   - Bản máy chủ systemd: `sudo sh /opt/tube2pod/uninstall-linux-x86_64.sh`. Bản giải nén (portable): tắt Tube2Pod, chạy `tube2pod --uninstall-data` (thêm `--config <tệp>` nếu bạn mở Tube2Pod bằng tệp cấu hình), rồi xoá thư mục đã giải nén.
 
 [Kiểm thử bộ cài](https://github.com/nguyentrichanhung/Tube2Pod/actions/runs/45599981342) đã đạt trên cả bốn nền tảng. Mỗi máy đều tải công cụ, chuyển tệp âm thanh mẫu thành MP3 và đọc lại được RSS cùng MP3 sau khi gỡ rồi cài lại. Trên Ubuntu cục bộ, bản 0.1.0 cũng đã phát hành được tập dài 67 giây từ video YouTube mẫu. Khi thử cùng video trên GitHub Actions, YouTube yêu cầu yt-dlp đăng nhập để xác nhận người dùng ở bước xem trước. [Nhật ký chẩn đoán](https://github.com/nguyentrichanhung/Tube2Pod/actions/runs/45616026027/job/139211516893)
 

@@ -72,16 +72,17 @@ pub async fn index(
     let note = tokio::task::spawn_blocking(move || open_failed_note(&dir))
         .await
         .map_err(anyhow::Error::from)?;
-    let (failed_note, note_file) = note.unzip();
     let html = SettingsTemplate {
         csrf: token.0,
         settings,
-        failed_note,
+        failed_note: note
+            .as_ref()
+            .map(|note| note.text.clone())
+            .filter(|text| !text.trim().is_empty()),
     }
     .render()?;
-    if let Some(file) = note_file {
-        // Clear through the handle that was read, never by path.
-        let _ = tokio::task::spawn_blocking(move || file.set_len(0)).await;
+    if let Some(note) = note {
+        let _ = tokio::task::spawn_blocking(move || note.clear()).await;
     }
     Ok(Html(html))
 }
@@ -349,11 +350,7 @@ mod tests {
                 || html.contains("Đã huỷ &#60;hộp thoại&#62;")
         );
         assert!(html.contains("href=\"/uninstall\""));
-        // Cleared through the open handle; the empty file is removed by a later uninstall.
-        assert_eq!(std::fs::read_to_string(&note).unwrap(), "");
-        let response = send(&context, "GET", "/settings", "", Vec::new(), &[]).await;
-        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-        assert!(!std::str::from_utf8(&body).unwrap().contains("Đã huỷ"));
+        assert!(!note.exists());
     }
 
     #[cfg(unix)]

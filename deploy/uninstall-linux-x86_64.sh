@@ -20,8 +20,12 @@ if [ "$#" -eq 0 ]; then
     fi
 fi
 
+# Stop first: a loaded unit can keep running after its file is gone.
+if systemctl is-active --quiet tube2pod; then
+    systemctl stop tube2pod
+fi
 if [ -e /etc/systemd/system/tube2pod.service ]; then
-    systemctl disable --now tube2pod
+    systemctl disable tube2pod
 fi
 rm -f /etc/systemd/system/tube2pod.service
 systemctl daemon-reload
