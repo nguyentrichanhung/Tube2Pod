@@ -17,11 +17,11 @@ Direct home publishing requires no Tailscale or relay server.
 - Manage shows, episodes, queues, artwork and a separate RSS feed for each show.
 - Preview audio, publish episodes and filter the library; light, dark and system themes.
 - Pair the mobile app on your LAN using a one-use QR code; administration stays at home.
-- Publish directly through Caddy and router NAT; the desktop installer downloads media tools, and Caddy is installed separately.
+- Publish over built-in HTTPS: Tube2Pod updates Duck DNS and renews certificates. You do not need Caddy for a Duck DNS hostname.
 
 ```text
 YouTube → yt-dlp → ffmpeg → MP3 + SQLite on your home machine
-Listener → HTTPS/domain → router NAT → Caddy → public :8401
+Listener → Duck DNS hostname over HTTPS → router (TCP 443) → Tube2Pod :8443
 Owner    → http://localhost:8402 → management website
 ```
 
@@ -74,8 +74,8 @@ The desktop installer downloads media tools; manual installation below is only f
 | Native Tube2Pod | Always | Build from source or use a successful workflow artifact |
 | Standalone `yt-dlp` | Previewing/downloading audio | [Official releases](https://github.com/yt-dlp/yt-dlp#release-files) |
 | `ffmpeg` and `ffprobe` | Converting and inspecting MP3 | [FFmpeg Downloads](https://ffmpeg.org/download.html) |
-| Caddy | Public HTTPS sharing | [Caddy Install](https://caddyserver.com/docs/install) |
-| Public IP and router/NAT access | Listening outside home | Forward TCP 80/443 to Caddy |
+| Public IP and permission to configure the router | Built-in sharing from home | Forward TCP 443 to Tube2Pod |
+| Duck DNS account | Hostname for built-in sharing | [Duck DNS](https://www.duckdns.org/) |
 
 Use `yt-dlp_linux` for Linux x64, `yt-dlp_macos` for macOS and `yt-dlp.exe` for Windows. A `pip install --user` entrypoint can lose its Python module because Tube2Pod gives yt-dlp a separate HOME/cache; prefer standalone binaries. Allow enough disk space for audio and keep the machine running while listeners connect. Rust is unnecessary when using a suitable prebuilt package.
 
@@ -95,7 +95,7 @@ The Windows and macOS installers are unsigned. [Manual installation and portable
 2. Open **Show**, create a show, fill in its description/language/category and check its artwork.
 3. Open **Create episode / Tạo tập**, paste an authorized YouTube URL, select the show, wait for the preview and choose an audio track.
 4. Click **Tạo tập** and watch the queue. When **Ready / Sẵn sàng**, open the episode to preview it.
-5. Open the show's **Feed RSS** tab, complete its checklist, enable RSS and publish ready episodes. Enabling RSS requires a valid public origin.
+5. Open the show's **Feed RSS** tab, complete its checklist, enable RSS and publish ready episodes. Enabling RSS requires a valid public origin, such as the address from built-in sharing.
 6. Copy the **complete feed URL** into your podcast app. For Apple submission, use [Apple Podcasts Connect](https://podcastsconnect.apple.com/).
 
 To pair a phone on the same Wi-Fi, open **Connection / Kết nối → Tạo mã ghép cặp** and scan with Tube2Pod's mobile app. Generate a new QR per device; codes expire and are single-use. Revoke devices on the same page. See the [mobile app README](apps/mobile/README.md).
@@ -103,34 +103,13 @@ To pair a phone on the same Wi-Fi, open **Connection / Kết nối → Tạo mã
 <a id="https"></a>
 ## Home HTTPS and a free hostname
 
-1. Run `whoami`; on Windows use the part after `\`. Sign in to [DuckDNS](https://www.duckdns.org/) and create `<username>.duckdns.org` if valid and available. This is a naming suggestion, not automatic registration.
-2. Point it at your home's public IP. When the IP changes, update it using a method you manage; see the [DuckDNS API](https://www.duckdns.org/spec.jsp). Tube2Pod does not update DNS.
-3. Set `PUBLIC_BASE_URL=https://your-name.duckdns.org` and restart the server.
-4. Copy `Caddyfile.example` to `Caddyfile` (in source: `deploy/Caddyfile.example`) and replace the hostname:
+1. On the Tube2Pod machine, open **Cài đặt → Chia sẻ ra Internet** (Settings → Share on the Internet). Create a hostname at [Duck DNS](https://www.duckdns.org/), enter the name before `.duckdns.org` and your token, then select **Bật** (Enable). Keep the token private.
+2. On the router, forward **external TCP 443 → the Tube2Pod machine's LAN address on port 8443**, as shown on the sharing page. Reserve the machine's LAN address on the router and allow Tube2Pod through the firewall. **Do not forward ports 8400–8403 to the Internet.**
+3. Select **Kiểm tra lại** (Check again); if asked to wait, use the time shown on the page. Tube2Pod updates Duck DNS and issues and renews HTTPS certificates automatically. Enable the show's RSS feed and copy the complete feed URL. Test the feed, artwork and MP3 playback on 4G/5G or another outside network; localhost does not prove Internet access.
 
-```caddyfile
-your-name.duckdns.org {
-    reverse_proxy 127.0.0.1:8401
-}
-```
+If your ISP uses **CGNAT**, forwarding a port on your home router usually is not enough. Ask your ISP about a public IP. Tube2Pod does not yet include an Internet tunnel.
 
-5. Forward TCP **80/443** to the Caddy machine and allow those ports through its firewall. In a second terminal:
-
-```sh
-caddy run --config Caddyfile --adapter caddyfile
-```
-
-With correct DNS and reachable ports, Caddy [obtains and renews certificates](https://caddyserver.com/docs/automatic-https). Keep Caddy's data persistent. DNS/certificates are Internet infrastructure; the audio goes directly to your home machine without a relay.
-
-| Default port | Purpose | Scope |
-| --- | --- | --- |
-| 8400 | Existing admin listener | Loopback |
-| 8401 | RSS/audio/artwork/health | Loopback; only Caddy proxies here |
-| 8402 | Owner UI | Loopback; manage on the home machine |
-| 8403 | Mobile pairing/access | LAN |
-| 80/443 | Caddy/HTTPS | Internet NAT |
-
-**Do not forward 8400–8403 to the Internet.** Test the feed, artwork, playback and seeking over 4G/5G. Your home Wi-Fi may lack NAT loopback; localhost checks do not prove Internet access. [Detailed HTTPS guide, Vietnamese](deploy/direct-https.md).
+Already using a custom domain? Keep Caddy and set `PUBLIC_BASE_URL` to your HTTPS origin. It takes priority over built-in sharing and relay, and disables the built-in listener. See the [detailed HTTPS guide (Vietnamese)](deploy/direct-https.md).
 
 <a id="operations"></a>
 ## Operations, backup and upgrades
@@ -160,7 +139,7 @@ sudo systemctl stop tube2pod
 sudo systemctl restart tube2pod
 ```
 
-The installer creates a service account, retains existing config/data, replaces the binary/unit and restarts. Manage Caddy separately.
+The installer creates a service account, retains existing config/data, replaces the binary/unit and restarts. Manage Caddy separately only if you use the advanced custom-domain setup.
 
 ### Backup and migration
 
@@ -172,9 +151,9 @@ Cleanup runs at startup and every 24 hours:
 
 - Unreferenced/superseded audio: 7 days by default (`retention_old_audio_days`); every episode's current audio is retained. Versioned files linked to an episode use its `updated_at`; orphan files use mtime.
 - Temporary directories for `failed/cancelled/ready/published` episodes and orphan UUIDs: 24 hours by default (`retention_tmp_hours`), based on mtime. Queued/running episodes, `tmp/yt-dlp` and non-UUID directories are skipped. Both retention settings have a minimum of one day/hour respectively.
-- Canonical transcripts are not removed by retention. Automatic database backups under `backups/` contain no audio and do not replace full-data backups.
+- Canonical transcripts are not removed by retention. Automatic SQLite backups under `backups/` contain neither audio nor the Duck DNS token. Keep full-data backups private: they can include the token and certificate keys.
 
-Rotating a token invalidates the old URL immediately. Changing hostnames may break subscriptions; redirect only while you still control the old endpoint. Existing relay installations retain their [deployment guide](deploy/relay.md).
+Rotating an RSS token invalidates the old URL immediately. Changing hostnames may break subscriptions; redirect only while you still control the old endpoint. Existing relay installations retain their [deployment guide](deploy/relay.md).
 
 <details>
 <summary>Optional Tailscale for existing installations</summary>
@@ -184,7 +163,7 @@ sudo tailscale serve --bg --https=443 http://127.0.0.1:8400
 sudo tailscale funnel --bg --https=8443 http://127.0.0.1:8401
 ```
 
-Admin stays tailnet-only; Funnel exposes the public listener on 8443. PUBLIC_BASE_URL must match the Funnel origin, including `:8443`, without a trailing slash. Do not expose admin through Funnel. New installations following the Caddy guide do not require Tailscale.
+Admin stays tailnet-only; Funnel exposes the public listener on 8443. PUBLIC_BASE_URL must match the Funnel origin, including `:8443`, without a trailing slash. Do not expose admin through Funnel. Built-in sharing does not require Tailscale.
 
 </details>
 
@@ -196,9 +175,9 @@ Admin stays tailnet-only; Funnel exposes the public listener on 8443. PUBLIC_BAS
 | Missing media tool / Python module | Use standalone binaries and absolute paths; check executable permissions and version commands |
 | ffmpeg cannot find a temporary file | Check permissions/package sandboxing; a Snap build may not see the application's `/tmp` |
 | YouTube preview/download fails | Check URL, network and current yt-dlp; upstream sources can time out or become unavailable. Inspect terminal logs; a previous preview does not guarantee a later download |
-| Port already in use | Stop the conflicting process or change the matching BIND setting; update Caddy if the public port changes |
-| Feed cannot be enabled | Complete the show/owner/artwork checklist and PUBLIC_BASE_URL |
-| Feed unreachable outside home | Check DNS, public IP, NAT 80/443, firewall and both processes; test from another network |
+| Port already in use | Stop the conflicting process or change the port. If you change the sharing port, update the router rule; if you change the port Caddy proxies to, update Caddy. |
+| Feed cannot be enabled | Complete the show/owner/artwork checklist and check the public address |
+| Feed unreachable outside home | Check the domain and certificate status, public IP, TCP 443 forwarding and firewall; test from another network. If using Caddy, also check Caddy and port 80. |
 | Phone pairing fails | Use the same LAN, allow local port 8403, generate a new QR if used/expired |
 
 <a id="development"></a>

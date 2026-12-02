@@ -17,11 +17,11 @@ Không cần Tailscale hay máy chủ relay để chia sẻ trực tiếp từ n
 - Quản lý show, tập, hàng đợi, ảnh bìa và feed RSS riêng cho từng show.
 - Nghe thử, phát hành, lọc thư viện; giao diện sáng/tối/theo hệ thống.
 - Ghép app điện thoại trong LAN bằng QR một lần; quản trị chỉ ở máy nhà.
-- HTTPS trực tiếp qua Caddy và NAT; bộ cài tải công cụ media, Caddy cài riêng.
+- Chia sẻ podcast qua HTTPS tích hợp: Tube2Pod tự cập nhật Duck DNS và gia hạn chứng chỉ. Không cần Caddy nếu dùng tên miền Duck DNS.
 
 ```text
 YouTube → yt-dlp → ffmpeg → MP3 + SQLite trên máy nhà
-Người nghe → HTTPS/tên miền → router NAT → Caddy → public :8401
+Người nghe → HTTPS/tên miền Duck DNS → router (TCP 443) → Tube2Pod :8443
 Chủ máy  → http://localhost:8402 → web quản trị
 ```
 
@@ -70,8 +70,8 @@ Bộ cài ứng dụng tự tải công cụ media; hướng dẫn cài thủ c�
 | Tube2Pod native | Luôn cần | Build từ source hoặc artifact của workflow thành công |
 | `yt-dlp` standalone | Xem trước/tải audio | [Bản chính thức](https://github.com/yt-dlp/yt-dlp#release-files) |
 | `ffmpeg` và `ffprobe` | Chuyển và kiểm tra MP3 | [FFmpeg Downloads](https://ffmpeg.org/download.html) |
-| Caddy | Chia sẻ HTTPS ra Internet | [Caddy Install](https://caddyserver.com/docs/install) |
-| IP public, quyền NAT/router | Truy cập từ ngoài nhà | TCP 80/443 tới máy chạy Caddy |
+| IP công khai, quyền cấu hình router | Chia sẻ tích hợp từ nhà | Chuyển tiếp TCP 443 tới Tube2Pod |
+| Tài khoản Duck DNS | Tên miền cho chia sẻ tích hợp | [Duck DNS](https://www.duckdns.org/) |
 
 Dùng `yt-dlp_linux` cho Linux x64, `yt-dlp_macos` cho macOS, `yt-dlp.exe` cho Windows. Bản `pip install --user` có thể mất module Python vì ứng dụng chạy yt-dlp với HOME/cache riêng; ưu tiên standalone. Máy cần đủ chỗ lưu audio và luôn hoạt động khi người nghe truy cập. Không cần Rust nếu đã có gói native phù hợp.
 
@@ -126,8 +126,10 @@ FFMPEG_PATH=C:\Media Tools\ffmpeg.exe
 FFPROBE_PATH=C:\Media Tools\ffprobe.exe
 # Tùy chọn; nên nằm ngoài thư mục gói
 DATA_DIR=C:\Tube2Pod data
-# Chỉ đặt khi đã có hostname HTTPS
-# PUBLIC_BASE_URL=https://ten-ban.duckdns.org
+# Chỉ đặt cho tên miền HTTPS do bạn quản lý (ví dụ qua Caddy)
+# PUBLIC_BASE_URL=https://podcast.example.com
+# Tuỳ chọn: địa chỉ lắng nghe của tính năng chia sẻ tích hợp
+# BIND_SHARING=0.0.0.0:8443
 ```
 
 File UTF-8 gồm `KEY=VALUE`; hỗ trợ BOM/CRLF, dòng trống, comment đầu dòng `#` và cặp nháy bao value. Không nội suy `$HOME`, `~`, lệnh shell, escape hay comment cuối dòng. Key trùng/dòng sai gây lỗi. Ưu tiên: **biến môi trường không rỗng → file → mặc định**. Launcher đổi thư mục làm việc sang thư mục gói; dùng đường dẫn tuyệt đối cho công cụ và dữ liệu.
@@ -148,7 +150,7 @@ File UTF-8 gồm `KEY=VALUE`; hỗ trợ BOM/CRLF, dòng trống, comment đầu
 
 Nếu PowerShell chặn script, chạy binary trực tiếp: ` .\tube2pod.exe --config .\tube2pod.env `. Không cần tắt bảo vệ toàn hệ điều hành.
 
-Mở **[http://localhost:8402](http://localhost:8402)** trên máy chạy server, hoặc địa chỉ owner được in ra nếu đổi cổng. Giữ terminal mở; **Ctrl+C** dừng server, đóng tab browser không dừng server. Windows/macOS không tự chạy nền hoặc tự khởi động cùng máy. Caddy là tiến trình riêng.
+Mở **[http://localhost:8402](http://localhost:8402)** trên máy chạy server, hoặc địa chỉ owner được in ra nếu đổi cổng. Giữ terminal mở; **Ctrl+C** dừng server, đóng tab browser không dừng server. Windows/macOS không tự chạy nền hoặc tự khởi động cùng máy. Nếu dùng Caddy với tên miền riêng, chạy Caddy thành tiến trình riêng.
 
 <a id="usage"></a>
 ## Tạo và chia sẻ podcast
@@ -157,7 +159,7 @@ Mở **[http://localhost:8402](http://localhost:8402)** trên máy chạy server
 2. Mở **Show**: tạo show, điền mô tả/ngôn ngữ/danh mục và kiểm tra ảnh bìa.
 3. Mở **Tạo tập**: dán URL YouTube có quyền sử dụng, chọn show, chờ preview và chọn bản audio.
 4. Nhấn **Tạo tập**, theo dõi hàng đợi; khi **Sẵn sàng**, mở tập để nghe thử.
-5. Vào show → **Feed RSS**, hoàn tất checklist, bật feed và phát hành các tập sẵn sàng. Cần public origin hợp lệ để bật RSS.
+5. Vào show → **Feed RSS**, hoàn tất checklist, bật feed và phát hành các tập sẵn sàng. Cần địa chỉ công khai hợp lệ để bật RSS, chẳng hạn địa chỉ từ chia sẻ tích hợp.
 6. Sao chép **toàn bộ URL feed** và thêm vào app podcast. Nếu gửi lên Apple Podcasts, dùng [Apple Podcasts Connect](https://podcastsconnect.apple.com/).
 
 Ghép điện thoại trong cùng Wi-Fi: **Kết nối → Tạo mã ghép cặp**, quét bằng app Tube2Pod; tạo QR mới cho mỗi thiết bị. QR dùng một lần/có hạn; thu hồi thiết bị ở cùng trang. Xem [app mobile](../apps/mobile/README.md).
@@ -165,34 +167,13 @@ Ghép điện thoại trong cùng Wi-Fi: **Kết nối → Tạo mã ghép cặp
 <a id="https"></a>
 ## HTTPS tại nhà và tên miền miễn phí
 
-1. Xem username bằng `whoami`; trên Windows dùng phần sau dấu `\`. Đăng nhập [DuckDNS](https://www.duckdns.org/) và tạo `<username>.duckdns.org` nếu hợp lệ/còn trống. Đây là gợi ý tên, không tự đăng ký.
-2. Trỏ hostname tới IP public của nhà. Khi IP đổi, cập nhật qua phương thức bạn quản lý theo [DuckDNS API](https://www.duckdns.org/spec.jsp). Tube2Pod không tự cập nhật DNS.
-3. Đặt `PUBLIC_BASE_URL=https://hostname-cua-ban.duckdns.org` rồi restart server.
-4. Copy `Caddyfile.example` thành `Caddyfile` (trong source: `deploy/Caddyfile.example`), thay hostname:
+1. Mở **Cài đặt → Chia sẻ ra Internet** trên máy chạy Tube2Pod. Tạo tên miền phụ trên [Duck DNS](https://www.duckdns.org/), nhập phần tên trước `.duckdns.org` và token vào trang cài đặt, rồi bấm **Bật**. Không chia sẻ token.
+2. Trên router, chuyển tiếp **TCP 443 bên ngoài → địa chỉ mạng nội bộ của máy chạy Tube2Pod, cổng 8443** theo hướng dẫn trên trang. Đặt IP cố định cho máy trên router và cho phép Tube2Pod qua tường lửa. **Không chuyển tiếp 8400–8403 ra Internet.**
+3. Bấm **Kiểm tra lại**; nếu cần, chờ đến giờ được thử lại. Tube2Pod tự cập nhật Duck DNS và tự cấp, gia hạn chứng chỉ. Bật RSS cho show rồi sao chép toàn bộ URL feed. Kiểm tra feed, ảnh bìa và MP3 từ 4G/5G hoặc mạng ngoài nhà; localhost không chứng minh truy cập được từ Internet.
 
-```caddyfile
-hostname-cua-ban.duckdns.org {
-    reverse_proxy 127.0.0.1:8401
-}
-```
+Nếu nhà mạng dùng **CGNAT**, chuyển tiếp cổng trên router nhà thường không đủ. Hỏi nhà mạng cách xin IP công khai. Tube2Pod chưa tích hợp đường hầm Internet.
 
-5. NAT TCP **80/443** tới máy chạy Caddy, cho phép hai cổng này qua firewall. Terminal thứ hai:
-
-```sh
-caddy run --config Caddyfile --adapter caddyfile
-```
-
-Với DNS/cổng đúng, Caddy [cấp và gia hạn chứng chỉ](https://caddyserver.com/docs/automatic-https). Giữ dữ liệu Caddy bền vững. DNS/chứng chỉ là dịch vụ hạ tầng; luồng audio đi thẳng về máy nhà, không qua relay.
-
-| Cổng mặc định | Mục đích | Phạm vi |
-| --- | --- | --- |
-| 8400 | Admin cũ | Loopback |
-| 8401 | RSS/audio/cover/health | Loopback; chỉ Caddy proxy tới đây |
-| 8402 | Owner UI | Loopback; quản trị trên máy nhà |
-| 8403 | Ghép/kết nối app | LAN |
-| 80/443 | Caddy/HTTPS | NAT từ Internet |
-
-**Không NAT 8400–8403 ra Internet.** Dùng 4G/5G kiểm tra feed, ảnh, phát và tua MP3. Wi-Fi nhà có thể thiếu NAT loopback; kiểm tra localhost không chứng minh truy cập Internet. Xem [hướng dẫn HTTPS chi tiết](../deploy/direct-https.md).
+Đã dùng tên miền riêng? Giữ Caddy và đặt `PUBLIC_BASE_URL` theo địa chỉ HTTPS của bạn. Khi biến này được đặt, chia sẻ tích hợp bị khoá; địa chỉ cấu hình sẵn được ưu tiên trước chia sẻ tích hợp và relay. Xem [hướng dẫn HTTPS chi tiết](../deploy/direct-https.md).
 
 <a id="operations"></a>
 ## Vận hành, backup và nâng cấp
@@ -222,7 +203,7 @@ sudo systemctl stop tube2pod
 sudo systemctl restart tube2pod
 ```
 
-Installer tạo tài khoản dịch vụ, giữ env/data hiện có, thay binary/unit và restart. Caddy vẫn được quản lý riêng.
+Installer tạo tài khoản dịch vụ, giữ env/data hiện có, thay binary/unit và restart. Chỉ chạy và quản lý Caddy riêng nếu dùng cách nâng cao với tên miền riêng.
 
 ### Backup và migration
 
@@ -234,9 +215,9 @@ Cleanup chạy lúc khởi động và mỗi 24 giờ:
 
 - Audio cũ/không còn được tham chiếu: mặc định 7 ngày (`retention_old_audio_days`); giữ audio hiện tại của mọi tập. File phiên bản gắn với tập tính theo `updated_at`, file mồ côi theo mtime.
 - Thư mục tạm của tập `failed/cancelled/ready/published` và UUID mồ côi: mặc định 24 giờ (`retention_tmp_hours`), theo mtime; bỏ qua queued/running, `tmp/yt-dlp` và thư mục không phải UUID. Hai giá trị retention được giới hạn tối thiểu 1 ngày/giờ.
-- Transcript chuẩn không bị retention xóa. Backup database tự động trong `backups/` không chứa audio và không thay bản sao toàn bộ dữ liệu.
+- Transcript chuẩn không bị retention xóa. Bản sao SQLite tự động trong `backups/` không chứa audio hay token Duck DNS. Bản sao toàn bộ dữ liệu có thể chứa token và khoá chứng chỉ, nên giữ riêng tư.
 
-Đổi token vô hiệu URL cũ ngay lập tức. Đổi hostname có thể làm hỏng đăng ký hiện có; chỉ redirect khi còn kiểm soát địa chỉ cũ. Triển khai relay cũ vẫn có [hướng dẫn riêng](../deploy/relay.md).
+Đổi token RSS vô hiệu URL cũ ngay lập tức. Đổi hostname có thể làm hỏng đăng ký hiện có; chỉ redirect khi còn kiểm soát địa chỉ cũ. Triển khai relay cũ vẫn có [hướng dẫn riêng](../deploy/relay.md).
 
 <details>
 <summary>Tailscale tùy chọn cho triển khai đã dùng từ trước</summary>
@@ -246,7 +227,7 @@ sudo tailscale serve --bg --https=443 http://127.0.0.1:8400
 sudo tailscale funnel --bg --https=8443 http://127.0.0.1:8401
 ```
 
-Admin chỉ trong tailnet; public qua Funnel 8443. PUBLIC_BASE_URL phải khớp origin Funnel, gồm `:8443`, không có dấu `/` cuối. Không expose admin bằng Funnel. Cài mới theo hướng dẫn Caddy ở trên không cần Tailscale.
+Admin chỉ trong tailnet; public qua Funnel 8443. PUBLIC_BASE_URL phải khớp origin Funnel, gồm `:8443`, không có dấu `/` cuối. Không expose admin bằng Funnel. Chia sẻ tích hợp không cần Tailscale.
 
 </details>
 
@@ -258,9 +239,9 @@ Admin chỉ trong tailnet; public qua Funnel 8443. PUBLIC_BASE_URL phải khớp
 | Không tìm thấy media tool / thiếu Python module | Dùng standalone và đường dẫn tuyệt đối; kiểm tra quyền chạy và lệnh version |
 | ffmpeg không thấy file trong thư mục tạm | Kiểm tra quyền/sandbox của bản cài; bản Snap có thể không thấy `/tmp` của ứng dụng |
 | Preview/tải YouTube thất bại | Kiểm tra URL, mạng và yt-dlp mới nhất; nguồn ngoài có thể timeout/đổi khả dụng. Kiểm tra log terminal, không coi preview cũ là bảo đảm lần tải sau |
-| Cổng đang được dùng | Dừng đúng tiến trình xung đột hoặc đổi BIND tương ứng; public đổi cổng thì sửa upstream Caddy |
-| Không bật được feed | Hoàn tất checklist show/chủ sở hữu/bìa và PUBLIC_BASE_URL |
-| Feed không mở ngoài nhà | Kiểm tra DNS, IP public, NAT 80/443, firewall và cả hai tiến trình; thử mạng ngoài |
+| Cổng đang được dùng | Dừng tiến trình chiếm cổng hoặc đổi cổng. Nếu đổi cổng chia sẻ tích hợp, sửa quy tắc router; nếu đổi cổng mà Caddy trỏ tới, sửa cấu hình Caddy. |
+| Không bật được feed | Hoàn tất danh sách kiểm tra show/chủ sở hữu/bìa và kiểm tra địa chỉ công khai |
+| Feed không mở ngoài nhà | Kiểm tra trạng thái tên miền/chứng chỉ, IP công khai, chuyển tiếp TCP 443 và tường lửa; thử mạng ngoài. Nếu dùng Caddy, kiểm tra thêm Caddy và cổng 80. |
 | Không ghép được điện thoại | Cùng LAN, cho phép 8403 trong mạng nội bộ, tạo QR mới nếu đã dùng/hết hạn |
 
 <a id="development"></a>
