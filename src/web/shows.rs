@@ -673,6 +673,7 @@ mod tests {
                 cfg: Arc::new(cfg),
                 notify: Arc::new(Notify::new()),
                 relay: Default::default(),
+                sharing: Default::default(),
             },
             _dir: dir,
         }

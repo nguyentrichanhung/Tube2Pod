@@ -1,11 +1,14 @@
 use anyhow::{bail, Context};
-use std::path::PathBuf;
+use std::{net::SocketAddr, path::PathBuf};
 use url::Url;
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind_admin: String,
     pub bind_public: String,
+    pub bind_sharing: SocketAddr,
+    pub acme_directory: Url,
+    pub duckdns_update_url: Url,
     pub bind_owner: String,
     pub public_base_url: Option<Url>,
     pub data_dir: PathBuf,
@@ -40,6 +43,22 @@ impl Config {
             bind_admin: value("BIND_ADMIN", Some("127.0.0.1:8400")).unwrap(),
             bind_public: value("BIND_PUBLIC", Some("127.0.0.1:8401")).unwrap(),
             bind_owner: value("BIND_OWNER", Some("127.0.0.1:8402")).unwrap(),
+            bind_sharing: value("BIND_SHARING", Some("0.0.0.0:8443"))
+                .unwrap()
+                .parse()
+                .context("invalid BIND_SHARING")?,
+            acme_directory: Url::parse(
+                &value(
+                    "ACME_DIRECTORY",
+                    Some("https://acme-v02.api.letsencrypt.org/directory"),
+                )
+                .unwrap(),
+            )
+            .context("invalid ACME_DIRECTORY")?,
+            duckdns_update_url: Url::parse(
+                &value("DUCKDNS_UPDATE_URL", Some("https://www.duckdns.org/update")).unwrap(),
+            )
+            .context("invalid DUCKDNS_UPDATE_URL")?,
             public_base_url,
             data_dir: PathBuf::from(value("DATA_DIR", Some("./data")).unwrap()),
             ytdlp_path: value("YTDLP_PATH", Some("yt-dlp")).unwrap(),

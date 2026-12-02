@@ -1,6 +1,6 @@
 use std::{
     io::{self, Write},
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -22,7 +22,7 @@ use rustls_acme::{
     ResolvesServerCertAcme,
 };
 use sha2::{Digest, Sha256};
-use tokio::{sync::mpsc, task::AbortHandle};
+use tokio::{sync::mpsc, task::AbortHandle, time::Instant};
 use url::Url;
 
 #[derive(Debug)]
@@ -40,7 +40,7 @@ pub enum CertEvent {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum CertFailure {
     Unreachable,
     RateLimited,
@@ -56,6 +56,45 @@ pub async fn serve_https(
     handle: Handle<SocketAddr>,
     events: mpsc::Sender<CertEvent>,
 ) -> anyhow::Result<()> {
+    let socket = TcpListener::bind(addr)?;
+    socket.set_nonblocking(true)?;
+    serve_https_listener(
+        domain,
+        cache_dir,
+        directory,
+        Listener {
+            socket,
+            handle,
+            start_after: Instant::now(),
+            failures: 0,
+        },
+        app,
+        events,
+    )
+    .await
+}
+
+pub(super) struct Listener {
+    pub socket: TcpListener,
+    pub handle: Handle<SocketAddr>,
+    pub start_after: Instant,
+    pub failures: u32,
+}
+
+pub(super) async fn serve_https_listener(
+    domain: String,
+    cache_dir: PathBuf,
+    directory: Url,
+    listener: Listener,
+    app: axum::Router,
+    events: mpsc::Sender<CertEvent>,
+) -> anyhow::Result<()> {
+    let Listener {
+        socket,
+        handle,
+        start_after,
+        mut failures,
+    } = listener;
     let mut builder = tokio::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -78,7 +117,7 @@ pub async fn serve_https(
     let pebble_client = tests::pebble_client_config(&directory)?;
     let new_state = move |domains: &[String], cache_dir: &Path, directory: &Url| {
         let acme = AcmeConfig::new(domains)
-            .cache(AtomicCache(cache_dir.to_owned()))
+            .cache(AtomicCache(cache_dir.to_owned(), Some(start_after)))
             .directory(directory.as_str());
         #[cfg(test)]
         let acme = match &pebble_client {
@@ -105,11 +144,11 @@ pub async fn serve_https(
         if listening.listening().await.is_none() {
             return;
         }
-        let cache = AtomicCache(cache_dir.clone());
-        let mut failures = 0u32;
+        let cache = AtomicCache(cache_dir.clone(), None);
+        let mut first_state = true;
         let mut fresh_validation = false;
         while let Some(event) = state.next().await {
-            let (event, retry_at) = match event {
+            let (event, restart_order) = match event {
                 Ok(EventOk::DeployedNewCert) => {
                     // The CA may issue using a previous authorization without probing us.
                     fresh_validation = {
@@ -125,7 +164,7 @@ pub async fn serve_https(
                     if restored {
                         *resolver.deployed.write().unwrap() = Some(state.resolver());
                         // Internal retries re-read the cache; only the initial restore is an event.
-                        if failures > 0 {
+                        if !first_state {
                             continue;
                         }
                     } else {
@@ -146,16 +185,14 @@ pub async fn serve_https(
                             ),
                         },
                     };
-                    (event, None)
+                    (event, false)
                 }
                 Err(error @ (EventError::Order(_) | EventError::NewCertParse(_))) => {
-                    failures = failures.saturating_add(1);
-                    let deadline = tokio::time::Instant::now() + retry_delay(failures);
                     let kind = match error {
                         EventError::Order(error) => order_failure(&error),
                         _ => CertFailure::Other("Không đọc được chứng chỉ HTTPS mới.".into()),
                     };
-                    (CertEvent::Failed { kind }, Some(deadline))
+                    (CertEvent::Failed { kind }, true)
                 }
                 Err(_) => (
                     CertEvent::Failed {
@@ -163,30 +200,43 @@ pub async fn serve_https(
                             "Không đọc hoặc lưu được thông tin chứng chỉ HTTPS.".into(),
                         ),
                     },
-                    None,
+                    false,
                 ),
                 Ok(_) => continue,
+            };
+            let retry_at = if matches!(&event, CertEvent::Failed { .. }) {
+                failures = failures.saturating_add(1);
+                Some(Instant::now() + retry_delay(failures))
+            } else {
+                None
             };
             if events.send(event).await.is_err() {
                 return;
             }
             if let Some(deadline) = retry_at {
-                // Discard the upstream retry timer, which can wait longer than our cap.
-                // The separate deployed resolver keeps serving HTTPS during this wait.
-                *resolver.challenge.write().unwrap() = None;
-                resolver.challenge_seen.store(false, Ordering::Relaxed);
-                drop(state);
-                tokio::time::sleep_until(deadline).await;
-                state = new_state(&domains, &cache_dir, &directory);
-                *resolver.challenge.write().unwrap() = Some(state.resolver());
+                if restart_order {
+                    // Replace the upstream retry timer, keeping the deployed cert available.
+                    *resolver.challenge.write().unwrap() = None;
+                    resolver.challenge_seen.store(false, Ordering::Relaxed);
+                    drop(state);
+                    tokio::time::sleep_until(deadline).await;
+                    state = new_state(&domains, &cache_dir, &directory);
+                    *resolver.challenge.write().unwrap() = Some(state.resolver());
+                    first_state = false;
+                } else {
+                    tokio::time::sleep_until(deadline).await;
+                }
             }
         }
     });
     let _poller_guard = AbortOnDrop(poller.abort_handle());
-    axum_server::bind_rustls(addr, RustlsConfig::from_config(Arc::new(tls)))
+    let result = axum_server::from_tcp_rustls(socket, RustlsConfig::from_config(Arc::new(tls)))?
         .handle(handle)
         .serve(app.into_make_service())
-        .await?;
+        .await;
+    poller.abort();
+    let _ = poller.await;
+    result?;
     Ok(())
 }
 
@@ -228,7 +278,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-struct AtomicCache(PathBuf);
+struct AtomicCache(PathBuf, Option<Instant>);
 
 impl AtomicCache {
     fn entry(&self, kind: &str, names: &[String], directory: &str) -> PathBuf {
@@ -276,6 +326,11 @@ impl AccountCache for AtomicCache {
         contact: &[String],
         directory: &str,
     ) -> io::Result<Option<Vec<u8>>> {
+        // rustls-acme loads the certificate before the account. Restore service
+        // immediately, but do not start an order until the persisted deadline.
+        if let Some(deadline) = self.1 {
+            tokio::time::sleep_until(deadline).await;
+        }
         Self::read(self.entry("account", contact, directory)).await
     }
 
@@ -396,7 +451,7 @@ mod tests {
     #[tokio::test]
     async fn cache_replaces_entries_without_overwriting_the_old_files() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = AtomicCache(dir.path().to_owned());
+        let cache = AtomicCache(dir.path().to_owned(), None);
         let snapshots = tempfile::tempdir().unwrap();
         let domains = ["sharing.example.test".to_owned()];
         let directory = "https://127.0.0.1/directory";
