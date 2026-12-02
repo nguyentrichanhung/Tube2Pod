@@ -12,7 +12,7 @@ use crate::{
 use askama::Template;
 use axum::{
     extract::{rejection::FormRejection, Request, State},
-    http::{header, uri::Authority, HeaderMap, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::get,
@@ -24,6 +24,8 @@ use unicode_normalization::UnicodeNormalization;
 
 const CONFIRMATION: &str = "GỠ CÀI ĐẶT";
 const WRONG_CONFIRMATION: &str = "Gõ đúng GỠ CÀI ĐẶT để xác nhận";
+const OPEN_FROM_APP: &str =
+    "Hãy mở Tube2Pod bằng biểu tượng ứng dụng trên máy này rồi vào Cài đặt › Gỡ cài đặt.";
 const UNREACHABLE: &str =
     "Không liên lạc được với Tube2Pod Desktop. Hãy mở lại Tube2Pod rồi thử lại.";
 
@@ -38,41 +40,13 @@ pub(super) fn routes(detect: DetectInstall) -> Router<AppState> {
         .layer(middleware::from_fn(super::errors::html_errors))
 }
 
-async fn local_uninstall_origin(mut request: Request, next: Next) -> Response {
-    // The owner listener has already validated its exact localhost origin.
-    if request.extensions().get::<url::Url>().is_none() {
-        let Some(origin) = legacy_loopback_origin(request.headers()) else {
-            return StatusCode::FORBIDDEN.into_response();
-        };
-        let allowed = match request.headers().get(header::ORIGIN) {
-            Some(value) => {
-                value.to_str().ok() == Some(origin.origin().ascii_serialization().as_str())
-            }
-            // A proxy may rewrite Host to localhost; require the browser's origin for POST.
-            None => request.method() != Method::POST,
-        };
-        if !allowed {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        request.extensions_mut().insert(origin);
+async fn local_uninstall_origin(request: Request, next: Next) -> Response {
+    // Only the owner listener (exact localhost origin, checked upstream) may start an
+    // uninstall. The admin listener can sit behind a proxy, so it only shows instructions.
+    if request.extensions().get::<url::Url>().is_none() && request.method() != Method::GET {
+        return StatusCode::FORBIDDEN.into_response();
     }
     next.run(request).await
-}
-
-fn legacy_loopback_origin(headers: &HeaderMap) -> Option<url::Url> {
-    let host = headers
-        .get(header::HOST)?
-        .to_str()
-        .ok()?
-        .parse::<Authority>()
-        .ok()?;
-    let origin = url::Url::parse(&format!("http://{host}")).ok()?;
-    let local = match origin.host()? {
-        url::Host::Domain(domain) => domain == "localhost",
-        url::Host::Ipv4(ip) => ip.is_loopback(),
-        url::Host::Ipv6(ip) => ip.is_loopback(),
-    };
-    (local && origin.username().is_empty() && origin.password().is_none()).then_some(origin)
 }
 
 pub(super) fn detect_current() -> InstallKind {
@@ -169,8 +143,13 @@ async fn index(
     State(state): State<AppState>,
     Extension(token): Extension<CsrfToken>,
     Extension(detect): Extension<DetectInstall>,
+    owner: Option<Extension<url::Url>>,
 ) -> AppResult<Response> {
-    let instructions = instructions(detect(), state.cfg.desktop_session.as_deref());
+    let instructions = if owner.is_some() {
+        instructions(detect(), state.cfg.desktop_session.as_deref())
+    } else {
+        Some(OPEN_FROM_APP)
+    };
     UninstallPage {
         csrf: token.0,
         preview: Some(Preview::load(&state, instructions, None).await?),
@@ -258,7 +237,7 @@ mod tests {
     use crate::{config::Config, mobile_api, web};
     use axum::{
         body::{to_bytes, Body},
-        http::Request,
+        http::{header, Request},
         routing::post,
     };
     use std::sync::{
@@ -332,7 +311,10 @@ mod tests {
         }
 
         fn router(&self, detect: fn() -> InstallKind) -> Router {
-            routes(detect).with_state(self.state.clone())
+            // Stand in for the owner listener, which has validated the localhost origin.
+            routes(detect)
+                .layer(Extension(url::Url::parse("http://localhost").unwrap()))
+                .with_state(self.state.clone())
         }
 
         fn calls(&self) -> usize {
@@ -432,40 +414,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_uninstall_rejects_proxied_browser_requests() {
+    async fn admin_listener_never_starts_uninstall() {
         let fixture = Fixture::new().await;
-        let router = fixture.router(|| InstallKind::Deb);
-        for (host, origin) in [
-            ("pod.example.test", Some("https://pod.example.test")),
-            ("localhost", Some("https://pod.example.test")),
-            ("localhost", None),
-        ] {
+        let admin = web::admin_router(fixture.state.clone());
+        // Even a loopback-looking request with a matching origin may come through a proxy.
+        for host in ["localhost", "127.0.0.1", "[::1]", "pod.example.test"] {
             let mut request = submit("GỠ CÀI ĐẶT", true);
             request
                 .headers_mut()
                 .insert(header::HOST, host.parse().unwrap());
-            request.headers_mut().remove(header::ORIGIN);
-            if let Some(origin) = origin {
-                request
-                    .headers_mut()
-                    .insert(header::ORIGIN, origin.parse().unwrap());
-            }
-            let response = router.clone().oneshot(request).await.unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::FORBIDDEN,
-                "{host}, {origin:?}"
-            );
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, format!("http://{host}").parse().unwrap());
+            let response = admin.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{host}");
         }
         assert_eq!(fixture.calls(), 0);
 
-        let admin = web::admin_router(fixture.state.clone());
-        let mut request = preview_request();
-        request
-            .headers_mut()
-            .insert(header::HOST, "pod.example.test".parse().unwrap());
-        let response = admin.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let page = html(
+            admin.clone().oneshot(preview_request()).await.unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert!(page.contains("mở Tube2Pod bằng biểu tượng ứng dụng"));
+        assert!(!page.contains(r#"name="confirm""#));
 
         let response = admin.oneshot(
             Request::post("/settings")
@@ -479,21 +451,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_uninstall_accepts_matching_loopback_origins() {
+    async fn owner_listener_starts_uninstall() {
         let fixture = Fixture::new().await;
-        let router = fixture.router(|| InstallKind::Deb);
-        for host in ["localhost", "127.0.0.1", "[::1]"] {
-            let mut request = submit("GỠ CÀI ĐẶT", true);
-            request
-                .headers_mut()
-                .insert(header::HOST, host.parse().unwrap());
-            request
-                .headers_mut()
-                .insert(header::ORIGIN, format!("http://{host}").parse().unwrap());
-            let response = router.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK, "{host}");
-        }
-        assert_eq!(fixture.calls(), 3);
+        let owner = web::owner_router(
+            fixture.state.clone(),
+            url::Url::parse("http://localhost:8402").unwrap(),
+        );
+        let mut request = submit("GỠ CÀI ĐẶT", true);
+        request
+            .headers_mut()
+            .insert(header::HOST, "localhost:8402".parse().unwrap());
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, "http://localhost:8402".parse().unwrap());
+        let response = owner.oneshot(request).await.unwrap();
+        // Detection uses the real test binary; any outcome is fine except a refused origin.
+        assert_ne!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
