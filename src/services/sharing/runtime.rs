@@ -790,9 +790,8 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         });
-        let cfg = crate::config::Config::from_lookup(|key| match key {
+        let mut cfg = crate::config::Config::from_lookup(|key| match key {
             "DATA_DIR" => Some(dir.to_string_lossy().into_owned()),
-            "BIND_SHARING" => Some(bind.into()),
             "DUCKDNS_UPDATE_URL" => Some(endpoint.clone()),
             // A non-HTTP URL is rejected locally; the test never contacts a CA.
             "ACME_DIRECTORY" => Some(format!("file://{}/absent", dir.display())),
@@ -800,6 +799,8 @@ pub(crate) mod tests {
             _ => None,
         })
         .unwrap();
+        // Production config refuses port 0; tests need an OS-chosen port.
+        cfg.bind_sharing = bind.parse().unwrap();
         AppState {
             pool: crate::db::test_pool().await,
             cfg: Arc::new(cfg),

@@ -45,8 +45,13 @@ impl Config {
             bind_owner: value("BIND_OWNER", Some("127.0.0.1:8402")).unwrap(),
             bind_sharing: value("BIND_SHARING", Some("0.0.0.0:8443"))
                 .unwrap()
-                .parse()
-                .context("invalid BIND_SHARING")?,
+                .parse::<std::net::SocketAddr>()
+                .context("invalid BIND_SHARING")
+                .and_then(|addr| {
+                    // The router guide must name the real port, so the OS may not pick one.
+                    anyhow::ensure!(addr.port() != 0, "BIND_SHARING needs a fixed port");
+                    Ok(addr)
+                })?,
             acme_directory: Url::parse(
                 &value(
                     "ACME_DIRECTORY",
@@ -75,6 +80,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_bind_needs_a_fixed_port() {
+        let error = Config::from_lookup(env(&[
+            ("BIND_SHARING", "192.168.1.20:0"),
+            ("DATA_DIR", "/tmp/tube2pod-test"),
+        ]))
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("fixed port"));
+        let cfg = Config::from_lookup(env(&[
+            ("BIND_SHARING", "192.168.1.20:9443"),
+            ("DATA_DIR", "/tmp/tube2pod-test"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.bind_sharing.port(), 9443);
+    }
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |key| {

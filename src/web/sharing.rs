@@ -141,10 +141,7 @@ fn render(state: &AppState, token: CsrfToken, notice: Option<String>) -> AppResu
             std::net::SocketAddr::V6(addr) => format!("[{}]", addr.ip()),
         }
     };
-    let port = match bind.port() {
-        0 => 8443,
-        port => port,
-    };
+    let port = bind.port();
     Ok(Html(
         SharingTemplate {
             csrf: token.0,
@@ -585,11 +582,19 @@ mod tests {
             ("[::]:0", lan_host.as_str()),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let state = fixture(dir.path(), bind, None).await;
+            // Production config needs a fixed port; borrow a free one for this bind.
+            let free: std::net::SocketAddr = bind.parse().unwrap();
+            let port = std::net::TcpListener::bind(free)
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let bind = std::net::SocketAddr::new(free.ip(), port).to_string();
+            let state = fixture(dir.path(), &bind, None).await;
             assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
             let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
             state.sharing.shutdown().await;
-            assert!(html.contains(&format!("{host}:8443")), "bind: {bind}");
+            assert!(html.contains(&format!("{host}:{port}")), "bind: {bind}");
             assert!(html.contains("TCP cổng 443"));
         }
     }
