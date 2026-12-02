@@ -78,7 +78,8 @@ pub fn current_kind(exe: &Path) -> InstallKind {
     confirm_kind(
         exe,
         os,
-        detect(exe, os, &siblings, dpkg_owns_exe),
+        &siblings,
+        dpkg_owns_exe,
         || {
             Command::new("/usr/sbin/pkgutil")
                 .args(["--pkg-info", MAC_PACKAGE_ID])
@@ -92,18 +93,31 @@ pub fn current_kind(exe: &Path) -> InstallKind {
 fn confirm_kind(
     exe: &Path,
     os: &str,
-    candidate: InstallKind,
+    siblings: &[String],
+    dpkg_owns_exe: bool,
     mac_receipt: impl FnOnce() -> bool,
     inno_registry: impl FnOnce() -> Option<String>,
 ) -> InstallKind {
-    match candidate {
+    if os == "windows" {
+        if let Some(value) = inno_registry() {
+            return registered_inno_uninstaller(exe, &value)
+                .map_or(InstallKind::Portable, |uninstaller| {
+                    InstallKind::WindowsInno { uninstaller }
+                });
+        }
+        // Without a registration, a shared directory may contain another app's uninstaller.
+        if siblings
+            .iter()
+            .filter(|name| is_inno_uninstaller(name))
+            .nth(1)
+            .is_some()
+        {
+            return InstallKind::Portable;
+        }
+    }
+    match detect(exe, os, siblings, dpkg_owns_exe) {
         InstallKind::MacPkg { .. } if !mac_receipt() => InstallKind::Portable,
-        InstallKind::Portable if os == "windows" => inno_registry()
-            .and_then(|value| registered_inno_uninstaller(exe, &value))
-            .map_or(InstallKind::Portable, |uninstaller| {
-                InstallKind::WindowsInno { uninstaller }
-            }),
-        _ => candidate,
+        kind => kind,
     }
 }
 
@@ -277,13 +291,12 @@ mod tests {
     #[test]
     fn mac_app_requires_a_package_receipt_at_runtime() {
         let exe = Path::new("/Applications/Tube2Pod.app/Contents/MacOS/tube2pod");
-        let candidate = || detect(exe, "macos", &[], false);
         assert_eq!(
-            confirm_kind(exe, "macos", candidate(), || false, || None),
+            confirm_kind(exe, "macos", &[], false, || false, || None),
             InstallKind::Portable
         );
         assert_eq!(
-            confirm_kind(exe, "macos", candidate(), || true, || None),
+            confirm_kind(exe, "macos", &[], false, || true, || None),
             InstallKind::MacPkg {
                 app: PathBuf::from("/Applications/Tube2Pod.app")
             }
@@ -302,15 +315,8 @@ mod tests {
         for path in [&exe, &local, &foreign, &unrelated] {
             std::fs::write(path, "fixture").unwrap();
         }
-        let by_registry = |value: String| {
-            confirm_kind(
-                &exe,
-                "windows",
-                InstallKind::Portable,
-                || false,
-                || Some(value),
-            )
-        };
+        let by_registry =
+            |value: String| confirm_kind(&exe, "windows", &[], false, || false, || Some(value));
         assert_eq!(
             by_registry(format!("\"{}\"", local.display())),
             InstallKind::WindowsInno {
@@ -325,6 +331,48 @@ mod tests {
         ] {
             assert_eq!(by_registry(value), InstallKind::Portable);
         }
+    }
+
+    #[test]
+    fn windows_uses_registration_to_disambiguate_sibling_uninstallers() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("tube2pod.exe");
+        let other = temp.path().join("unins000.exe");
+        let registered = temp.path().join("unins001.exe");
+        for path in [&exe, &other, &registered] {
+            std::fs::write(path, "fixture").unwrap();
+        }
+        let siblings = ["unins000.exe".into(), "unins001.exe".into()];
+        let classify = |siblings: &[String], entry| {
+            confirm_kind(&exe, "windows", siblings, false, || false, || entry)
+        };
+        let registration = format!("\"{}\"", registered.display());
+        assert_eq!(
+            [
+                classify(&siblings, Some(registration.clone())),
+                classify(&siblings, None)
+            ],
+            [
+                InstallKind::WindowsInno {
+                    uninstaller: registered.clone()
+                },
+                InstallKind::Portable
+            ]
+        );
+        assert_eq!(
+            classify(&siblings[..1], Some(registration)),
+            InstallKind::WindowsInno {
+                uninstaller: registered
+            }
+        );
+        assert_eq!(
+            classify(&siblings[..1], None),
+            InstallKind::WindowsInno { uninstaller: other }
+        );
+        assert_eq!(
+            classify(&siblings[..1], Some("unins002.exe".into())),
+            InstallKind::Portable
+        );
     }
 
     #[test]
