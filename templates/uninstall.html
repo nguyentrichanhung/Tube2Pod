@@ -6,7 +6,8 @@
 <section class="card stack">
   <h2>Dữ liệu trên máy này</h2>
   <p>{{ preview.show_count }} show, {{ preview.episode_count }} tập.</p>
-  <p class="muted">Thư mục dữ liệu: <code>{{ preview.data_dir }}</code> ({{ preview.size }}).</p>
+  <p class="muted">Thư mục dữ liệu: <code>{{ preview.data_dir }}</code></p>
+  <p>Dung lượng sẽ xoá: {{ preview.size }}.</p>
   <p>Tube2Pod chỉ xoá dữ liệu do ứng dụng tạo ra và không tự sao lưu. Hãy chép dữ liệu bạn muốn giữ trước khi gỡ.</p>
   <p>Người đã đăng ký podcast sẽ không tải được tập nào nữa. Điện thoại đã ghép nối sẽ mất kết nối.</p>
   {% if preview.sharing %}

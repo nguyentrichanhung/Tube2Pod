@@ -27,7 +27,7 @@ use state::AppState;
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::{watch, Notify};
+use tokio::sync::Notify;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -155,45 +155,40 @@ async fn main() -> anyhow::Result<()> {
         .context("bind owner listener")?;
     let owner_addr = owner_listener.local_addr()?;
     let owner_origin = url::Url::parse(&format!("http://localhost:{}", owner_addr.port()))?;
-    let shutdown = shutdown_notifications();
+    let http = axum_server::Control::new();
+    tokio::spawn(shutdown_http(http.clone()));
+    let handle = || axum_server::Handle::with_control(http.clone());
     println!("Owner: {owner_origin}");
     tracing::info!(%admin_addr, %public_addr, %owner_addr, "tube2pod listening");
-    let admin = axum::serve(admin_listener, web::admin_router(state.clone()))
-        .with_graceful_shutdown(wait_for_shutdown(shutdown.clone()));
-    let owner = axum::serve(
-        owner_listener,
-        web::owner_connection_router(state.clone(), identity.clone(), lan_addr, owner_origin),
-    )
-    .with_graceful_shutdown(wait_for_shutdown(shutdown.clone()));
-    let public = axum::serve(public_listener, web::public::public_router(state.clone()))
-        .with_graceful_shutdown(wait_for_shutdown(shutdown.clone()));
+    let admin = axum_server::Server::<SocketAddr>::from_listener(admin_listener)
+        .handle(handle())
+        .serve(web::admin_router(state.clone()).into_make_service());
+    let owner = axum_server::Server::<SocketAddr>::from_listener(owner_listener)
+        .handle(handle())
+        .serve(
+            web::owner_connection_router(state.clone(), identity.clone(), lan_addr, owner_origin)
+                .into_make_service(),
+        );
+    let public = axum_server::Server::<SocketAddr>::from_listener(public_listener)
+        .handle(handle())
+        .serve(web::public::public_router(state.clone()).into_make_service());
     let mobile_state = mobile_api::MobileState {
         app: state.clone(),
         server_id: Arc::new(identity.server_id),
     };
-    let remote_handle = axum_server::Handle::new();
-    let remote_shutdown = remote_handle.clone();
-    let remote_stop = shutdown.clone();
-    tokio::spawn(async move {
-        wait_for_shutdown(remote_stop).await;
-        remote_shutdown.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
-    });
     let remote = axum_server::from_tcp_rustls(remote_listener, tls.clone())?
-        .handle(remote_handle)
+        .handle(handle())
         .serve(
             mobile_api::router(mobile_state.clone(), mobile_api::RouteKind::Relay)
                 .into_make_service(),
         );
-    let lan_handle = axum_server::Handle::new();
-    let shutdown_handle = lan_handle.clone();
-    tokio::spawn(async move {
-        wait_for_shutdown(shutdown).await;
-        shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
-    });
     let lan = axum_server::bind_rustls(lan_addr, tls)
-        .handle(lan_handle)
+        .handle(handle())
         .serve(mobile_api::router(mobile_state, mobile_api::RouteKind::Lan).into_make_service());
     let result = tokio::try_join!(admin, public, owner, lan, remote);
+    if result.is_err() {
+        http.shutdown();
+    }
     worker.abort();
     cleanup.abort();
     let _ = tokio::join!(worker, cleanup);
@@ -210,21 +205,14 @@ fn parse_loopback_bind(name: &str, value: &str) -> anyhow::Result<SocketAddr> {
     Ok(addr)
 }
 
-fn shutdown_notifications() -> watch::Receiver<bool> {
-    let (shutdown, receiver) = watch::channel(false);
+async fn shutdown_http(http: axum_server::Control) {
     let desktop = env::var_os("TUBE2POD_DESKTOP_SESSION").is_some();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = shutdown_signal() => {},
-            _ = desktop_pipe_closed(), if desktop => {},
-        }
-        let _ = shutdown.send(true);
-    });
-    receiver
-}
-
-async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
-    let _ = shutdown.wait_for(|ready| *ready).await;
+    tokio::select! {
+        _ = shutdown_signal() => {},
+        _ = desktop_pipe_closed(), if desktop => {},
+    }
+    // Leave time for workers and SQLite to close before the launcher gives up.
+    http.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
 }
 
 async fn desktop_pipe_closed() {

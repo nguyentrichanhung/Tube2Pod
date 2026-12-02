@@ -5,7 +5,7 @@ use crate::{
     uninstall::{
         helper::UNKNOWN_INSTALL,
         program::{current_kind, InstallKind},
-        purge::dir_size,
+        purge::preview_size,
     },
     web::csrf::{self, CsrfToken},
 };
@@ -66,15 +66,17 @@ impl Preview {
         error: Option<&'static str>,
     ) -> AppResult<Self> {
         let data_dir = state.cfg.data_dir.clone();
-        let bytes = tokio::task::spawn_blocking(move || dir_size(&data_dir))
-            .await
-            .map_err(anyhow::Error::from)?;
+        let bytes = tokio::task::spawn_blocking(move || {
+            preview_size(&data_dir, std::env::home_dir().as_deref())
+        })
+        .await
+        .map_err(anyhow::Error::from)?;
         Ok(Self {
             data_dir: state.cfg.data_dir.display().to_string(),
             show_count: shows::list(&state.pool).await?.len(),
             episode_count: episodes::count(&state.pool, &episodes::EpisodeFilter::default())
                 .await?,
-            size: display_size(bytes),
+            size: bytes.map_or_else(|_| "Không tính được".into(), display_size),
             // shortcut: built-in sharing status wired after feat/internet-sharing merges
             sharing: state
                 .cfg
@@ -499,6 +501,17 @@ mod tests {
     async fn page_shows_data_summary_and_duckdns_reminder() {
         let mut fixture = Fixture::new().await;
         std::fs::write(fixture.dir.path().join("tube2pod.db"), vec![0; 2048]).unwrap();
+        std::fs::create_dir(fixture.dir.path().join("audio")).unwrap();
+        std::fs::write(fixture.dir.path().join("audio/episode.mp3"), vec![0; 1024]).unwrap();
+        // Keep both unrelated names and objects of the wrong type for an allowed name.
+        std::fs::write(fixture.dir.path().join("notes.txt"), vec![0; 64 * 1024]).unwrap();
+        std::fs::write(fixture.dir.path().join("tools"), vec![0; 32 * 1024]).unwrap();
+        std::fs::create_dir(fixture.dir.path().join("tube2pod.db-wal")).unwrap();
+        std::fs::write(
+            fixture.dir.path().join("tube2pod.db-wal/keep.txt"),
+            vec![0; 16 * 1024],
+        )
+        .unwrap();
         let get = || Request::get("/uninstall").body(Body::empty()).unwrap();
         let page = html(
             fixture
@@ -511,7 +524,7 @@ mod tests {
         .await;
         assert!(page.contains("0 show"));
         assert!(page.contains("0 tập"));
-        assert!(page.contains("2.1 KB"));
+        assert!(page.contains("3.1 KB"));
         assert!(page.contains("Điện thoại đã ghép nối sẽ mất kết nối."));
         assert!(page.contains("cổng 443"));
         assert!(page.contains("Duck DNS"));

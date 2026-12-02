@@ -241,9 +241,9 @@ async fn desktop_reuses_session_and_rejects_untrusted_control() {
 }
 
 #[tokio::test]
-async fn desktop_child_shuts_down_when_launcher_closes_its_pipe() {
+async fn desktop_child_shuts_down_with_an_incomplete_request() {
     use std::{process::Stdio, time::Duration};
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let dir = tempfile::tempdir().unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tube2pod"))
@@ -262,26 +262,40 @@ async fn desktop_child_shuts_down_when_launcher_closes_its_pipe() {
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let owner = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let line = lines
                 .next_line()
                 .await
                 .unwrap()
                 .expect("child exited before it was ready");
-            if line.starts_with("Owner: ") {
-                break;
+            if let Some(url) = line.strip_prefix("Owner: ") {
+                break url::Url::parse(url).unwrap();
             }
         }
     })
     .await
     .expect("owner did not start");
+    let port = owner.port().unwrap();
+    let mut request = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    request.write_all(format!("POST /settings HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 64\r\nExpect: 100-continue\r\n\r\n").as_bytes()).await.unwrap();
+    // The interim response proves the handler has started reading the body.
+    let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+    tokio::time::timeout(Duration::from_secs(3), request.read_exact(&mut interim))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+
     drop(child.stdin.take().unwrap());
-    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
         .await
         .expect("child did not shut down after the launcher closed the pipe")
         .unwrap();
     assert!(status.success());
+    drop(request);
     let lock = std::fs::File::open(dir.path().join("tube2pod.lock")).unwrap();
     fs2::FileExt::try_lock_exclusive(&lock).unwrap();
 }

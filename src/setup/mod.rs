@@ -477,11 +477,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = format!("localhost:{}", listener.local_addr().unwrap().port());
+        let tool = crate::test_tools::tool(
+            dir.path(),
+            "waiting-child",
+            &format!(
+                "delayed-write\nms=30000\nstarted={}\nfinished={}",
+                dir.path().join("started").display(),
+                dir.path().join("finished").display()
+            ),
+        );
+        let mut child = tokio::process::Command::new(tool)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert!(child.try_wait().unwrap().is_none());
         let app = App {
             inner: Arc::new(Mutex::new(Inner {
                 status: "running".into(),
                 detail: String::new(),
-                child: None,
+                child: Some(child),
                 owner: Some("owner".into()),
             })),
             active: Default::default(),
@@ -504,7 +518,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let inner = app.inner.lock().await;
+        let mut inner = app.inner.lock().await;
+        let child = inner.child.as_mut().expect("launcher dropped the child");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "launcher stopped the child"
+        );
+        child.kill().await.unwrap();
         assert_eq!(inner.status, "running");
         assert_eq!(inner.owner.as_deref(), Some("owner"));
     }

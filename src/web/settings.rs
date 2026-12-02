@@ -2,6 +2,7 @@ use crate::db::settings;
 use crate::db::shows;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
+use crate::uninstall::purge::FAILED_NOTE;
 use crate::web::csrf::{self, CsrfToken};
 use askama::Template;
 use axum::extract::State;
@@ -10,6 +11,7 @@ use axum::response::{Html, Redirect};
 use axum::Extension;
 use axum::Form;
 use serde::Deserialize;
+use std::path::Path;
 
 const OWNER_NAME: &str = "owner_name";
 const OWNER_EMAIL: &str = "owner_email";
@@ -67,18 +69,7 @@ pub async fn index(
     Extension(token): Extension<CsrfToken>,
 ) -> AppResult<Html<String>> {
     let settings = load(&state.pool).await?;
-    let note = state
-        .cfg
-        .data_dir
-        .join(crate::uninstall::purge::FAILED_NOTE);
-    let failed_note = if tokio::fs::symlink_metadata(&note)
-        .await
-        .is_ok_and(|metadata| metadata.is_file())
-    {
-        tokio::fs::read_to_string(&note).await.ok()
-    } else {
-        None
-    };
+    let failed_note = read_failed_note(&state.cfg.data_dir).await;
     let clear_note = failed_note.is_some();
     let html = SettingsTemplate {
         csrf: token.0,
@@ -87,9 +78,20 @@ pub async fn index(
     }
     .render()?;
     if clear_note {
-        let _ = tokio::fs::remove_file(note).await;
+        let _ = tokio::fs::remove_file(state.cfg.data_dir.join(FAILED_NOTE)).await;
     }
     Ok(Html(html))
+}
+
+async fn read_failed_note(dir: &Path) -> Option<String> {
+    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
+    while let Some(entry) = entries.next_entry().await.ok()? {
+        // Looking up the expected path directly could match a user's case-only variant.
+        if entry.file_name() == FAILED_NOTE && entry.file_type().await.ok()?.is_file() {
+            return tokio::fs::read_to_string(entry.path()).await.ok();
+        }
+    }
+    None
 }
 
 pub async fn save(
@@ -178,6 +180,7 @@ mod tests {
     use crate::config::Config;
     use crate::db::settings as db_settings;
     use crate::state::AppState;
+    use crate::uninstall::purge::FAILED_NOTE;
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
     use std::sync::Arc;
@@ -192,7 +195,10 @@ mod tests {
     }
 
     async fn ctx() -> Ctx {
-        let dir = tempfile::tempdir().unwrap();
+        ctx_in(tempfile::tempdir().unwrap()).await
+    }
+
+    async fn ctx_in(dir: tempfile::TempDir) -> Ctx {
         let path = dir.path().to_path_buf();
         let cfg = Config::from_lookup(move |key| match key {
             "PUBLIC_BASE_URL" => Some("https://pod.example.ts.net:8443".into()),
@@ -340,10 +346,7 @@ mod tests {
     #[tokio::test]
     async fn settings_shows_and_clears_failed_note() {
         let context = ctx().await;
-        let note = context
-            ._dir
-            .path()
-            .join(crate::uninstall::purge::FAILED_NOTE);
+        let note = context._dir.path().join(FAILED_NOTE);
         std::fs::write(&note, "Đã huỷ <hộp thoại>").unwrap();
         let response = send(&context, "GET", "/settings", "", Vec::new(), &[]).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -355,6 +358,26 @@ mod tests {
         );
         assert!(html.contains("href=\"/uninstall\""));
         assert!(!note.exists());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a case-insensitive directory in T2P_CASE_INSENSITIVE_TMP"]
+    async fn settings_preserves_case_variant_of_failed_note() {
+        let parent = std::env::var_os("T2P_CASE_INSENSITIVE_TMP").unwrap();
+        let context = ctx_in(tempfile::tempdir_in(parent).unwrap()).await;
+        let variant = context._dir.path().join("UNINSTALL-FAILED.TXT");
+        let personal = "Tệp riêng của người dùng";
+        std::fs::write(&variant, personal).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(context._dir.path().join(FAILED_NOTE)).unwrap(),
+            personal
+        );
+
+        let response = send(&context, "GET", "/settings", "", Vec::new(), &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert!(!std::str::from_utf8(&body).unwrap().contains(personal));
+        assert_eq!(std::fs::read_to_string(variant).unwrap(), personal);
     }
 
     #[tokio::test]

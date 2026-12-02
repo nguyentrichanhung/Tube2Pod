@@ -147,6 +147,26 @@ impl Target {
         }
         Ok(())
     }
+
+    fn preview(&self) -> anyhow::Result<Vec<(PathBuf, u64)>> {
+        let dir = self.dir();
+        let read_error = "Không tính được dung lượng dữ liệu sẽ xoá";
+        let mut entries = Vec::new();
+        for name in dir.names().context(read_error)? {
+            let Some((_, removal)) = allowed_entry(&name) else {
+                continue;
+            };
+            let kind = dir.kind(&name).context(read_error)?;
+            if removal.accepts(&kind) {
+                entries.push((
+                    self.path.join(&name),
+                    entry_size(dir, &name, kind).context(read_error)?,
+                ));
+            }
+        }
+        entries.sort_unstable();
+        Ok(entries)
+    }
 }
 
 fn open_target(dir: &Path, home: Option<&Path>) -> Result<Target, Refusal> {
@@ -266,23 +286,7 @@ impl LockedData {
 
     pub(super) fn preview(&self) -> anyhow::Result<Vec<(PathBuf, u64)>> {
         self.revalidate()?;
-        let dir = self.target.dir();
-        let read_error = "Không tính được dung lượng dữ liệu sẽ xoá";
-        let mut entries = Vec::new();
-        for name in dir.names().context(read_error)? {
-            let Some((_, removal)) = allowed_entry(&name) else {
-                continue;
-            };
-            let kind = dir.kind(&name).context(read_error)?;
-            if removal.accepts(&kind) {
-                entries.push((
-                    self.target.path.join(&name),
-                    entry_size(dir, &name, kind).context(read_error)?,
-                ));
-            }
-        }
-        entries.sort_unstable();
-        Ok(entries)
+        self.target.preview()
     }
 
     pub(super) fn revalidate(&self) -> anyhow::Result<()> {
@@ -427,6 +431,13 @@ fn uninstall_target(
         (Ok(()), Err(changed)) => Err(changed),
         (Err(error), Err(changed)) => Err(error.context(changed)),
     }
+}
+
+pub fn preview_size(dir: &Path, home: Option<&Path>) -> anyhow::Result<u64> {
+    Ok(validate_target(dir, home)?
+        .preview()?
+        .into_iter()
+        .fold(0u64, |total, (_, bytes)| total.saturating_add(bytes)))
 }
 
 pub fn dir_size(dir: &Path) -> u64 {
