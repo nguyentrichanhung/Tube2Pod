@@ -755,6 +755,14 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) async fn deliver_cert_event(state: &AppState, event: CertEvent) {
+        state
+            .sharing
+            .apply_cert_event(&state.pool, event)
+            .await
+            .unwrap();
+    }
+
     async fn seed(state: &AppState, extra: &[(&str, &str)]) {
         store::save_token(&state.cfg.data_dir, TOKEN).unwrap();
         settings::set_many(

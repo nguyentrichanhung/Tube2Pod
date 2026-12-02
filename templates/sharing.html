@@ -25,7 +25,11 @@
       {% if unreachable %}<p>Liên hệ nhà mạng để hỏi về địa chỉ IP công khai.</p>{% endif %}
       {% if port_in_use %}<p role="alert">Cổng {{ port }} đang được dùng bởi chương trình khác.</p>{% endif %}
       {% if let Some(time) = expires %}<p>Chứng chỉ hết hạn lúc {{ time }}.</p>{% endif %}
-      {% if let Some(time) = renewal %}<p>Lần gia hạn kế tiếp: {{ time }}.</p>{% endif %}
+      {% if let Some(time) = retry %}
+        <p>Thử lại sau {{ time }}.</p>
+      {% else %}
+        {% if let Some(time) = renewal %}<p>Lần gia hạn kế tiếp: {{ time }}.</p>{% endif %}
+      {% endif %}
       <a href="/settings/sharing">Tải lại trạng thái</a>
     </div>
   </section>

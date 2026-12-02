@@ -82,6 +82,7 @@ struct SharingTemplate {
     cert: String,
     expires: Option<String>,
     renewal: Option<String>,
+    retry: Option<String>,
     unreachable: bool,
     notice: Option<String>,
 }
@@ -106,23 +107,24 @@ fn render(state: &AppState, token: CsrfToken, notice: Option<String>) -> AppResu
         }
         DnsState::Failed(message) => message,
     };
-    let (cert, unreachable) = match status.cert {
-        CertState::Pending => ("Đang chờ xác minh từ Internet.".into(), false),
+    let (cert, unreachable, retry) = match status.cert {
+        CertState::Pending => ("Đang chờ xác minh từ Internet.".into(), false, None),
         CertState::Verified { at, .. } => (
             format!(
                 "Đã xác minh từ Internet lúc {}.",
                 local_time(at).unwrap_or_default()
             ),
             false,
+            None,
         ),
         CertState::Failed { kind, retry_at } => {
             let retry = local_time(retry_at);
             match kind {
                 CertFailure::Unreachable => (
-                    "Chưa kết nối được tới máy từ Internet: cổng 443 chưa được chuyển tiếp, hoặc nhà mạng dùng CGNAT.".into(), true,
+                    "Chưa kết nối được tới máy từ Internet: cổng 443 chưa được chuyển tiếp, hoặc nhà mạng dùng CGNAT.".into(), true, retry,
                 ),
-                CertFailure::RateLimited => (format!("Let's Encrypt tạm từ chối vì thử quá nhiều lần, thử lại sau {}.", retry.unwrap_or_default()), false),
-                CertFailure::Other(message) => (message, false),
+                CertFailure::RateLimited => (format!("Let's Encrypt tạm từ chối vì thử quá nhiều lần, thử lại sau {}.", retry.unwrap_or_default()), false, None),
+                CertFailure::Other(message) => (message, false, retry),
             }
         }
     };
@@ -151,6 +153,7 @@ fn render(state: &AppState, token: CsrfToken, notice: Option<String>) -> AppResu
             cert,
             expires: local_time(status.expires_at),
             renewal: local_time(status.renew_at),
+            retry,
             unreachable,
             notice,
         }
@@ -261,7 +264,11 @@ async fn recheck(
 mod tests {
     use crate::{
         db::{now_ts, settings},
-        services::sharing::{runtime::tests::fixture, store},
+        services::sharing::{
+            runtime::tests::{deliver_cert_event, fixture},
+            store,
+            tls::{CertEvent, CertFailure},
+        },
         state::AppState,
         web::admin_router,
     };
@@ -419,16 +426,115 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn locked_when_public_base_url_set() {
+    async fn locked_when_public_base_url_set_after_sharing_was_enabled() {
         let dir = tempfile::tempdir().unwrap();
-        let state = app(dir.path(), Some("https://pod.example/")).await;
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        drop(socket);
+        let state = fixture(dir.path(), &addr.to_string(), Some("https://pod.example/")).await;
+        settings::set_many(
+            &state.pool,
+            &[("sharing_enabled", "1"), ("sharing_subdomain", "mypod")],
+        )
+        .await
+        .unwrap();
+        store::save_token(dir.path(), TOKEN).unwrap();
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        assert!(!state.sharing.status().enabled);
+        let _socket = tokio::net::TcpListener::bind(addr)
+            .await
+            .expect("sharing listener opened despite the lock");
+        assert_eq!(
+            state.effective_public_base_url().unwrap().unwrap().as_str(),
+            "https://pod.example/"
+        );
+
         let (code, html) = request(&state, "GET", "/settings/sharing", "").await;
         assert_eq!(code, StatusCode::OK);
         assert!(html.contains("Đang dùng địa chỉ cấu hình sẵn"));
         assert!(html.contains("https://pod.example/"));
         assert!(!html.contains("<form"));
+        assert!(!html.contains(TOKEN));
         assert_eq!(enable(&state).await, StatusCode::CONFLICT);
-        assert!(store::load_token(dir.path()).is_none());
+        assert_eq!(store::load_token(dir.path()).as_deref(), Some(TOKEN));
+        assert_eq!(
+            settings::get(&state.pool, "sharing_enabled")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_renewal_shows_scheduled_retry_and_certificate_expiry() {
+        for kind in [
+            CertFailure::Unreachable,
+            CertFailure::Other("Chưa cấp được chứng chỉ HTTPS.".into()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = app(dir.path(), None).await;
+            assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
+            let expires = now_ts() + 86_400;
+            let original_renewal = now_ts() + 3600;
+            deliver_cert_event(
+                &state,
+                CertEvent::Issued {
+                    fresh_validation: false,
+                    not_after: expires,
+                    renew_at: original_renewal,
+                },
+            )
+            .await;
+            let (_, before) = request(&state, "GET", "/settings/sharing", "").await;
+            assert!(before.contains(&format!(
+                "Lần gia hạn kế tiếp: {}.",
+                super::local_time(original_renewal).unwrap()
+            )));
+            deliver_cert_event(&state, CertEvent::Failed { kind }).await;
+            let retry = settings::read_i64(&state.pool, "sharing_retry_at", 0)
+                .await
+                .unwrap();
+            let (_, after) = request(&state, "GET", "/settings/sharing", "").await;
+            state.sharing.shutdown().await;
+            assert!(after.contains(&format!(
+                "Chứng chỉ hết hạn lúc {}.",
+                super::local_time(expires).unwrap()
+            )));
+            assert!(
+                after.contains(&format!(
+                    "Thử lại sau {}.",
+                    super::local_time(retry).unwrap()
+                )),
+                "the scheduled retry is missing"
+            );
+            assert!(!after.contains("Lần gia hạn kế tiếp:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_certificate_does_not_duplicate_persisted_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app(dir.path(), None).await;
+        assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
+        let retry = settings::read_i64(&state.pool, "sharing_retry_at", 0)
+            .await
+            .unwrap();
+        deliver_cert_event(
+            &state,
+            CertEvent::Restored {
+                not_after: now_ts() + 86_400,
+                renew_at: retry,
+            },
+        )
+        .await;
+        let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+        state.sharing.shutdown().await;
+        assert!(html.contains("Thử lại sau"));
+        assert!(
+            !html.contains("Lần gia hạn kế tiếp:"),
+            "the retry was shown twice"
+        );
     }
 
     #[tokio::test]
