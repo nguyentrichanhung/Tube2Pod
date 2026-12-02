@@ -80,11 +80,13 @@ pub fn admin_router(state: AppState) -> Router {
         .route("/settings", get(settings::index).post(settings::save))
         .route("/observability", get(observability::index))
         .route("/healthz", get(crate::health::healthz))
-        .merge(uninstall::routes(uninstall::detect_current))
         .layer(middleware::from_fn(csrf::csrf_middleware))
         .layer(middleware::from_fn(errors::html_errors));
     let assets = Router::new().route("/assets/{*path}", get(asset));
-    pages.merge(assets).with_state(state)
+    pages
+        .merge(uninstall::routes(uninstall::detect_current))
+        .merge(assets)
+        .with_state(state)
 }
 
 pub fn owner_router(state: AppState, origin: url::Url) -> Router {

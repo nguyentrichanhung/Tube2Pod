@@ -11,8 +11,9 @@ use crate::{
 };
 use askama::Template;
 use axum::{
-    extract::{rejection::FormRejection, State},
-    http::{HeaderMap, StatusCode},
+    extract::{rejection::FormRejection, Request, State},
+    http::{header, uri::Authority, HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::get,
     Extension, Form, Router,
@@ -32,6 +33,46 @@ pub(super) fn routes(detect: DetectInstall) -> Router<AppState> {
     Router::new()
         .route("/uninstall", get(index).post(submit))
         .layer(Extension(detect))
+        .layer(middleware::from_fn(csrf::csrf_middleware))
+        .layer(middleware::from_fn(local_uninstall_origin))
+        .layer(middleware::from_fn(super::errors::html_errors))
+}
+
+async fn local_uninstall_origin(mut request: Request, next: Next) -> Response {
+    // The owner listener has already validated its exact localhost origin.
+    if request.extensions().get::<url::Url>().is_none() {
+        let Some(origin) = legacy_loopback_origin(request.headers()) else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let allowed = match request.headers().get(header::ORIGIN) {
+            Some(value) => {
+                value.to_str().ok() == Some(origin.origin().ascii_serialization().as_str())
+            }
+            // A proxy may rewrite Host to localhost; require the browser's origin for POST.
+            None => request.method() != Method::POST,
+        };
+        if !allowed {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        request.extensions_mut().insert(origin);
+    }
+    next.run(request).await
+}
+
+fn legacy_loopback_origin(headers: &HeaderMap) -> Option<url::Url> {
+    let host = headers
+        .get(header::HOST)?
+        .to_str()
+        .ok()?
+        .parse::<Authority>()
+        .ok()?;
+    let origin = url::Url::parse(&format!("http://{host}")).ok()?;
+    let local = match origin.host()? {
+        url::Host::Domain(domain) => domain == "localhost",
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    (local && origin.username().is_empty() && origin.password().is_none()).then_some(origin)
 }
 
 pub(super) fn detect_current() -> InstallKind {
@@ -217,7 +258,7 @@ mod tests {
     use crate::{config::Config, mobile_api, web};
     use axum::{
         body::{to_bytes, Body},
-        http::{header, Request},
+        http::Request,
         routing::post,
     };
     use std::sync::{
@@ -291,10 +332,7 @@ mod tests {
         }
 
         fn router(&self, detect: fn() -> InstallKind) -> Router {
-            routes(detect)
-                .layer(axum::middleware::from_fn(csrf::csrf_middleware))
-                .layer(axum::middleware::from_fn(web::errors::html_errors))
-                .with_state(self.state.clone())
+            routes(detect).with_state(self.state.clone())
         }
 
         fn calls(&self) -> usize {
@@ -309,10 +347,19 @@ mod tests {
             form.append_pair("_csrf", TOKEN);
         }
         Request::post("/uninstall")
+            .header(header::HOST, "localhost")
+            .header(header::ORIGIN, "http://localhost")
             .header(header::COOKIE, format!("t2p_csrf={TOKEN}"))
             .header(header::ACCEPT, "text/html")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(form.finish()))
+            .unwrap()
+    }
+
+    fn preview_request() -> Request<Body> {
+        Request::get("/uninstall")
+            .header(header::HOST, "localhost")
+            .body(Body::empty())
             .unwrap()
     }
 
@@ -385,6 +432,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_uninstall_rejects_proxied_browser_requests() {
+        let fixture = Fixture::new().await;
+        let router = fixture.router(|| InstallKind::Deb);
+        for (host, origin) in [
+            ("pod.example.test", Some("https://pod.example.test")),
+            ("localhost", Some("https://pod.example.test")),
+            ("localhost", None),
+        ] {
+            let mut request = submit("GỠ CÀI ĐẶT", true);
+            request
+                .headers_mut()
+                .insert(header::HOST, host.parse().unwrap());
+            request.headers_mut().remove(header::ORIGIN);
+            if let Some(origin) = origin {
+                request
+                    .headers_mut()
+                    .insert(header::ORIGIN, origin.parse().unwrap());
+            }
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{host}, {origin:?}"
+            );
+        }
+        assert_eq!(fixture.calls(), 0);
+
+        let admin = web::admin_router(fixture.state.clone());
+        let mut request = preview_request();
+        request
+            .headers_mut()
+            .insert(header::HOST, "pod.example.test".parse().unwrap());
+        let response = admin.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = admin.oneshot(
+            Request::post("/settings")
+                .header(header::HOST, "pod.example.test")
+                .header(header::ORIGIN, "https://pod.example.test")
+                .header(header::COOKIE, format!("t2p_csrf={TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={TOKEN}&owner_name=Owner&owner_email=owner%40example.test&max_source_minutes=120&min_source_seconds=30"))).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn legacy_uninstall_accepts_matching_loopback_origins() {
+        let fixture = Fixture::new().await;
+        let router = fixture.router(|| InstallKind::Deb);
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            let mut request = submit("GỠ CÀI ĐẶT", true);
+            request
+                .headers_mut()
+                .insert(header::HOST, host.parse().unwrap());
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, format!("http://{host}").parse().unwrap());
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{host}");
+        }
+        assert_eq!(fixture.calls(), 3);
+    }
+
+    #[tokio::test]
     async fn uninstall_route_absent_from_public_router() {
         let fixture = Fixture::new().await;
         let now = crate::db::now_ts();
@@ -438,11 +550,7 @@ mod tests {
         for (kind, message) in cases {
             let router = fixture.router(kind);
             let page = html(
-                router
-                    .clone()
-                    .oneshot(Request::get("/uninstall").body(Body::empty()).unwrap())
-                    .await
-                    .unwrap(),
+                router.clone().oneshot(preview_request()).await.unwrap(),
                 StatusCode::OK,
             )
             .await;
@@ -512,7 +620,7 @@ mod tests {
             vec![0; 16 * 1024],
         )
         .unwrap();
-        let get = || Request::get("/uninstall").body(Body::empty()).unwrap();
+        let get = || preview_request();
         let page = html(
             fixture
                 .router(|| InstallKind::Deb)
