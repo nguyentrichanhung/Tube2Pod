@@ -7,7 +7,8 @@ it. The test trusts a temporary certificate for the ACME API and Pebble's
 separate issuing root for the podcast HTTPS connection. It never calls a public
 CA or uses a real domain. It checks initial validation, a cached restart with
 no order, and reissuance with reused authorization while the original
-validation port is closed.
+validation port is closed. Each run also fetches an enabled, seeded RSS feed
+and checks that admin and mobile routes return 404 on the same HTTPS listener.
 The event contract and Task 3 handoff are in the
 [TLS plan amendment](../../docs/superpowers/plans/2026-12-02-builtin-internet-sharing-tls-amendment.md).
 

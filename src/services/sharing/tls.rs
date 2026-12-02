@@ -558,7 +558,7 @@ fn order_failure(error: &OrderError) -> CertFailure {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use axum::{routing::get, Router};
+    use axum::Router;
     use std::{env, time::Duration};
     use tokio::time::timeout;
 
@@ -842,6 +842,34 @@ pub(super) mod tests {
         );
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let cache = tempfile::tempdir().unwrap();
+        let origin = format!("https://{domain}/");
+        let state = crate::services::sharing::runtime::tests::fixture(
+            cache.path(),
+            "127.0.0.1:0",
+            Some(&origin),
+        )
+        .await;
+        let show = crate::db::shows::create(
+            &state.pool,
+            crate::db::shows::NewShow {
+                title: "Podcast thử nghiệm Pebble".into(),
+                description: "Đăng ký qua HTTPS".into(),
+                owner_name: "Tube2Pod".into(),
+                owner_email: "podcast@example.test".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let cover = cache.path().join("cover.jpg");
+        std::fs::write(&cover, b"test cover").unwrap();
+        crate::db::shows::set_cover(&state.pool, show.id, cover.to_str().unwrap(), false, false)
+            .await
+            .unwrap();
+        let show = crate::db::shows::set_feed_enabled(&state.pool, show.id, true)
+            .await
+            .unwrap();
+        let feed = format!("/feed/{}.xml", show.feed_token);
         let mut first_cert = None;
 
         let cache_dir = cache.path().join("acme");
@@ -879,7 +907,7 @@ pub(super) mod tests {
                 cache_dir.clone(),
                 directory.clone(),
                 addr,
-                Router::new().route("/healthz", get(|| async { "ok" })),
+                super::super::runtime::sharing_router(state.clone(), domain.clone()),
                 handle.clone(),
                 tx,
             ));
@@ -933,8 +961,12 @@ pub(super) mod tests {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap();
-            let response = client
-                .get(format!("https://{domain}:{port}/healthz"))
+            let get = |path: &str| {
+                client
+                    .get(format!("https://{domain}:{port}{path}"))
+                    .header(reqwest::header::HOST, &domain)
+            };
+            let response = get("/healthz")
                 .send()
                 .await
                 .unwrap()
@@ -948,6 +980,25 @@ pub(super) mod tests {
                 .unwrap()
                 .to_vec();
             assert_eq!(response.text().await.unwrap(), "ok");
+            let rss = get(&feed).send().await.unwrap().error_for_status().unwrap();
+            assert_eq!(
+                rss.headers()[reqwest::header::CONTENT_TYPE],
+                "application/rss+xml; charset=utf-8"
+            );
+            let xml = rss.text().await.unwrap();
+            assert!(xml.contains("<rss "));
+            assert!(xml.contains("<title>Podcast thử nghiệm Pebble</title>"));
+            assert!(xml.contains(&format!("https://{domain}{feed}")));
+            for path in [
+                "/settings",
+                "/shows",
+                "/uninstall",
+                "/api/queue",
+                "/v1/shows",
+                "/connection",
+            ] {
+                assert_eq!(get(path).send().await.unwrap().status(), 404, "{path}");
+            }
             let (_, leaf) = x509_parser::parse_x509_certificate(&peer_cert).unwrap();
             assert_eq!(not_after, leaf.validity().not_after.timestamp());
             if run == 1 {

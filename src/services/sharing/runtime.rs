@@ -37,9 +37,11 @@ pub use super::tls::retry_delay;
 const ENABLED: &str = "sharing_enabled";
 const SUBDOMAIN: &str = "sharing_subdomain";
 const VERIFIED: &str = "sharing_verified_at";
+const ISSUED: &str = "sharing_cert_issued_at";
 const EXPIRY: &str = "sharing_cert_not_after";
 const FAILURES: &str = "sharing_cert_failures";
 const RETRY_AT: &str = "sharing_retry_at";
+const MANUAL_RECHECK_COOLDOWN_SECS: i64 = 86_400;
 const DNS_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Default)]
@@ -81,8 +83,25 @@ pub enum CertState {
 struct Metadata {
     status: Status,
     verified_at: i64,
+    issued_at: i64,
     failures: u32,
     retry_at: i64,
+}
+
+impl Metadata {
+    fn manual_cooldown(&self) -> Duration {
+        // Last verification may be older than the latest issuance if the CA reused authorization.
+        if self.verified_at > 0 && self.status.expires_at > now_ts() {
+            remaining(
+                self.issued_at
+                    .max(self.verified_at)
+                    .saturating_add(MANUAL_RECHECK_COOLDOWN_SECS)
+                    .min(self.status.expires_at),
+            )
+        } else {
+            Duration::ZERO
+        }
+    }
 }
 
 #[derive(Default)]
@@ -221,9 +240,10 @@ impl Runtime {
         // Verification is specific to the hostname; the rate limit is not.
         let same_domain = old.as_deref() == Some(subdomain.as_str());
         if !same_domain {
-            sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2)")
+            sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2, ?3)")
                 .bind(VERIFIED)
                 .bind(EXPIRY)
+                .bind(ISSUED)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -249,6 +269,7 @@ impl Runtime {
             metadata.retry_at = retired.retry_at;
             if same_domain {
                 metadata.verified_at = retired.verified_at;
+                metadata.issued_at = retired.issued_at;
                 metadata.status.cert = retired.status.cert.clone();
                 metadata.status.expires_at = retired.status.expires_at;
                 metadata.status.renew_at = retired.status.renew_at;
@@ -376,9 +397,13 @@ impl Runtime {
         self.meta.write().unwrap().status.port_in_use = false;
         let handle = Handle::new();
         let (tx, mut rx) = mpsc::channel(4);
-        let (retry_at, failures) = {
+        let (retry_at, failures, check_now) = {
             let meta = self.meta.read().unwrap();
-            (meta.retry_at, meta.failures)
+            (
+                meta.retry_at,
+                meta.failures,
+                check_now && meta.manual_cooldown().is_zero(),
+            )
         };
         let start_after = Instant::now() + remaining(retry_at).min(Duration::from_secs(21_600));
         let recheck = Arc::new(tls::Recheck::new(start_after));
@@ -444,7 +469,7 @@ impl Runtime {
     }
 
     async fn apply_cert_event(&self, pool: &SqlitePool, event: CertEvent) -> AppResult<()> {
-        let (verified, expiry, retry) = {
+        let (verified, expiry, retry, issued) = {
             let mut meta = self.meta.write().unwrap();
             match event {
                 CertEvent::Failed { kind } => {
@@ -455,15 +480,16 @@ impl Runtime {
                         kind,
                         retry_at: meta.retry_at,
                     };
-                    (None, None, Some((meta.failures, meta.retry_at)))
+                    (None, None, Some((meta.failures, meta.retry_at)), None)
                 }
                 CertEvent::Issued {
                     not_after,
                     fresh_validation,
                     renew_at,
                 } => {
+                    meta.issued_at = now_ts();
                     if fresh_validation {
-                        meta.verified_at = now_ts();
+                        meta.verified_at = meta.issued_at;
                     }
                     meta.failures = 0;
                     meta.retry_at = 0;
@@ -474,6 +500,7 @@ impl Runtime {
                         fresh_validation.then_some(meta.verified_at),
                         Some(not_after),
                         Some((0, 0)),
+                        Some(meta.issued_at),
                     )
                 }
                 CertEvent::Restored {
@@ -485,12 +512,13 @@ impl Runtime {
                     if meta.verified_at > 0 || meta.retry_at <= now_ts() {
                         meta.status.cert = cert_status(meta.verified_at, not_after);
                     }
-                    (None, Some(not_after), None)
+                    (None, Some(not_after), None, None)
                 }
             }
         };
         let verified = verified.map(|value| value.to_string());
         let expiry = expiry.map(|value| value.to_string());
+        let issued = issued.map(|value| value.to_string());
         let retry = retry.map(|(failures, at)| (failures.to_string(), at.to_string()));
         let mut pairs = Vec::new();
         if let Some(verified) = &verified {
@@ -498,6 +526,9 @@ impl Runtime {
         }
         if let Some(expiry) = &expiry {
             pairs.push((EXPIRY, expiry.as_str()));
+        }
+        if let Some(issued) = &issued {
+            pairs.push((ISSUED, issued.as_str()));
         }
         if let Some((failures, at)) = &retry {
             pairs.extend([(FAILURES, failures.as_str()), (RETRY_AT, at.as_str())]);
@@ -526,6 +557,13 @@ impl Runtime {
     ) -> Result<(), Duration> {
         if let Some(workers) = workers.as_mut() {
             workers.recheck_dns.notify_one();
+            {
+                let meta = self.meta.read().unwrap();
+                let cooldown = meta.manual_cooldown();
+                if !cooldown.is_zero() {
+                    return Err(cooldown.max(remaining(meta.retry_at)));
+                }
+            }
             if let Some(https) = workers
                 .https
                 .as_ref()
@@ -547,7 +585,10 @@ impl Runtime {
                 tracing::warn!(%error, "Không khởi động được chia sẻ ra Internet.");
             }
             // A cold start can discover previously persisted backoff.
-            let wait = remaining(self.meta.read().unwrap().retry_at);
+            let wait = {
+                let meta = self.meta.read().unwrap();
+                meta.manual_cooldown().max(remaining(meta.retry_at))
+            };
             if !wait.is_zero() {
                 return Err(wait);
             }
@@ -582,13 +623,14 @@ impl Runtime {
             runtime.disable_locked(&pool, &mut workers).await?;
             *runtime.meta.write().unwrap() = Metadata::default();
             store::forget(&data_dir)?;
-            sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)")
+            sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
                 .bind(ENABLED)
                 .bind(SUBDOMAIN)
                 .bind(VERIFIED)
                 .bind(EXPIRY)
                 .bind(FAILURES)
                 .bind(RETRY_AT)
+                .bind(ISSUED)
                 .execute(&pool)
                 .await?;
             Ok(())
@@ -641,11 +683,12 @@ async fn read_metadata<'e>(
     subdomain: &str,
 ) -> AppResult<Metadata> {
     let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4)")
+        sqlx::query_as("SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5)")
             .bind(VERIFIED)
             .bind(EXPIRY)
             .bind(FAILURES)
             .bind(RETRY_AT)
+            .bind(ISSUED)
             .fetch_all(db)
             .await?;
     let read = |key| {
@@ -671,6 +714,7 @@ async fn read_metadata<'e>(
             ..Status::default()
         },
         verified_at,
+        issued_at: read(ISSUED),
         failures: read(FAILURES).clamp(0, i64::from(u32::MAX)) as u32,
         retry_at,
     })
@@ -761,6 +805,65 @@ pub(crate) mod tests {
             .apply_cert_event(&state.pool, event)
             .await
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn duckdns_token_is_absent_from_tracing_logs() {
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint =
+            Url::parse(&format!("http://{}/update", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/update",
+                get(
+                    |axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                        let query = query.unwrap();
+                        assert!(query.contains(&format!("token={TOKEN}")));
+                        let body = if query.starts_with("domains=ok&") {
+                            "OK"
+                        } else {
+                            "KO"
+                        };
+                        ([(header::CONNECTION, "close")], body)
+                    },
+                ),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let log_file = tempfile::NamedTempFile::new().unwrap();
+        // Keep the subscriber installed on this runtime's only thread, including
+        // during background HTTP I/O, and bridge dependencies using `log`.
+        let _subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(Arc::new(log_file.reopen().unwrap()))
+            .finish()
+            .set_default();
+        let client = dns_client().unwrap();
+        duckdns::update(&client, &endpoint, "ok", TOKEN)
+            .await
+            .unwrap();
+        assert!(matches!(
+            duckdns::update(&client, &endpoint, "ko", TOKEN).await,
+            Err(duckdns::DnsError::Rejected)
+        ));
+        server.abort();
+        let _ = server.await;
+        assert!(matches!(
+            duckdns::update(&client, &endpoint, "ok", TOKEN).await,
+            Err(duckdns::DnsError::Network(_))
+        ));
+        let logs = std::fs::read_to_string(log_file.path()).unwrap();
+        assert!(
+            logs.contains("hyper_util::client"),
+            "no HTTP client diagnostics captured"
+        );
+        assert!(
+            !logs.contains(TOKEN),
+            "the Duck DNS token leaked into tracing logs"
+        );
     }
 
     async fn seed(state: &AppState, extra: &[(&str, &str)]) {
@@ -1435,6 +1538,89 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn rechecks_after_success_refresh_dns_without_ordering_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, ca) = fixture_with_ca(dir.path()).await;
+        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::make_mut(&mut state.cfg).duckdns_update_url =
+            format!("http://{}/update", dns.local_addr().unwrap())
+                .parse()
+                .unwrap();
+        let (tx, mut updates) = mpsc::unbounded_channel();
+        let dns_task = tokio::spawn(async move {
+            axum::serve(
+                dns,
+                Router::new().route(
+                    "/update",
+                    get(move || {
+                        let _ = tx.send(());
+                        async { "OK" }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        seed(&state, &[(VERIFIED, "123")]).await;
+        let not_after = now_ts() + 86_400 * 30;
+        tls::tests::seed_cached_cert(
+            &dir.path().join("sharing/acme"),
+            &state.cfg.acme_directory,
+            "mypod.duckdns.org",
+        )
+        .await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.sharing.status().renew_at == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), updates.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Deliver one successful renewal without a new validation, so VERIFIED
+        // keeps its old timestamp. The cooldown must use the new issuance.
+        deliver_cert_event(
+            &state,
+            CertEvent::Issued {
+                not_after,
+                fresh_validation: false,
+                renew_at: not_after - 86_400,
+            },
+        )
+        .await;
+        let mut waits = Vec::new();
+        for _ in 0..2 {
+            waits.push(state.sharing.recheck(state.clone()).await);
+            tokio::time::timeout(Duration::from_secs(2), updates.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let extra_order = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
+        state.sharing.shutdown().await;
+        let state = AppState {
+            sharing: Default::default(),
+            ..state
+        };
+        let restart_wait = state.sharing.recheck(state.clone()).await;
+        let restart_order = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
+        state.sharing.shutdown().await;
+        dns_task.abort();
+        assert!(
+            extra_order.is_err(),
+            "recheck contacted ACME after a successful order"
+        );
+        assert!(restart_order.is_err(), "cold recheck bypassed the cooldown");
+        for wait in waits.into_iter().chain([restart_wait]) {
+            assert!(wait.unwrap_err() > Duration::from_secs(86_390));
+        }
+    }
+
+    #[tokio::test]
     async fn recheck_coalesces_while_attempt_is_in_flight() {
         let dir = tempfile::tempdir().unwrap();
         let (state, ca) = fixture_with_ca(dir.path()).await;
@@ -1500,7 +1686,7 @@ pub(crate) mod tests {
             if replacement == "mypod" {
                 assert!(at > 0, "queued issuance did not persist verification");
                 assert_eq!((failures, retry_at), (0, 0));
-                assert!(wait.is_ok());
+                assert!(wait.unwrap_err() > Duration::from_secs(7100));
                 assert!(
                     matches!(cert, CertState::Verified { at: actual, not_after } if actual == at && not_after == expiry)
                 );

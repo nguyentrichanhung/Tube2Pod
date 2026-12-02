@@ -128,14 +128,20 @@ fn render(state: &AppState, token: CsrfToken, notice: Option<String>) -> AppResu
             }
         }
     };
-    let lan_host = if status.enabled {
+    let bind = state.cfg.bind_sharing;
+    let lan_host = if !status.enabled {
+        String::new()
+    } else if bind.ip().is_unspecified() {
         lan::address()
             .map(|ip| ip.to_string())
             .unwrap_or_else(|_| "Địa chỉ mạng nội bộ của máy".into())
     } else {
-        String::new()
+        match bind {
+            std::net::SocketAddr::V4(addr) => addr.ip().to_string(),
+            std::net::SocketAddr::V6(addr) => format!("[{}]", addr.ip()),
+        }
     };
-    let port = match state.cfg.bind_sharing.port() {
+    let port = match bind.port() {
         0 => 8443,
         port => port,
     };
@@ -542,30 +548,50 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = app(dir.path(), None).await;
         assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
-        let (code, html) = request(
-            &state,
-            "POST",
-            "/settings/sharing/recheck",
-            &format!("_csrf={CSRF}"),
-        )
-        .await;
+        for issued in [false, true] {
+            if issued {
+                deliver_cert_event(
+                    &state,
+                    CertEvent::Issued {
+                        not_after: now_ts() + 86_400 * 30,
+                        fresh_validation: true,
+                        renew_at: now_ts() + 86_400 * 20,
+                    },
+                )
+                .await;
+            }
+            let (code, html) = request(
+                &state,
+                "POST",
+                "/settings/sharing/recheck",
+                &format!("_csrf={CSRF}"),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK);
+            assert!(html.contains("Thử lại được sau"));
+        }
         state.sharing.shutdown().await;
-        assert_eq!(code, StatusCode::OK);
-        assert!(html.contains("Thử lại được sau"));
     }
 
     #[tokio::test]
-    async fn shows_router_guide_with_lan_ip() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = app(dir.path(), None).await;
-        assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
-        let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
-        state.sharing.shutdown().await;
-        let host = crate::device::lan::address()
+    async fn shows_router_guide_for_specific_and_wildcard_binds() {
+        let lan_host = crate::device::lan::address()
             .map(|ip| ip.to_string())
             .unwrap_or_else(|_| "Địa chỉ mạng nội bộ của máy".into());
-        assert!(html.contains(&format!("{host}:8443")));
-        assert!(html.contains("TCP cổng 443"));
+        for (bind, host) in [
+            ("127.0.0.1:0", "127.0.0.1"),
+            ("[::1]:0", "[::1]"),
+            ("0.0.0.0:0", lan_host.as_str()),
+            ("[::]:0", lan_host.as_str()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = fixture(dir.path(), bind, None).await;
+            assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
+            let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+            state.sharing.shutdown().await;
+            assert!(html.contains(&format!("{host}:8443")), "bind: {bind}");
+            assert!(html.contains("TCP cổng 443"));
+        }
     }
 
     #[tokio::test]
