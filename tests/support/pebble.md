@@ -8,6 +8,8 @@ separate issuing root for the podcast HTTPS connection. It never calls a public
 CA or uses a real domain. It checks initial validation, a cached restart with
 no order, and reissuance with reused authorization while the original
 validation port is closed.
+The event contract and Task 3 handoff are in the
+[TLS plan amendment](../../docs/superpowers/plans/2026-12-02-builtin-internet-sharing-tls-amendment.md).
 
 ```bash
 set -euo pipefail
