@@ -103,15 +103,20 @@ mod imp {
             })
         }
 
-        pub(in super::super) fn remove(&self, name: &OsStr) -> io::Result<()> {
+        pub(in super::super) fn remove(&self, name: &OsStr, recursive: bool) -> io::Result<bool> {
             if self.kind(name)? != Kind::Directory {
-                return self.remove_file(name);
+                self.remove_file(name)?;
+                return Ok(true);
+            }
+            if !recursive {
+                return Ok(false);
             }
             let child = self.child_on_same_mount(name)?;
             for entry in child.names()? {
-                child.remove(&entry)?;
+                child.remove(&entry, true)?;
             }
-            child.remove_empty(self, name)
+            child.remove_empty(self, name)?;
+            Ok(true)
         }
 
         pub(in super::super) fn remove_empty(self, parent: &Self, name: &OsStr) -> io::Result<()> {
@@ -131,6 +136,20 @@ mod imp {
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
             Ok(fs::openat(&self.0, name, flags, Mode::RUSR | Mode::WUSR)?.into())
         }
+
+        pub(in super::super) fn open_single_link_file_for_write(
+            &self,
+            name: &OsStr,
+        ) -> io::Result<File> {
+            let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let fd = fs::openat(&self.0, name, flags, Mode::empty())?;
+            let stat = fs::fstat(&fd)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1
+            {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            Ok(fd.into())
+        }
     }
 }
 
@@ -146,11 +165,11 @@ mod imp {
         path::{Component, PathBuf},
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfo, FileIdInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
-        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
+        FileDispositionInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     pub(super) type Identity = (u64, [u8; 16]);
@@ -252,17 +271,20 @@ mod imp {
             })
         }
 
-        pub(in super::super) fn remove(&self, name: &OsStr) -> io::Result<()> {
+        pub(in super::super) fn remove(&self, name: &OsStr, recursive: bool) -> io::Result<bool> {
             let path = self.path.join(name);
             let meta = path.symlink_metadata()?;
             if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
-                self.remove_file(name)
+                self.remove_file(name)?;
             } else if is_reparse_point(&meta) {
-                fs::remove_dir(path)
-            } else {
+                fs::remove_dir(path)?;
+            } else if recursive {
                 // Windows std does not follow nested symbolic links or junctions.
-                fs::remove_dir_all(path)
+                fs::remove_dir_all(path)?;
+            } else {
+                return Ok(false);
             }
+            Ok(true)
         }
 
         pub(in super::super) fn remove_empty(
@@ -308,6 +330,29 @@ mod imp {
 
         pub(in super::super) fn create_new(&self, name: &OsStr) -> io::Result<File> {
             File::create_new(self.path.join(name))
+        }
+
+        pub(in super::super) fn open_single_link_file_for_write(
+            &self,
+            name: &OsStr,
+        ) -> io::Result<File> {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(self.path.join(name))?;
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: the handle is live and the output buffer has the required type.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                != 0
+                || info.nNumberOfLinks != 1
+            {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            Ok(file)
         }
     }
 }

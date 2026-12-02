@@ -180,8 +180,22 @@ fn purge_target(mut target: Target) -> anyhow::Result<PurgeReport> {
     let mut removed = Vec::new();
     for (_, name) in allowed {
         let path = target.path.join(&name);
-        match target.dir().remove(&name) {
-            Ok(()) => removed.push(path),
+        let recursive = matches!(
+            name.to_str(),
+            Some(
+                "audio"
+                    | "transcripts"
+                    | "shows"
+                    | "backups"
+                    | "identity"
+                    | "tmp"
+                    | "tools"
+                    | "sharing"
+            )
+        );
+        match target.dir().remove(&name, recursive) {
+            Ok(true) => removed.push(path),
+            Ok(false) => kept.push(path),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(err).with_context(|| format!("Không xoá được {}", path.display()))
@@ -199,8 +213,22 @@ fn purge_target(mut target: Target) -> anyhow::Result<PurgeReport> {
 }
 
 fn write_failed_note(dir: &Dir, error: &anyhow::Error) -> io::Result<()> {
-    // Exclusive creation also refuses names that alias the note on a case-insensitive volume.
-    let mut file = dir.create_new(OsStr::new(FAILED_NOTE))?;
+    let name = OsStr::new(FAILED_NOTE);
+    let mut file = match dir.create_new(name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // A lookup alone may match a case-only alias on this volume.
+            if !dir.names()?.iter().any(|entry| entry == name)
+                || !matches!(dir.kind(name)?, Kind::File(_))
+            {
+                return Err(error);
+            }
+            let file = dir.open_single_link_file_for_write(name)?;
+            file.set_len(0)?;
+            file
+        }
+        Err(error) => return Err(error),
+    };
     writeln!(
         file,
         "Không gỡ được Tube2Pod; dữ liệu vẫn còn nguyên. Lý do: {error:#}"
@@ -292,6 +320,28 @@ mod tests {
     }
 
     #[test]
+    fn keeps_directories_at_file_only_names() {
+        let data = tempdir().unwrap();
+        let dir = data.path().canonicalize().unwrap();
+        fs::create_dir(dir.join("tools")).unwrap();
+        let names = ["desktop.lock", "tube2pod.db"];
+        for name in names {
+            fs::create_dir(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("keep.txt"), "personal file").unwrap();
+        }
+
+        let report = purge_data(&dir, None).unwrap();
+        assert_eq!(report.kept, names.map(|name| dir.join(name)));
+        assert_eq!(report.removed, [dir.join("tools")]);
+        for name in names {
+            assert_eq!(
+                fs::read(dir.join(name).join("keep.txt")).unwrap(),
+                b"personal file"
+            );
+        }
+    }
+
+    #[test]
     fn removes_data_dir_when_empty_afterwards() {
         let temp = tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap().join("data");
@@ -342,6 +392,24 @@ mod tests {
         assert!(fs::read_to_string(dir.join("uninstall-failed.txt"))
             .unwrap()
             .contains("đã huỷ"));
+    }
+
+    #[test]
+    fn repeated_failures_record_the_latest_reason() {
+        let data = tempdir().unwrap();
+        let dir = data.path();
+        fs::create_dir(dir.join("tools")).unwrap();
+
+        assert!(uninstall_with(dir, None, || anyhow::bail!("đã huỷ hộp thoại")).is_err());
+        let note = dir.join(FAILED_NOTE);
+        assert!(fs::read_to_string(&note)
+            .unwrap()
+            .contains("đã huỷ hộp thoại"));
+        assert!(uninstall_with(dir, None, || anyhow::bail!("hết giờ")).is_err());
+        let message = fs::read_to_string(note).unwrap();
+        assert!(message.contains("hết giờ"), "{message}");
+        assert!(!message.contains("đã huỷ hộp thoại"));
+        assert!(dir.join("tools").is_dir());
     }
 
     #[test]
@@ -413,6 +481,21 @@ mod tests {
         assert!(uninstall_with(dir, None, || anyhow::bail!("đã huỷ")).is_err());
         assert_eq!(fs::read(external_file).unwrap(), b"keep");
         assert!(note.symlink_metadata().unwrap().is_symlink());
+    }
+
+    #[test]
+    fn failure_note_refuses_existing_hard_link_without_changing_target() {
+        let data = tempdir().unwrap();
+        let dir = data.path();
+        fs::create_dir(dir.join("tools")).unwrap();
+        let personal_file = dir.join("keep.txt");
+        let note = dir.join(FAILED_NOTE);
+        fs::write(&personal_file, "personal file").unwrap();
+        fs::hard_link(&personal_file, &note).unwrap();
+
+        assert!(uninstall_with(dir, None, || anyhow::bail!("đã huỷ")).is_err());
+        assert_eq!(fs::read(personal_file).unwrap(), b"personal file");
+        assert_eq!(fs::read(note).unwrap(), b"personal file");
     }
 
     #[test]
