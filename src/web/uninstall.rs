@@ -442,7 +442,10 @@ mod tests {
                 "mở Tube2Pod bằng biểu tượng ứng dụng",
             ),
             (|| InstallKind::Systemd, "uninstall-linux-x86_64.sh"),
+            (|| InstallKind::Portable, "--uninstall-data"),
+            (|| InstallKind::Unknown, "Cài đặt Windows"),
         ] {
+            // Same routes and layers as the admin listener merges, with a fixed install kind.
             let legacy = routes(detect).with_state(fixture.state.clone());
             let page = html(
                 legacy.oneshot(preview_request()).await.unwrap(),
