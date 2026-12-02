@@ -149,7 +149,7 @@ impl Target {
     }
 }
 
-fn validate_target(dir: &Path, home: Option<&Path>) -> Result<Target, Refusal> {
+fn open_target(dir: &Path, home: Option<&Path>) -> Result<Target, Refusal> {
     let target = Target::open(dir).map_err(|_| Refusal::NotTube2Pod)?;
     if target.dirs.len() == 1 {
         return Err(Refusal::Root);
@@ -160,6 +160,11 @@ fn validate_target(dir: &Path, home: Option<&Path>) -> Result<Target, Refusal> {
             return Err(Refusal::Home);
         }
     }
+    Ok(target)
+}
+
+fn validate_target(dir: &Path, home: Option<&Path>) -> Result<Target, Refusal> {
+    let target = open_target(dir, home)?;
     require_marker(target.dir())?;
     Ok(target)
 }
@@ -197,9 +202,12 @@ pub(super) fn acquire_locks(dir: &Path) -> anyhow::Result<[InstanceLock; 2]> {
 
 fn lock_target(target: &Target) -> anyhow::Result<[InstanceLock; 2]> {
     let dir = target.dir();
+    fill_locks(dir, lock_existing(dir)?)
+}
+
+fn lock_existing(dir: &Dir) -> anyhow::Result<[Option<InstanceLock>; 2]> {
     let names = dir.names()?;
     let mut locks = [None, None];
-    // Check both existing locks before creating any missing files.
     for (name, lock) in LOCKS.map(OsStr::new).into_iter().zip(&mut locks) {
         if names.iter().any(|entry| entry == name) {
             *lock = Some(InstanceLock::from_file(
@@ -207,6 +215,13 @@ fn lock_target(target: &Target) -> anyhow::Result<[InstanceLock; 2]> {
             )?);
         }
     }
+    Ok(locks)
+}
+
+fn fill_locks(
+    dir: &Dir,
+    mut locks: [Option<InstanceLock>; 2],
+) -> anyhow::Result<[InstanceLock; 2]> {
     for (name, lock) in LOCKS.map(OsStr::new).into_iter().zip(&mut locks) {
         if lock.is_none() {
             *lock = Some(InstanceLock::from_file(dir.create_new(name)?)?);
@@ -222,8 +237,12 @@ pub(super) struct LockedData {
 
 impl LockedData {
     pub(super) fn acquire(dir: &Path, home: Option<&Path>) -> anyhow::Result<Self> {
-        let target = validate_target(dir, home)?;
-        let locks = lock_target(&target).context("Hãy tắt Tube2Pod trước khi gỡ")?;
+        let target = open_target(dir, home)?;
+        let running = "Hãy tắt Tube2Pod trước khi gỡ";
+        // First launch can hold desktop.lock before writing any data marker.
+        let locks = lock_existing(target.dir()).context(running)?;
+        require_marker(target.dir())?;
+        let locks = fill_locks(target.dir(), locks).context(running)?;
         Ok(Self { target, locks })
     }
 

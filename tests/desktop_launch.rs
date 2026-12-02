@@ -272,6 +272,42 @@ fn uninstall_data_refuses_while_running() {
 }
 
 #[test]
+fn uninstall_checks_desktop_lock_before_requiring_data_markers() {
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let lock_path = dir.path().join("desktop.lock");
+    let lock = std::fs::File::create(&lock_path).unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    let run = |flag| {
+        uninstall_command()
+            .args([flag, "--yes"])
+            .env("DATA_DIR", dir.path())
+            .output()
+            .unwrap()
+    };
+    let flags = ["--uninstall", "--uninstall-data"];
+    for flag in flags {
+        let output = run(flag);
+        assert_eq!(output.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("Hãy tắt Tube2Pod trước khi gỡ"), "{error}");
+        assert!(lock_path.is_file());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+    drop(lock);
+    for flag in flags {
+        let output = run(flag);
+        assert_eq!(output.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("Không xác nhận được đây là thư mục dữ liệu của Tube2Pod"),
+            "{error}"
+        );
+        assert!(lock_path.is_file());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn uninstall_data_purges_portable_dir() {
     let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let data = dir.path().join("dữ liệu chung");
