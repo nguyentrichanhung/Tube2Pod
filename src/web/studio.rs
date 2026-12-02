@@ -50,6 +50,7 @@ pub(crate) struct PreviewTemplate {
 #[template(path = "partials/preview_error.html")]
 pub struct PreviewErrorTemplate {
     message: String,
+    expired: bool,
 }
 
 struct PreviewTrack {
@@ -374,6 +375,7 @@ pub async fn preview(
         Err(error) if is_htmx(&headers) => Ok(Html(
             PreviewErrorTemplate {
                 message: preview_error_message(&error),
+                expired: matches!(error, AppError::Forbidden),
             }
             .render()?,
         )
@@ -1037,6 +1039,24 @@ mod tests {
         let response = post(&state, "/api/preview", body, &[("hx-request", "true")]).await;
         let html = response_body(response).await;
         assert!(html.contains("Phiên làm việc đã hết hạn"), "{html}");
+        assert!(html.contains("data-preview-reload"), "{html}");
+        assert!(!html.contains("data-preview-retry"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn preview_upstream_failure_offers_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state().await;
+        Arc::make_mut(&mut state.cfg).ytdlp_path =
+            crate::test_tools::tool(dir.path(), "probe-fail", "fail")
+                .to_string_lossy()
+                .into_owned();
+        let body = form(&[("_csrf", TOKEN), ("url", WATCH)]);
+        let response = post(&state, "/api/preview", body, &[("hx-request", "true")]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = response_body(response).await;
+        assert!(html.contains("data-preview-retry"), "{html}");
+        assert!(!html.contains("data-preview-reload"), "{html}");
     }
 
     #[tokio::test]

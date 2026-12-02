@@ -379,6 +379,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plain_http_owner_listener_omits_secure_cookie_flag() {
+        // Safari drops Secure cookies issued over http://localhost (#20).
+        let router = owner_router(
+            test_state().await,
+            url::Url::parse("http://localhost:8402").unwrap(),
+        );
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "localhost:8402")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        assert!(!cookie.contains("Secure"), "unexpected Secure in {cookie}");
+    }
+
+    #[tokio::test]
     async fn owner_origin_uses_exact_localhost_port() {
         let state = test_state().await;
         let router = owner_router(
@@ -438,11 +460,15 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        for part in ["t2p_csrf=", "Path=/", "HttpOnly", "SameSite=Strict"] {
+        for part in [
+            "t2p_csrf=",
+            "Path=/",
+            "HttpOnly",
+            "Secure",
+            "SameSite=Strict",
+        ] {
             assert!(cookie.contains(part), "missing {part} in {cookie}");
         }
-        // Plain-HTTP loopback: Safari would drop a Secure cookie (#20).
-        assert!(!cookie.contains("Secure"), "unexpected Secure in {cookie}");
         let token = cookie_token(&cookie);
         assert_eq!(token.len(), 64);
         assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));

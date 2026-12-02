@@ -17,10 +17,11 @@ pub async fn csrf_middleware(mut request: Request, next: Next) -> Response {
     let existing = cookie_value(request.headers(), CSRF_COOKIE);
     let token = existing.clone().unwrap_or_else(new_token);
     let owner_origin = request.extensions().get::<Url>().cloned();
-    // Safari drops Secure cookies set over plain-HTTP localhost (#20).
+    // Safari drops Secure cookies set over plain-HTTP localhost (#20); keep Secure
+    // everywhere else, e.g. the admin router behind an HTTPS proxy.
     let secure = owner_origin
         .as_ref()
-        .is_some_and(|url| url.scheme() == "https");
+        .is_none_or(|url| url.scheme() == "https");
     request
         .extensions_mut()
         .insert(CsrfToken(token.clone(), owner_origin));
@@ -290,8 +291,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cookie_is_not_secure_without_owner_origin() {
-        assert!(!set_cookie(None).await.contains("Secure"));
+    async fn cookie_stays_secure_without_owner_origin() {
+        // Admin router may sit behind an HTTPS proxy such as Tailscale Serve.
+        assert!(set_cookie(None).await.contains("; Secure"));
     }
 
     #[tokio::test]
