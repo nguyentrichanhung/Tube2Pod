@@ -438,12 +438,7 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        for part in [
-            "t2p_csrf=",
-            "Path=/",
-            "HttpOnly",
-            "SameSite=Strict",
-        ] {
+        for part in ["t2p_csrf=", "Path=/", "HttpOnly", "SameSite=Strict"] {
             assert!(cookie.contains(part), "missing {part} in {cookie}");
         }
         // Plain-HTTP loopback: Safari would drop a Secure cookie (#20).

@@ -45,7 +45,12 @@ where
     unreachable!()
 }
 
-pub async fn convert_to_mp3(cfg: &Config, source: &Path, out: &Path) -> AppResult<Probe> {
+pub async fn convert_to_mp3(
+    cfg: &Config,
+    source: &Path,
+    out: &Path,
+    timeout: Duration,
+) -> AppResult<Probe> {
     let output = run_with_exec_retry(
         || {
             let mut command = Command::new(&cfg.ffmpeg_path);
@@ -67,7 +72,7 @@ pub async fn convert_to_mp3(cfg: &Config, source: &Path, out: &Path) -> AppResul
                 .arg(out);
             command
         },
-        Duration::from_secs(900),
+        timeout,
         "ffmpeg timed out",
     )
     .await?;
@@ -142,6 +147,7 @@ mod tests {
             &cfg,
             &dir.path().join("source"),
             &dir.path().join("out.mp3"),
+            Duration::from_secs(900),
         )
         .await
         .unwrap();
@@ -225,7 +231,9 @@ mod tests {
         )
         .unwrap();
         let out = dir.path().join("converted audio.mp3");
-        let result = convert_to_mp3(&cfg, &source, &out).await.unwrap();
+        let result = convert_to_mp3(&cfg, &source, &out, Duration::from_secs(900))
+            .await
+            .unwrap();
         assert!(result.bytes > 0 && result.duration_s > 0.0);
         assert_eq!(std::fs::metadata(out).unwrap().len(), result.bytes);
     }

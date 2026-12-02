@@ -271,9 +271,7 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
         if let Some(origin) = origin {
-            request
-                .extensions_mut()
-                .insert(Url::parse(origin).unwrap());
+            request.extensions_mut().insert(Url::parse(origin).unwrap());
         }
         let response = app.oneshot(request).await.unwrap();
         response.headers()[header::SET_COOKIE]
