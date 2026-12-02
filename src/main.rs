@@ -32,10 +32,19 @@ use tokio::sync::Notify;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = env::args_os().skip(1);
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--desktop")) {
-        return setup::desktop(args.skip(1).collect()).await;
+    let first = args.next();
+    match first.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some(flag @ ("--uninstall" | "--uninstall-data" | "--uninstall-helper")) => {
+            if let Err(error) = uninstall::helper::run_cli(flag, args) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Some("--desktop") => return setup::desktop(args.collect()).await,
+        _ => {}
     }
-    let file = match args.next() {
+    let file = match first {
         None => None,
         Some(flag) if flag == "--config" => {
             let path = args.next().context("--config requires a path")?;
@@ -59,8 +68,8 @@ async fn main() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::new(get("RUST_LOG").unwrap_or_default());
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let data_dir = if file.is_some() && get("DATA_DIR").is_none_or(|v| v.trim().is_empty()) {
-        Some(launch::portable_data_dir(|key| env::var(key).ok())?)
+    let data_dir = if file.is_some() {
+        Some(launch::resolve_data_dir(get)?)
     } else {
         None
     };
@@ -80,10 +89,10 @@ async fn main() -> anyhow::Result<()> {
     let admin_addr = parse_loopback_bind("BIND_ADMIN", &cfg.bind_admin)?;
     let owner_addr = parse_loopback_bind("BIND_OWNER", &cfg.bind_owner)?;
     let public_addr = parse_loopback_bind("BIND_PUBLIC", &cfg.bind_public)?;
+    let _lock = lock::acquire(&cfg.data_dir.join("tube2pod.lock"))?;
     for dir in ["tmp", "audio", "transcripts", "shows"] {
         tokio::fs::create_dir_all(cfg.data_dir.join(dir)).await?;
     }
-    let _lock = lock::acquire(&cfg.data_dir.join("tube2pod.lock"))?;
 
     let pool = db::connect(&cfg.database_path()).await?;
     db::migrate(&pool).await?;

@@ -58,10 +58,7 @@ pub async fn desktop(args: Vec<OsString>) -> anyhow::Result<()> {
             .filter(|v| !v.trim().is_empty())
             .or_else(|| values.get(key).cloned().filter(|v| !v.trim().is_empty()))
     };
-    let data = match get("DATA_DIR") {
-        Some(v) => PathBuf::from(v),
-        None => launch::portable_data_dir(|k| std::env::var(k).ok())?,
-    };
+    let data = launch::resolve_data_dir(get)?;
     tokio::fs::create_dir_all(&data).await?;
     let metadata = data.join("desktop-session.json");
     let _lock = match lock::acquire(&data.join("desktop.lock")) {

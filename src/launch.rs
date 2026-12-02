@@ -56,6 +56,14 @@ pub fn portable_data_dir(get: impl Fn(&str) -> Option<String>) -> anyhow::Result
     path.context("cannot determine portable data directory")
 }
 
+pub fn resolve_data_dir(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<PathBuf> {
+    let data = match get("DATA_DIR").filter(|value| !value.trim().is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => portable_data_dir(get).context("Không xác định được thư mục dữ liệu")?,
+    };
+    Ok(std::path::absolute(data).context("Không xác định được đường dẫn thư mục dữ liệu")?)
+}
+
 pub async fn check_tools(cfg: &Config) -> anyhow::Result<()> {
     for (name, path, flag) in [
         ("yt-dlp", &cfg.ytdlp_path, "--version"),

@@ -1,3 +1,4 @@
+use crate::lock::InstanceLock;
 use anyhow::Context;
 use std::{
     ffi::{OsStr, OsString},
@@ -26,6 +27,7 @@ pub const ALLOWLIST: &[&str] = &[
 ];
 pub const MARKERS: &[&str] = &["tube2pod.db", "tools", "desktop-session.json"];
 pub const FAILED_NOTE: &str = "uninstall-failed.txt";
+const LOCKS: [&str; 2] = ["tube2pod.lock", "desktop.lock"];
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
@@ -165,11 +167,68 @@ pub fn check_purgeable(dir: &Path, home: Option<&Path>) -> Result<(), Refusal> {
     validate_target(dir, home).map(|_| ())
 }
 
-pub fn purge_data(dir: &Path, home: Option<&Path>) -> anyhow::Result<PurgeReport> {
-    purge_target(validate_target(dir, home)?)
+pub(super) fn acquire_locks(dir: &Path) -> anyhow::Result<[InstanceLock; 2]> {
+    lock_target(&Target::open(dir)?)
 }
 
-fn purge_target(mut target: Target) -> anyhow::Result<PurgeReport> {
+fn lock_target(target: &Target) -> anyhow::Result<[InstanceLock; 2]> {
+    let dir = target.dir();
+    let names = dir.names()?;
+    let mut locks = [None, None];
+    // Check both existing locks before creating any missing files.
+    for (name, lock) in LOCKS.map(OsStr::new).into_iter().zip(&mut locks) {
+        if names.iter().any(|entry| entry == name) {
+            *lock = Some(InstanceLock::from_file(
+                dir.open_single_link_file_for_write(name)?,
+            )?);
+        }
+    }
+    for (name, lock) in LOCKS.map(OsStr::new).into_iter().zip(&mut locks) {
+        if lock.is_none() {
+            *lock = Some(InstanceLock::from_file(dir.create_new(name)?)?);
+        }
+    }
+    Ok(locks.map(Option::unwrap))
+}
+
+pub(super) struct LockedData {
+    target: Target,
+    locks: [InstanceLock; 2],
+}
+
+impl LockedData {
+    pub(super) fn acquire(dir: &Path, home: Option<&Path>) -> anyhow::Result<Self> {
+        let target = validate_target(dir, home)?;
+        let locks = lock_target(&target).context("Hãy tắt Tube2Pod trước khi gỡ")?;
+        Ok(Self { target, locks })
+    }
+
+    pub(super) fn revalidate(&self) -> anyhow::Result<()> {
+        self.target.revalidate()?;
+        Ok(require_marker(self.target.dir())?)
+    }
+
+    pub(super) fn purge(self) -> anyhow::Result<PurgeReport> {
+        self.revalidate()?;
+        let Self { target, locks } = self;
+        purge_target(target, move || drop(locks))
+    }
+
+    pub(super) fn uninstall(
+        self,
+        remove_program: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<PurgeReport> {
+        self.revalidate()?;
+        let Self { target, locks } = self;
+        uninstall_target(target, remove_program, move || drop(locks))
+    }
+}
+
+pub fn purge_data(dir: &Path, home: Option<&Path>) -> anyhow::Result<PurgeReport> {
+    purge_target(validate_target(dir, home)?, || {})
+}
+
+fn purge_target(mut target: Target, before_unlock: impl FnOnce()) -> anyhow::Result<PurgeReport> {
     let mut allowed = Vec::new();
     let mut kept = Vec::new();
     for name in target
@@ -185,7 +244,13 @@ fn purge_target(mut target: Target) -> anyhow::Result<PurgeReport> {
     }
     allowed.sort_unstable_by_key(|(index, _)| *index);
     let mut removed = Vec::new();
+    let mut before_unlock = Some(before_unlock);
     for (_, name) in allowed {
+        if LOCKS.iter().any(|lock| name == *lock) {
+            if let Some(unlock) = before_unlock.take() {
+                unlock();
+            }
+        }
         let path = target.path.join(&name);
         let removal = if matches!(
             name.to_str(),
@@ -251,13 +316,20 @@ pub fn uninstall_with(
     home: Option<&Path>,
     remove_program: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<PurgeReport> {
-    let target = validate_target(dir, home)?;
+    uninstall_target(validate_target(dir, home)?, remove_program, || {})
+}
+
+fn uninstall_target(
+    target: Target,
+    remove_program: impl FnOnce() -> anyhow::Result<()>,
+    before_unlock: impl FnOnce(),
+) -> anyhow::Result<PurgeReport> {
     let result = remove_program();
     let validated = target
         .revalidate()
         .and_then(|()| Ok(require_marker(target.dir())?));
     match (result, validated) {
-        (Ok(()), Ok(())) => purge_target(target),
+        (Ok(()), Ok(())) => purge_target(target, before_unlock),
         (Err(error), Ok(())) => match write_failed_note(target.dir(), &error) {
             Ok(()) => Err(error),
             Err(note_error) => {
@@ -292,6 +364,24 @@ mod tests {
     use std::{fs, path::Path};
     fn tempdir() -> io::Result<tempfile::TempDir> {
         tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_data_refuses_a_directory_replaced_while_waiting_for_confirmation() {
+        let temp = tempdir().unwrap();
+        let data = temp.path().join("data");
+        let original = temp.path().join("original");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("tube2pod.db"), "original").unwrap();
+        let locked = LockedData::acquire(&data, None).unwrap();
+        fs::rename(&data, &original).unwrap();
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("tube2pod.db"), "replacement").unwrap();
+
+        assert!(locked.purge().is_err());
+        assert_eq!(fs::read(original.join("tube2pod.db")).unwrap(), b"original");
+        assert_eq!(fs::read(data.join("tube2pod.db")).unwrap(), b"replacement");
     }
 
     #[test]
