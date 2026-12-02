@@ -13,9 +13,17 @@ mod imp {
     pub(super) type Identity = (i128, i128);
     pub(in super::super) struct Dir(OwnedFd);
 
-    const OPEN_DIR: OFlags = OFlags::RDONLY
+    #[cfg(target_os = "linux")]
+    const TRAVERSE: OFlags = OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    const TRAVERSE: OFlags = OFlags::from_bits_retain(libc::O_SEARCH as _);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const TRAVERSE: OFlags = OFlags::RDONLY;
+
+    const OPEN_DIR: OFlags = TRAVERSE
         .union(OFlags::DIRECTORY)
-        .union(OFlags::CLOEXEC);
+        .union(OFlags::CLOEXEC)
+        .union(OFlags::NOFOLLOW);
 
     fn identity(stat: fs::Stat) -> Identity {
         (stat.st_dev.into(), stat.st_ino.into())
@@ -23,21 +31,41 @@ mod imp {
 
     impl Dir {
         pub(in super::super) fn open_root(path: &Path) -> io::Result<Self> {
-            Ok(Self(fs::openat(
-                CWD,
-                path,
-                OPEN_DIR | OFlags::NOFOLLOW,
-                Mode::empty(),
-            )?))
+            Ok(Self(fs::openat(CWD, path, OPEN_DIR, Mode::empty())?))
         }
 
         pub(in super::super) fn child(&self, name: &OsStr) -> io::Result<Self> {
-            Ok(Self(fs::openat(
-                &self.0,
-                name,
-                OPEN_DIR | OFlags::NOFOLLOW,
-                Mode::empty(),
-            )?))
+            Ok(Self(fs::openat(&self.0, name, OPEN_DIR, Mode::empty())?))
+        }
+
+        pub(in super::super) fn child_on_same_mount(&self, name: &OsStr) -> io::Result<Self> {
+            #[cfg(target_os = "linux")]
+            {
+                // A device ID alone misses bind mounts of the same filesystem.
+                Ok(Self(fs::openat2(
+                    &self.0,
+                    name,
+                    OPEN_DIR,
+                    Mode::empty(),
+                    fs::ResolveFlags::NO_XDEV,
+                )?))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let child = self.child(name)?;
+                if child.identity()?.0 != self.identity()?.0 {
+                    return Err(io::Error::other(
+                        "Không xoá dữ liệu trên ổ đĩa được gắn vào thư mục",
+                    ));
+                }
+                #[cfg(target_os = "macos")]
+                if fs::fstatfs(&self.0)?.f_mntonname != fs::fstatfs(&child.0)?.f_mntonname {
+                    return Err(io::Error::other(
+                        "Không xoá dữ liệu trên ổ đĩa được gắn vào thư mục",
+                    ));
+                }
+                Ok(child)
+            }
         }
 
         pub(in super::super) fn identity(&self) -> io::Result<Identity> {
@@ -49,7 +77,13 @@ mod imp {
         }
 
         pub(in super::super) fn names(&self) -> io::Result<Vec<OsString>> {
-            fs::Dir::read_from(&self.0)?
+            let fd = fs::openat(
+                &self.0,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            fs::Dir::new(fd)?
                 .filter_map(|entry| match entry {
                     Ok(entry) => match entry.file_name().to_bytes() {
                         b"." | b".." => None,
@@ -73,7 +107,7 @@ mod imp {
             if self.kind(name)? != Kind::Directory {
                 return self.remove_file(name);
             }
-            let child = self.child(name)?;
+            let child = self.child_on_same_mount(name)?;
             for entry in child.names()? {
                 child.remove(&entry)?;
             }
@@ -96,10 +130,6 @@ mod imp {
         pub(in super::super) fn create_new(&self, name: &OsStr) -> io::Result<File> {
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
             Ok(fs::openat(&self.0, name, flags, Mode::RUSR | Mode::WUSR)?.into())
-        }
-
-        pub(in super::super) fn rename(&self, old: &OsStr, new: &OsStr) -> io::Result<()> {
-            Ok(fs::renameat(&self.0, old, &self.0, new)?)
         }
     }
 }
@@ -183,6 +213,11 @@ mod imp {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             Self::open_root(&self.path.join(name))
+        }
+
+        pub(in super::super) fn child_on_same_mount(&self, name: &OsStr) -> io::Result<Self> {
+            // child() refuses reparse points, including mounted volumes and junctions.
+            self.child(name)
         }
 
         pub(in super::super) fn identity(&self) -> io::Result<Identity> {
@@ -273,10 +308,6 @@ mod imp {
 
         pub(in super::super) fn create_new(&self, name: &OsStr) -> io::Result<File> {
             File::create_new(self.path.join(name))
-        }
-
-        pub(in super::super) fn rename(&self, old: &OsStr, new: &OsStr) -> io::Result<()> {
-            fs::rename(self.path.join(old), self.path.join(new))
         }
     }
 }

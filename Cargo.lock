@@ -3039,6 +3039,7 @@ dependencies = [
  "if-addrs",
  "image",
  "imageproc",
+ "libc",
  "mdns-sd",
  "mime_guess",
  "quick-xml",

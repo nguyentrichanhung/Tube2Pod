@@ -199,20 +199,12 @@ fn purge_target(mut target: Target) -> anyhow::Result<PurgeReport> {
 }
 
 fn write_failed_note(dir: &Dir, error: &anyhow::Error) -> io::Result<()> {
-    // Replace the note instead of opening an existing path that may be a link.
-    let tmp = format!(".{FAILED_NOTE}-{}", uuid::Uuid::new_v4());
-    let tmp = OsStr::new(&tmp);
-    let mut file = dir.create_new(tmp)?;
-    let result = writeln!(
+    // Exclusive creation also refuses names that alias the note on a case-insensitive volume.
+    let mut file = dir.create_new(OsStr::new(FAILED_NOTE))?;
+    writeln!(
         file,
         "Không gỡ được Tube2Pod; dữ liệu vẫn còn nguyên. Lý do: {error:#}"
-    );
-    drop(file);
-    let result = result.and_then(|_| dir.rename(tmp, OsStr::new(FAILED_NOTE)));
-    if result.is_err() {
-        let _ = dir.remove_file(tmp);
-    }
-    result
+    )
 }
 
 pub fn uninstall_with(
@@ -246,7 +238,7 @@ pub fn dir_size(dir: &Path) -> u64 {
             .fold(0u64, |total, name| {
                 let bytes = match dir.kind(name) {
                     Ok(Kind::File(bytes)) => bytes,
-                    Ok(Kind::Directory) => dir.child(name).as_ref().map_or(0, size),
+                    Ok(Kind::Directory) => dir.child_on_same_mount(name).as_ref().map_or(0, size),
                     _ => 0,
                 };
                 total.saturating_add(bytes)
@@ -407,7 +399,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn failure_note_replaces_symlink_without_changing_target() {
+    fn failure_note_refuses_existing_symlink_without_changing_target() {
         use std::os::unix::fs::symlink;
         let data = tempdir().unwrap();
         let outside = tempdir().unwrap();
@@ -420,8 +412,58 @@ mod tests {
 
         assert!(uninstall_with(dir, None, || anyhow::bail!("đã huỷ")).is_err());
         assert_eq!(fs::read(external_file).unwrap(), b"keep");
-        assert!(!note.symlink_metadata().unwrap().is_symlink());
-        assert!(fs::read_to_string(note).unwrap().contains("đã huỷ"));
+        assert!(note.symlink_metadata().unwrap().is_symlink());
+    }
+
+    #[test]
+    #[ignore = "requires a case-insensitive directory in T2P_CASE_INSENSITIVE_TMP"]
+    fn failure_note_preserves_case_variant_on_case_insensitive_volume() {
+        let parent = std::env::var_os("T2P_CASE_INSENSITIVE_TMP").unwrap();
+        let data = tempfile::tempdir_in(parent).unwrap();
+        let dir = data.path();
+        fs::create_dir(dir.join("tools")).unwrap();
+        let variant = dir.join("UNINSTALL-FAILED.TXT");
+        fs::write(&variant, "personal file").unwrap();
+        assert_eq!(fs::read(dir.join(FAILED_NOTE)).unwrap(), b"personal file");
+        assert!(uninstall_with(dir, None, || anyhow::bail!("đã huỷ")).is_err());
+        assert_eq!(fs::read(&variant).unwrap(), b"personal file");
+        assert!(dir.join("tools").is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a private bind-mount fixture in T2P_BIND_MOUNT_DATA"]
+    fn purge_refuses_same_filesystem_bind_mount() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = PathBuf::from(std::env::var_os("T2P_BIND_MOUNT_DATA").unwrap());
+        assert_eq!(
+            fs::metadata(&dir).unwrap().dev(),
+            fs::metadata(dir.join("audio")).unwrap().dev()
+        );
+        let sentinel = dir.join("audio/keep.mp3");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+        assert!(purge_data(&dir, None).is_err());
+        assert_eq!(fs::read(sentinel).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purges_data_below_search_only_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempdir().unwrap();
+        let parent = temp.path().join("search-only");
+        let data = parent.join("data");
+        fs::create_dir_all(data.join("tools")).unwrap();
+        fs::write(data.join("notes.txt"), "keep").unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o111)).unwrap();
+        let cannot_list = fs::read_dir(&parent).is_err();
+        let checked = check_purgeable(&data, None);
+        let result = purge_data(&data, None);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(cannot_list, "run this test as an unprivileged user");
+        assert_eq!(checked, Ok(()));
+        assert_eq!(result.unwrap().kept, [data.join("notes.txt")]);
+        assert!(!data.join("tools").exists());
     }
 
     #[test]
