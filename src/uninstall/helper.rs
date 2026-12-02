@@ -219,6 +219,9 @@ fn is_missing(path: &Path) -> bool {
 }
 
 fn remove_program(args: &HelperArgs, kind: &InstallKind) -> anyhow::Result<()> {
+    if !args.interactive && *kind == InstallKind::Portable {
+        bail!("Không xác nhận được gói cài đặt Tube2Pod; dữ liệu sẽ không bị xoá.");
+    }
     let Some(mut command) = removal_command(kind, args.interactive) else {
         return Ok(());
     };
@@ -466,6 +469,21 @@ pub fn run_cli(mode: &str, mut args: impl Iterator<Item = OsString>) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_uninstall_never_purges_if_the_install_became_portable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = HelperArgs {
+            data_dir: dir.path().into(),
+            data_identity: None,
+            exe: dir.path().join("tube2pod"),
+            config: None,
+            interactive: false,
+        };
+        assert!(remove_program(&args, &InstallKind::Portable).is_err());
+        args.interactive = true;
+        assert!(remove_program(&args, &InstallKind::Portable).is_ok());
+    }
 
     #[cfg(unix)]
     #[test]

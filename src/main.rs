@@ -27,7 +27,7 @@ use state::AppState;
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -104,8 +104,8 @@ async fn main() -> anyhow::Result<()> {
         .context("recover running episodes")?;
 
     let notify = Arc::new(Notify::new());
-    worker::spawn(pool.clone(), cfg.clone(), notify.clone());
-    cleanup::spawn(pool.clone(), cfg.clone());
+    let worker = worker::spawn(pool.clone(), cfg.clone(), notify.clone());
+    let cleanup = cleanup::spawn(pool.clone(), cfg.clone());
 
     let identity = device::identity::Identity::load(&cfg.data_dir).await?;
     let lan_addr: SocketAddr = get("BIND_LAN")
@@ -155,25 +155,27 @@ async fn main() -> anyhow::Result<()> {
         .context("bind owner listener")?;
     let owner_addr = owner_listener.local_addr()?;
     let owner_origin = url::Url::parse(&format!("http://localhost:{}", owner_addr.port()))?;
+    let shutdown = shutdown_notifications();
     println!("Owner: {owner_origin}");
     tracing::info!(%admin_addr, %public_addr, %owner_addr, "tube2pod listening");
     let admin = axum::serve(admin_listener, web::admin_router(state.clone()))
-        .with_graceful_shutdown(shutdown_signal());
+        .with_graceful_shutdown(wait_for_shutdown(shutdown.clone()));
     let owner = axum::serve(
         owner_listener,
         web::owner_connection_router(state.clone(), identity.clone(), lan_addr, owner_origin),
     )
-    .with_graceful_shutdown(shutdown_signal());
+    .with_graceful_shutdown(wait_for_shutdown(shutdown.clone()));
     let public = axum::serve(public_listener, web::public::public_router(state.clone()))
-        .with_graceful_shutdown(shutdown_signal());
+        .with_graceful_shutdown(wait_for_shutdown(shutdown.clone()));
     let mobile_state = mobile_api::MobileState {
         app: state.clone(),
         server_id: Arc::new(identity.server_id),
     };
     let remote_handle = axum_server::Handle::new();
     let remote_shutdown = remote_handle.clone();
+    let remote_stop = shutdown.clone();
     tokio::spawn(async move {
-        shutdown_signal().await;
+        wait_for_shutdown(remote_stop).await;
         remote_shutdown.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
     });
     let remote = axum_server::from_tcp_rustls(remote_listener, tls.clone())?
@@ -185,13 +187,18 @@ async fn main() -> anyhow::Result<()> {
     let lan_handle = axum_server::Handle::new();
     let shutdown_handle = lan_handle.clone();
     tokio::spawn(async move {
-        shutdown_signal().await;
+        wait_for_shutdown(shutdown).await;
         shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
     });
     let lan = axum_server::bind_rustls(lan_addr, tls)
         .handle(lan_handle)
         .serve(mobile_api::router(mobile_state, mobile_api::RouteKind::Lan).into_make_service());
-    tokio::try_join!(admin, public, owner, lan, remote)?;
+    let result = tokio::try_join!(admin, public, owner, lan, remote);
+    worker.abort();
+    cleanup.abort();
+    let _ = tokio::join!(worker, cleanup);
+    state.pool.close().await;
+    result?;
     Ok(())
 }
 
@@ -201,6 +208,33 @@ fn parse_loopback_bind(name: &str, value: &str) -> anyhow::Result<SocketAddr> {
         anyhow::bail!("{name} must bind to loopback (127.0.0.1 or ::1), got {addr}");
     }
     Ok(addr)
+}
+
+fn shutdown_notifications() -> watch::Receiver<bool> {
+    let (shutdown, receiver) = watch::channel(false);
+    let desktop = env::var_os("TUBE2POD_DESKTOP_SESSION").is_some();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown_signal() => {},
+            _ = desktop_pipe_closed(), if desktop => {},
+        }
+        let _ = shutdown.send(true);
+    });
+    receiver
+}
+
+async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|ready| *ready).await;
+}
+
+async fn desktop_pipe_closed() {
+    // Tokio stdin can hold up runtime shutdown while a blocking read is in flight.
+    let (notify, closed) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        let _ = notify.send(());
+    });
+    let _ = closed.await;
 }
 
 async fn shutdown_signal() {

@@ -240,6 +240,52 @@ async fn desktop_reuses_session_and_rejects_untrusted_control() {
     let _ = child.wait();
 }
 
+#[tokio::test]
+async fn desktop_child_shuts_down_when_launcher_closes_its_pipe() {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tube2pod"))
+        .env("DATA_DIR", dir.path())
+        .env(
+            "TUBE2POD_DESKTOP_SESSION",
+            dir.path().join("desktop-session.json"),
+        )
+        .envs(
+            ["BIND_ADMIN", "BIND_PUBLIC", "BIND_LAN", "BIND_OWNER"].map(|key| (key, "127.0.0.1:0")),
+        )
+        .env_remove("TUBE2POD_RELAY_ENDPOINT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("child exited before it was ready");
+            if line.starts_with("Owner: ") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("owner did not start");
+    drop(child.stdin.take().unwrap());
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("child did not shut down after the launcher closed the pipe")
+        .unwrap();
+    assert!(status.success());
+    let lock = std::fs::File::open(dir.path().join("tube2pod.lock")).unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+}
+
 fn uninstall_command() -> std::process::Command {
     #[cfg(unix)]
     assert_ne!(

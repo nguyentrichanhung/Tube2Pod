@@ -1,6 +1,13 @@
 pub mod tools;
 
-use crate::{config::Config, launch, lock};
+use crate::{
+    config::Config,
+    launch, lock,
+    uninstall::{
+        helper::spawn_helper,
+        program::{current_kind, InstallKind},
+    },
+};
 use anyhow::Context;
 use axum::{
     extract::State,
@@ -138,12 +145,7 @@ pub async fn desktop(args: Vec<OsString>) -> anyhow::Result<()> {
         file,
         tools: tool_dir,
     };
-    let router = Router::new()
-        .route("/", route_get(page))
-        .route("/status", route_get(status))
-        .route("/action", post(action))
-        .route("/reopen", post(reopen))
-        .with_state(app.clone());
+    let router = router(app.clone());
     let info = serde_json::to_vec(&HashMap::from([("url", &origin), ("token", &token)]))?;
     #[cfg(unix)]
     {
@@ -166,6 +168,16 @@ pub async fn desktop(args: Vec<OsString>) -> anyhow::Result<()> {
     axum::serve(listener, router).await?;
     Ok(())
 }
+fn router(app: App) -> Router {
+    Router::new()
+        .route("/", route_get(page))
+        .route("/status", route_get(status))
+        .route("/action", post(action))
+        .route("/reopen", post(reopen))
+        .route("/uninstall", post(uninstall))
+        .with_state(app)
+}
+
 fn authorized(app: &App, h: &HeaderMap, browser: bool) -> bool {
     h.get(header::HOST).and_then(|v| v.to_str().ok())
         == Some(app.origin.trim_start_matches("http://"))
@@ -189,9 +201,10 @@ async fn status(State(app): State<App>, h: HeaderMap) -> impl IntoResponse {
         return StatusCode::FORBIDDEN.into_response();
     }
     let mut i = app.inner.lock().await;
-    if i.child
-        .as_mut()
-        .is_some_and(|c| c.try_wait().ok().flatten().is_some())
+    if i.status == "running"
+        && i.child
+            .as_mut()
+            .is_some_and(|c| c.try_wait().ok().flatten().is_some())
     {
         i.child = None;
         i.owner = None;
@@ -224,30 +237,77 @@ async fn action(State(app): State<App>, h: HeaderMap) -> impl IntoResponse {
             tokio::spawn(start(app));
         }
         (Some("stop"), "running") => {
-            if let Some(mut child) = i.child.take() {
-                #[cfg(unix)]
-                if let Some(pid) = child.id() {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .status();
-                    if tokio::time::timeout(Duration::from_secs(10), child.wait())
-                        .await
-                        .is_err()
-                    {
-                        let _ = child.kill().await;
-                    }
-                }
-                #[cfg(not(unix))]
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            }
-            i.owner = None;
+            i.detail = stop_child(&mut i)
+                .await
+                .err()
+                .map_or_else(String::new, |e| e.to_string());
             i.status = "ready".into();
         }
         _ => return StatusCode::CONFLICT,
     }
     StatusCode::OK
 }
+async fn stop_child(i: &mut Inner) -> anyhow::Result<()> {
+    i.owner = None;
+    if let Some(mut child) = i.child.take() {
+        // Close the child's control pipe, so it can stop its workers on every platform.
+        drop(child.stdin.take());
+        match tokio::time::timeout(Duration::from_secs(12), child.wait()).await {
+            Ok(Ok(status)) if status.success() => {}
+            Ok(_) => anyhow::bail!("Tube2Pod không dừng được an toàn."),
+            Err(_) => {
+                let _ = child.kill().await;
+                anyhow::bail!("Tube2Pod chưa dừng hẳn.");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn uninstall(State(app): State<App>, h: HeaderMap) -> StatusCode {
+    if !authorized(&app, &h, false) {
+        return StatusCode::FORBIDDEN;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return StatusCode::CONFLICT;
+    };
+    if !matches!(
+        current_kind(&exe),
+        InstallKind::Deb | InstallKind::MacPkg { .. } | InstallKind::WindowsInno { .. }
+    ) {
+        return StatusCode::CONFLICT;
+    }
+    let mut i = app.inner.lock().await;
+    if i.status != "running" {
+        return StatusCode::CONFLICT;
+    }
+    i.status = "uninstalling".into();
+    i.detail.clear();
+    drop(i);
+    tokio::spawn(async move {
+        // Let the owner server deliver its final page before stopping it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let result: anyhow::Result<()> = async {
+            stop_child(&mut *app.inner.lock().await).await?;
+            let data = app.cfg.data_dir;
+            let file = app.file;
+            tokio::task::spawn_blocking(move || spawn_helper(&data, &exe, file.as_deref(), false))
+                .await
+                .context("Không chạy được chương trình gỡ Tube2Pod.")?
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::error!(error = %error, "could not start uninstall");
+            let mut i = app.inner.lock().await;
+            i.status = "ready".into();
+            i.detail = format!("Không gỡ được Tube2Pod. {error}");
+        } else {
+            std::process::exit(0);
+        }
+    });
+    StatusCode::ACCEPTED
+}
+
 async fn install(app: App) {
     let active = app.active.clone();
     let result = tools::install(&app.tools, |name| {
@@ -286,9 +346,14 @@ async fn start(app: App) {
             cmd.arg("--config").arg(file);
         }
         cmd.env("DATA_DIR", &app.cfg.data_dir)
+            .env(
+                "TUBE2POD_DESKTOP_SESSION",
+                app.cfg.data_dir.join("desktop-session.json"),
+            )
             .env("YTDLP_PATH", &app.cfg.ytdlp_path)
             .env("FFMPEG_PATH", &app.cfg.ffmpeg_path)
             .env("FFPROBE_PATH", &app.cfg.ffprobe_path)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -353,6 +418,9 @@ async fn reopen(State(app): State<App>, h: HeaderMap) -> impl IntoResponse {
         return StatusCode::FORBIDDEN;
     }
     let mut i = app.inner.lock().await;
+    if i.status == "uninstalling" {
+        return StatusCode::CONFLICT;
+    }
     if i.child
         .as_mut()
         .is_some_and(|c| c.try_wait().ok().flatten().is_some())
@@ -396,4 +464,48 @@ fn platform_label() -> String {
         _ => "Tube2Pod",
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn launcher_uninstall_requires_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("localhost:{}", listener.local_addr().unwrap().port());
+        let app = App {
+            inner: Arc::new(Mutex::new(Inner {
+                status: "running".into(),
+                detail: String::new(),
+                child: None,
+                owner: Some("owner".into()),
+            })),
+            active: Default::default(),
+            token: "secret".into(),
+            origin: format!("http://{host}"),
+            cfg: Config::from_lookup(|key| {
+                (key == "DATA_DIR").then(|| dir.path().display().to_string())
+            })
+            .unwrap(),
+            file: None,
+            tools: dir.path().join("tools"),
+        };
+        let response = router(app.clone())
+            .oneshot(
+                Request::post("/uninstall")
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let inner = app.inner.lock().await;
+        assert_eq!(inner.status, "running");
+        assert_eq!(inner.owner.as_deref(), Some("owner"));
+    }
 }
