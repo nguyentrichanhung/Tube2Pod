@@ -73,6 +73,7 @@ pub async fn serve_https(
             socket,
             handle,
             start_after,
+            order_after: start_after,
             failures: 0,
             check_now: false,
             recheck: Arc::new(Recheck::new(start_after)),
@@ -89,6 +90,9 @@ pub(super) struct Listener {
     pub socket: TcpListener,
     pub handle: Handle<SocketAddr>,
     pub start_after: Instant,
+    /// No new order before this, even when no certificate is cached. Unlike
+    /// `start_after` it does not move the renewal of a restored certificate.
+    pub order_after: Instant,
     pub failures: u32,
     pub check_now: bool,
     pub recheck: Arc<Recheck>,
@@ -174,6 +178,7 @@ pub(super) async fn serve_https_listener(
         socket,
         handle,
         start_after,
+        order_after,
         mut failures,
         check_now,
         recheck,
@@ -208,7 +213,7 @@ pub(super) async fn serve_https_listener(
             let acme = AcmeConfig::new(domains)
                 .cache(AtomicCache {
                     path: cache_dir.to_owned(),
-                    ordering: Some((start_after, recheck.clone())),
+                    ordering: Some((order_after, recheck.clone())),
                     restore,
                     writes: writes.clone(),
                     #[cfg(test)]
@@ -627,6 +632,7 @@ pub(super) mod tests {
                 socket,
                 handle: handle.clone(),
                 start_after: now,
+                order_after: now,
                 failures: 0,
                 check_now: false,
                 recheck: recheck.clone(),
@@ -932,6 +938,7 @@ pub(super) mod tests {
                     socket,
                     handle: handle.clone(),
                     start_after,
+                    order_after: start_after,
                     failures: 0,
                     check_now: false,
                     recheck: recheck.clone(),

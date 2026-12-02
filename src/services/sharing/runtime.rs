@@ -115,16 +115,38 @@ pub struct Runtime {
 #[derive(Default)]
 struct DnsRefresh {
     wake: Notify,
+    requested: std::sync::atomic::AtomicU64,
+    /// Highest request number covered by an update that has finished.
     finished: tokio::sync::watch::Sender<u64>,
 }
 
 impl DnsRefresh {
-    async fn refresh(&self) {
+    /// Called by the DNS loop just before an update; the update covers every
+    /// request made up to this point.
+    fn begin(&self) -> u64 {
+        self.requested.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn done(&self, covered: u64) {
+        self.finished
+            .send_modify(|value| *value = (*value).max(covered));
+    }
+
+    /// Returns true once an update that started after this call has finished.
+    async fn refresh(&self) -> bool {
+        let ticket = self
+            .requested
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         let mut finished = self.finished.subscribe();
-        finished.borrow_and_update();
         self.wake.notify_one();
         // The update request itself times out after 15 s.
-        let _ = tokio::time::timeout(Duration::from_secs(20), finished.changed()).await;
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            finished.wait_for(|done| *done >= ticket),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
     }
 }
 
@@ -336,10 +358,11 @@ impl Runtime {
                         _ = notify.wake.notified() => {},
                     }
                 }
+                let covered = notify.begin();
                 dns_delay = runtime
                     .update_dns(&client, &endpoint, &subdomain, token.as_deref())
                     .await;
-                notify.finished.send_modify(|runs| *runs += 1);
+                notify.done(covered);
             }
         });
         *self.accept_certificates.lock().await = true;
@@ -425,6 +448,7 @@ impl Runtime {
                 socket: listener,
                 handle: handle.clone(),
                 start_after,
+                order_after: start_after.max(now + cooldown),
                 failures,
                 check_now: check_now && cooldown.is_zero(),
                 recheck: recheck.clone(),
@@ -571,7 +595,10 @@ impl Runtime {
         };
         if let Some(workers) = workers.as_mut() {
             // Validation must see the current public IP, so finish the DNS update first.
-            workers.recheck_dns.refresh().await;
+            if !workers.recheck_dns.refresh().await {
+                tracing::warn!("Chưa cập nhật được DNS; tạm chưa xin chứng chỉ.");
+                return Ok(());
+            }
             let (cooldown, backoff) = certificate_wait();
             if let Some(https) = workers
                 .https
@@ -1619,6 +1646,31 @@ pub(crate) mod tests {
         let connection = tokio::time::timeout(Duration::from_secs(2), ca.accept()).await;
         state.sharing.shutdown().await;
         assert!(connection.is_ok(), "recheck did not wake scheduled renewal");
+    }
+
+    #[tokio::test]
+    async fn recheck_without_cached_certificate_respects_manual_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, ca) = fixture_with_ca(dir.path()).await;
+        // Issued an hour ago, but the certificate cache is gone.
+        let issued = (now_ts() - 3600).to_string();
+        seed(
+            &state,
+            &[
+                (ISSUED, &issued),
+                (EXPIRY, &(now_ts() + 86_400 * 60).to_string()),
+            ],
+        )
+        .await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        let wait = state.sharing.recheck(state.clone()).await.unwrap_err();
+        let early = tokio::time::timeout(Duration::from_millis(500), ca.accept()).await;
+        state.sharing.shutdown().await;
+        assert!(wait > Duration::from_secs(80_000), "{wait:?}");
+        assert!(
+            early.is_err(),
+            "ordered a certificate during the manual cooldown"
+        );
     }
 
     #[tokio::test]
