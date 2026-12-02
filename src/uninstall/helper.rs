@@ -222,6 +222,19 @@ fn remove_program(args: &HelperArgs, kind: &InstallKind) -> anyhow::Result<()> {
     let Some(mut command) = removal_command(kind, args.interactive) else {
         return Ok(());
     };
+    if args.interactive && !matches!(kind, InstallKind::WindowsInno { .. }) {
+        let status = wait_ignoring_interrupt(&mut command).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                anyhow::anyhow!("Không chạy được trình gỡ cài đặt")
+            } else {
+                anyhow::anyhow!("Không theo dõi được trình gỡ cài đặt")
+            }
+        })?;
+        if !status.success() {
+            bail!("Trình gỡ cài đặt bị huỷ hoặc không hoàn tất");
+        }
+        return Ok(());
+    }
     let mut child = command.spawn().map_err(|error| {
         if kind == &InstallKind::Deb && !args.interactive && error.kind() == io::ErrorKind::NotFound {
             anyhow::anyhow!("Không mở được hộp thoại xin quyền. Hãy chạy tube2pod --uninstall trong cửa sổ dòng lệnh.")
@@ -247,6 +260,33 @@ fn remove_program(args: &HelperArgs, kind: &InstallKind) -> anyhow::Result<()> {
         bail!("Trình gỡ cài đặt bị huỷ hoặc không hoàn tất");
     }
     Ok(())
+}
+
+/// Runs a terminal-mode removal command. Ctrl+C at the sudo prompt reaches the whole
+/// foreground group; the helper ignores it so it can record the failure and clean up,
+/// while the child gets default handling back and is the one that cancels.
+fn wait_ignoring_interrupt(command: &mut Command) -> io::Result<std::process::ExitStatus> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: signal() is async-signal-safe; pre_exec runs only it in the forked child.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        // SAFETY: changes this process's SIGINT disposition; restored below on every path.
+        let previous = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        let status = command.spawn().and_then(|mut child| child.wait());
+        // SAFETY: restores the disposition saved above.
+        unsafe { libc::signal(libc::SIGINT, previous) };
+        status
+    }
+    #[cfg(not(unix))]
+    {
+        command.spawn()?.wait()
+    }
 }
 
 fn report_purge(report: PurgeReport) {
@@ -426,6 +466,19 @@ pub fn run_cli(mode: &str, mut args: impl Iterator<Item = OsString>) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupt_during_terminal_removal_cancels_child_not_helper() {
+        // The child interrupts this (test) process, as Ctrl+C at a sudo prompt would.
+        let mut command = Command::new("sh");
+        command.args(["-c", "kill -INT $PPID; sleep 0.2; exit 130"]);
+        let status = wait_ignoring_interrupt(&mut command).unwrap();
+        assert!(!status.success());
+        // Still alive here, and the disposition is back to default for later code.
+        let current = unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+        assert_eq!(current, libc::SIG_DFL);
+    }
 
     #[test]
     fn wait_for_locks_times_out_while_lock_is_held() {
