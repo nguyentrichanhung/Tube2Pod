@@ -91,6 +91,8 @@ pub struct Runtime {
     // Pause certificate writes during reconfiguration. Once committed, the
     // retiring worker can still record failures, but not proof for the old domain.
     accept_certificates: Mutex<bool>,
+    #[cfg(test)]
+    cache_write_pause: std::sync::Mutex<Option<Arc<tls::tests::CacheWritePause>>>,
 }
 
 struct Workers {
@@ -387,6 +389,8 @@ impl Runtime {
                 failures,
                 check_now,
                 recheck: recheck.clone(),
+                #[cfg(test)]
+                cache_write_pause: self.cache_write_pause.lock().unwrap().take(),
             },
             sharing_router(state.clone(), domain),
             tx,
@@ -1249,6 +1253,90 @@ pub(crate) mod tests {
                 .parse()
                 .unwrap();
         (state, ca)
+    }
+
+    #[tokio::test]
+    async fn forget_drains_paused_cache_write_before_enabling_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _old_ca) = fixture_with_ca(dir.path()).await;
+        let (pause, writing, release) = tls::tests::CacheWritePause::new();
+        *state.sharing.cache_write_pause.lock().unwrap() = Some(pause);
+        seed(&state, &[]).await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        let old_account = tokio::time::timeout(Duration::from_secs(3), writing)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !old_account.exists(),
+            "old write was not paused before touching disk"
+        );
+        let old_listener = state
+            .sharing
+            .workers
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .https
+            .as_ref()
+            .unwrap()
+            .handle
+            .clone();
+        let old_addr = old_listener.listening().await.unwrap();
+        let old = state.clone();
+        let mut forget =
+            tokio::spawn(async move { old.sharing.forget(&old.pool, &old.cfg.data_dir).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while tokio::net::TcpStream::connect(old_addr).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Use a different local directory URL so a new account cannot mask an old write.
+        let ca = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut next = state.clone();
+        Arc::make_mut(&mut next.cfg).acme_directory =
+            format!("https://{}/directory", ca.local_addr().unwrap())
+                .parse()
+                .unwrap();
+        let mut enable = tokio::spawn(async move {
+            next.sharing
+                .enable(next.clone(), "mypod".into(), TOKEN.into())
+                .await
+        });
+        let retired_too_soon = tokio::select! {
+            _ = &mut forget => true,
+            _ = &mut enable => true,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => false,
+        };
+        release.send(()).unwrap();
+        assert!(
+            !retired_too_soon,
+            "Forget or Enable completed with the old cache write paused"
+        );
+        tokio::time::timeout(Duration::from_secs(3), forget)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), enable)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let new_attempt = tokio::time::timeout(Duration::from_secs(3), ca.accept()).await;
+        state.sharing.shutdown().await;
+        assert!(
+            new_attempt.is_ok(),
+            "Enable did not start the new ACME worker"
+        );
+        assert!(
+            !old_account.exists(),
+            "forgotten account was installed in the new cache"
+        );
     }
 
     #[tokio::test]

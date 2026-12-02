@@ -74,6 +74,8 @@ pub async fn serve_https(
             failures: 0,
             check_now: false,
             recheck: Arc::new(Recheck::new(start_after)),
+            #[cfg(test)]
+            cache_write_pause: None,
         },
         app,
         events,
@@ -88,21 +90,28 @@ pub(super) struct Listener {
     pub failures: u32,
     pub check_now: bool,
     pub recheck: Arc<Recheck>,
+    #[cfg(test)]
+    pub cache_write_pause: Option<Arc<tests::CacheWritePause>>,
 }
 
 pub(super) struct Recheck(Mutex<Schedule>);
 
 struct Schedule {
     not_before: Instant,
-    // Set only while idle; consuming this sender cannot queue a second attempt.
-    wake: Option<oneshot::Sender<()>>,
+    phase: Phase,
+}
+
+enum Phase {
+    Starting { requested: bool },
+    Idle(oneshot::Sender<()>),
+    Active,
 }
 
 impl Recheck {
     pub(super) fn new(not_before: Instant) -> Self {
         Self(Mutex::new(Schedule {
             not_before,
-            wake: None,
+            phase: Phase::Starting { requested: false },
         }))
     }
 
@@ -114,26 +123,36 @@ impl Recheck {
         if !wait.is_zero() {
             return Err(wait);
         }
-        if let Some(wake) = schedule.wake.take() {
-            let _ = wake.send(());
+        match std::mem::replace(&mut schedule.phase, Phase::Active) {
+            Phase::Starting { .. } => schedule.phase = Phase::Starting { requested: true },
+            Phase::Idle(wake) => {
+                let _ = wake.send(());
+            }
+            Phase::Active => {}
         }
         Ok(())
     }
 
     fn idle(&self) -> oneshot::Receiver<()> {
         let (wake, receiver) = oneshot::channel();
-        self.0.lock().unwrap().wake = Some(wake);
+        let mut schedule = self.0.lock().unwrap();
+        if matches!(schedule.phase, Phase::Starting { requested: true }) {
+            let _ = wake.send(());
+            schedule.phase = Phase::Active;
+        } else {
+            schedule.phase = Phase::Idle(wake);
+        }
         receiver
     }
 
     fn active(&self) {
-        self.0.lock().unwrap().wake = None;
+        self.0.lock().unwrap().phase = Phase::Active;
     }
 
     fn backoff(&self, deadline: Instant) {
         let mut schedule = self.0.lock().unwrap();
         schedule.not_before = deadline;
-        schedule.wake = None;
+        schedule.phase = Phase::Active;
     }
 }
 
@@ -152,6 +171,8 @@ pub(super) async fn serve_https_listener(
         mut failures,
         check_now,
         recheck,
+        #[cfg(test)]
+        cache_write_pause,
     } = listener;
     let mut builder = tokio::fs::DirBuilder::new();
     builder.recursive(true);
@@ -173,20 +194,28 @@ pub(super) async fn serve_https_listener(
     let domains = [domain.clone()];
     #[cfg(test)]
     let pebble_client = tests::pebble_client_config(&directory)?;
-    let new_state = move |restore: bool, domains: &[String], cache_dir: &Path, directory: &Url| {
-        let acme = AcmeConfig::new(domains)
-            .cache(AtomicCache {
-                path: cache_dir.to_owned(),
-                start_after: Some(start_after),
-                restore,
-            })
-            .directory(directory.as_str());
-        #[cfg(test)]
-        let acme = match &pebble_client {
-            Some(client) => acme.client_tls_config(client.clone()),
-            None => acme,
-        };
-        acme.state()
+    let writes = Arc::new(tokio::sync::Mutex::new(()));
+    let new_state = {
+        let writes = writes.clone();
+        let recheck = recheck.clone();
+        move |restore: bool, domains: &[String], cache_dir: &Path, directory: &Url| {
+            let acme = AcmeConfig::new(domains)
+                .cache(AtomicCache {
+                    path: cache_dir.to_owned(),
+                    ordering: Some((start_after, recheck.clone())),
+                    restore,
+                    writes: writes.clone(),
+                    #[cfg(test)]
+                    write_pause: cache_write_pause.clone(),
+                })
+                .directory(directory.as_str());
+            #[cfg(test)]
+            let acme = match &pebble_client {
+                Some(client) => acme.client_tls_config(client.clone()),
+                None => acme,
+            };
+            acme.state()
+        }
     };
     let mut state = new_state(true, &domains, &cache_dir, &directory);
     let mut tls = (*state.default_rustls_config()).clone();
@@ -201,7 +230,9 @@ pub(super) async fn serve_https_listener(
     });
     tls.cert_resolver = resolver.clone();
 
-    let listening = handle.clone();
+    let server = axum_server::from_tcp_rustls(socket, RustlsConfig::from_config(Arc::new(tls)))?
+        .handle(handle.clone());
+    let listening = handle;
     let poller = tokio::spawn(async move {
         if listening.listening().await.is_none() {
             return;
@@ -317,12 +348,12 @@ pub(super) async fn serve_https_listener(
         }
     });
     let _poller_guard = AbortOnDrop(poller.abort_handle());
-    let result = axum_server::from_tcp_rustls(socket, RustlsConfig::from_config(Arc::new(tls)))?
-        .handle(handle)
-        .serve(app.into_make_service())
-        .await;
+    let result = server.serve(app.into_make_service()).await;
     poller.abort();
     let _ = poller.await;
+    // The blocking write can outlive the aborted poller. Drain it before
+    // releasing the listener to a transition that can delete and recreate the cache.
+    drop(writes.lock().await);
     result?;
     Ok(())
 }
@@ -367,16 +398,22 @@ impl Drop for AbortOnDrop {
 
 struct AtomicCache {
     path: PathBuf,
-    start_after: Option<Instant>,
+    ordering: Option<(Instant, Arc<Recheck>)>,
     restore: bool,
+    writes: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    write_pause: Option<Arc<tests::CacheWritePause>>,
 }
 
 impl AtomicCache {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
-            start_after: None,
+            ordering: None,
             restore: true,
+            writes: Default::default(),
+            #[cfg(test)]
+            write_pause: None,
         }
     }
 
@@ -405,7 +442,15 @@ impl AtomicCache {
     async fn write(&self, path: PathBuf, contents: &[u8]) -> io::Result<()> {
         let dir = self.path.clone();
         let contents = contents.to_vec();
+        let write = self.writes.clone().lock_owned().await;
+        #[cfg(test)]
+        let pause = self.write_pause.clone();
         tokio::task::spawn_blocking(move || {
+            let _write = write;
+            #[cfg(test)]
+            if let Some(pause) = pause {
+                pause.before_write(&path);
+            }
             let mut staged = tempfile::NamedTempFile::new_in(dir)?;
             staged.write_all(&contents)?;
             staged.as_file().sync_all()?;
@@ -427,8 +472,10 @@ impl AccountCache for AtomicCache {
     ) -> io::Result<Option<Vec<u8>>> {
         // rustls-acme loads the certificate before the account. Restore service
         // immediately, but do not start an order until the persisted deadline.
-        if let Some(deadline) = self.start_after {
-            tokio::time::sleep_until(deadline).await;
+        if let Some((deadline, recheck)) = &self.ordering {
+            // If startup needs a new order anyway, it satisfies any early recheck.
+            recheck.active();
+            tokio::time::sleep_until(*deadline).await;
         }
         Self::read(self.entry("account", contact, directory)).await
     }
@@ -506,6 +553,81 @@ pub(super) mod tests {
     use axum::{routing::get, Router};
     use std::{env, time::Duration};
     use tokio::time::timeout;
+
+    type WriteGate = (oneshot::Sender<PathBuf>, oneshot::Receiver<()>);
+
+    pub(in crate::services::sharing) struct CacheWritePause(Mutex<Option<WriteGate>>);
+
+    impl CacheWritePause {
+        pub(in crate::services::sharing) fn new(
+        ) -> (Arc<Self>, oneshot::Receiver<PathBuf>, oneshot::Sender<()>) {
+            let (entered, writing) = oneshot::channel();
+            let (release, resume) = oneshot::channel();
+            (
+                Arc::new(Self(Mutex::new(Some((entered, resume))))),
+                writing,
+                release,
+            )
+        }
+
+        pub(super) fn before_write(&self, path: &Path) {
+            let pause = self.0.lock().unwrap().take();
+            if let Some((entered, resume)) = pause {
+                let _ = entered.send(path.to_owned());
+                let _ = resume.blocking_recv();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recheck_before_cache_restore_wakes_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("acme");
+        let ca = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let directory =
+            Url::parse(&format!("https://{}/directory", ca.local_addr().unwrap())).unwrap();
+        let domain = "sharing.example.test";
+        seed_cached_cert(&cache, &directory, domain).await;
+        let now = Instant::now();
+        let recheck = Arc::new(Recheck::new(now));
+        let handle = Handle::new();
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let (tx, mut events) = mpsc::channel(4);
+        let listener = serve_https_listener(
+            domain.into(),
+            cache,
+            directory,
+            Listener {
+                socket,
+                handle: handle.clone(),
+                start_after: now,
+                failures: 0,
+                check_now: false,
+                recheck: recheck.clone(),
+                cache_write_pause: None,
+            },
+            Router::new(),
+            tx,
+        );
+
+        // Runtime publishes the recheck handle before the listener task can poll the cache.
+        recheck.request().unwrap();
+        let worker = tokio::spawn(listener);
+        assert!(matches!(
+            timeout(Duration::from_secs(3), events.recv())
+                .await
+                .unwrap(),
+            Some(CertEvent::Restored { .. })
+        ));
+        let connection = timeout(Duration::from_secs(3), ca.accept()).await;
+        handle.shutdown();
+        worker.await.unwrap().unwrap();
+        assert!(
+            connection.is_ok(),
+            "the request was lost during cache restore"
+        );
+    }
 
     pub(in crate::services::sharing) async fn seed_cached_cert(
         cache: &Path,
