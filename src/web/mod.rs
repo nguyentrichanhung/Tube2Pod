@@ -442,11 +442,12 @@ mod tests {
             "t2p_csrf=",
             "Path=/",
             "HttpOnly",
-            "Secure",
             "SameSite=Strict",
         ] {
             assert!(cookie.contains(part), "missing {part} in {cookie}");
         }
+        // Plain-HTTP loopback: Safari would drop a Secure cookie (#20).
+        assert!(!cookie.contains("Secure"), "unexpected Secure in {cookie}");
         let token = cookie_token(&cookie);
         assert_eq!(token.len(), 64);
         assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
