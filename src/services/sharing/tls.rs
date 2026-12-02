@@ -75,7 +75,6 @@ pub async fn serve_https(
             start_after,
             failures: 0,
             check_now: false,
-            verified: false,
             recheck: Arc::new(Recheck::new(start_after)),
             #[cfg(test)]
             cache_write_pause: None,
@@ -92,7 +91,6 @@ pub(super) struct Listener {
     pub start_after: Instant,
     pub failures: u32,
     pub check_now: bool,
-    pub verified: bool,
     pub recheck: Arc<Recheck>,
     #[cfg(test)]
     pub cache_write_pause: Option<Arc<tests::CacheWritePause>>,
@@ -178,7 +176,6 @@ pub(super) async fn serve_https_listener(
         start_after,
         mut failures,
         check_now,
-        mut verified,
         recheck,
         #[cfg(test)]
         cache_write_pause,
@@ -286,12 +283,7 @@ pub(super) async fn serve_https_listener(
                             let manual_wait = if restored {
                                 Duration::ZERO
                             } else {
-                                verified |= fresh_validation;
-                                if verified {
-                                    manual_cooldown(chrono::Utc::now().timestamp(), not_after)
-                                } else {
-                                    Duration::ZERO
-                                }
+                                manual_cooldown(chrono::Utc::now().timestamp(), not_after)
                             };
                             // Install the manual gate before publishing issuance. The
                             // scheduled renewal still uses its own deadline (`due`).
@@ -637,7 +629,6 @@ pub(super) mod tests {
                 start_after: now,
                 failures: 0,
                 check_now: false,
-                verified: false,
                 recheck: recheck.clone(),
                 cache_write_pause: None,
             },
@@ -943,7 +934,6 @@ pub(super) mod tests {
                     start_after,
                     failures: 0,
                     check_now: false,
-                    verified: run != 0,
                     recheck: recheck.clone(),
                     cache_write_pause: None,
                 },
@@ -982,9 +972,9 @@ pub(super) mod tests {
             // cooldown even while issuance metadata is still unrecorded.
             if run != 1 {
                 for _ in 0..2 {
-                    let wait = recheck
-                        .request()
-                        .expect_err("TLS accepted a manual wake immediately after issuance");
+                    let Err(wait) = recheck.request() else {
+                        panic!("TLS accepted a manual wake after issuance in run {run}");
+                    };
                     assert!(wait > Duration::from_secs(86_390));
                 }
             }

@@ -89,9 +89,10 @@ struct Metadata {
 
 impl Metadata {
     fn manual_cooldown(&self) -> Duration {
-        // Last verification may be older than the latest issuance if the CA reused authorization.
-        if self.verified_at > 0 {
-            tls::manual_cooldown(self.issued_at.max(self.verified_at), self.status.expires_at)
+        // Use the verification timestamp only as a fallback for older settings.
+        let issued_at = self.issued_at.max(self.verified_at);
+        if issued_at > 0 {
+            tls::manual_cooldown(issued_at, self.status.expires_at)
         } else {
             Duration::ZERO
         }
@@ -391,14 +392,9 @@ impl Runtime {
         self.meta.write().unwrap().status.port_in_use = false;
         let handle = Handle::new();
         let (tx, mut rx) = mpsc::channel(4);
-        let (retry_at, failures, verified, cooldown) = {
+        let (retry_at, failures, cooldown) = {
             let meta = self.meta.read().unwrap();
-            (
-                meta.retry_at,
-                meta.failures,
-                meta.verified_at > 0,
-                meta.manual_cooldown(),
-            )
+            (meta.retry_at, meta.failures, meta.manual_cooldown())
         };
         let now = Instant::now();
         let start_after = now + remaining(retry_at).min(Duration::from_secs(21_600));
@@ -413,7 +409,6 @@ impl Runtime {
                 start_after,
                 failures,
                 check_now: check_now && cooldown.is_zero(),
-                verified,
                 recheck: recheck.clone(),
                 #[cfg(test)]
                 cache_write_pause: self.cache_write_pause.lock().unwrap().take(),
@@ -1607,7 +1602,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn rechecks_after_success_refresh_dns_without_ordering_again() {
+    async fn rechecks_after_unverified_issuance_refresh_dns_without_ordering_again() {
         let dir = tempfile::tempdir().unwrap();
         let (mut state, ca) = fixture_with_ca(dir.path()).await;
         let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1630,7 +1625,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         });
-        seed(&state, &[(VERIFIED, "123")]).await;
+        seed(&state, &[]).await;
         let not_after = now_ts() + 86_400 * 30;
         tls::tests::seed_cached_cert(
             &dir.path().join("sharing/acme"),
@@ -1650,8 +1645,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        // Deliver one successful renewal without a new validation, so VERIFIED
-        // keeps its old timestamp. The cooldown must use the new issuance.
+        // The CA reused an authorization, but this hostname has no saved verification.
         deliver_cert_event(
             &state,
             CertEvent::Issued {
@@ -1661,6 +1655,7 @@ pub(crate) mod tests {
             },
         )
         .await;
+        assert!(matches!(state.sharing.status().cert, CertState::Pending));
         let mut waits = Vec::new();
         for _ in 0..2 {
             waits.push(state.sharing.recheck(state.clone()).await);
@@ -1676,6 +1671,7 @@ pub(crate) mod tests {
             ..state
         };
         let restart_wait = state.sharing.recheck(state.clone()).await;
+        assert!(matches!(state.sharing.status().cert, CertState::Pending));
         let restart_order = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
         state.sharing.shutdown().await;
         dns_task.abort();
