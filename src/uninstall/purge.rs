@@ -1,8 +1,8 @@
 use anyhow::Context;
 use std::{
-    fs::{self, Metadata},
+    ffi::{OsStr, OsString},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub const ALLOWLIST: &[&str] = &[
@@ -42,116 +42,175 @@ pub struct PurgeReport {
     pub kept: Vec<PathBuf>,
 }
 
-fn is_link(meta: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // Include junctions and other reparse points, not just symbolic links.
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+#[path = "purge_dir.rs"]
+mod backend;
+use backend::Dir;
+
+#[derive(PartialEq, Eq)]
+enum Kind {
+    Directory,
+    File(u64),
+    Other,
+}
+
+struct Target {
+    input: PathBuf,
+    path: PathBuf,
+    dirs: Vec<Dir>,
+}
+
+impl Target {
+    fn open(input: &Path) -> io::Result<Self> {
+        let input = if input.is_absolute() {
+            input.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(input)
+        };
+        let mut parts = input.components().peekable();
+        let mut path = PathBuf::new();
+        if let Some(Component::Prefix(prefix)) = parts.peek() {
+            use std::path::Prefix;
+            if !matches!(
+                prefix.kind(),
+                Prefix::Disk(_)
+                    | Prefix::VerbatimDisk(_)
+                    | Prefix::UNC(..)
+                    | Prefix::VerbatimUNC(..)
+            ) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            path.push(parts.next().unwrap());
+        }
+        match parts.next() {
+            Some(Component::RootDir) => path.push(std::path::MAIN_SEPARATOR_STR),
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        }
+        #[cfg(windows)]
+        // Only canonicalize the volume root, never any user-supplied directory components.
+        let mut path = path.canonicalize()?;
+        let mut dirs = vec![Dir::open_root(&path)?];
+        for part in parts {
+            match part {
+                Component::Normal(name) => {
+                    dirs.push(dirs.last().unwrap().child(name)?);
+                    path.push(name);
+                }
+                Component::ParentDir if dirs.len() > 1 => {
+                    dirs.pop();
+                    path.pop();
+                }
+                Component::ParentDir | Component::CurDir => {}
+                _ => return Err(io::ErrorKind::InvalidInput.into()),
+            }
+        }
+        Ok(Self { input, path, dirs })
     }
-    #[cfg(not(windows))]
-    {
-        meta.is_symlink()
+
+    fn dir(&self) -> &Dir {
+        self.dirs.last().unwrap()
+    }
+
+    fn revalidate(&self) -> anyhow::Result<()> {
+        let changed = "Thư mục dữ liệu đã thay đổi; không xoá dữ liệu";
+        let current = Self::open(&self.input).context(changed)?;
+        if current.dir().identity().context(changed)? != self.dir().identity().context(changed)? {
+            anyhow::bail!("{changed}");
+        }
+        Ok(())
     }
 }
 
-fn purgeable_path(dir: &Path, home: Option<&Path>) -> Result<PathBuf, Refusal> {
-    let absolute = dir.canonicalize().map_err(|_| Refusal::NotTube2Pod)?;
-    if absolute.parent().is_none() {
+fn validate_target(dir: &Path, home: Option<&Path>) -> Result<Target, Refusal> {
+    let target = Target::open(dir).map_err(|_| Refusal::NotTube2Pod)?;
+    if target.dirs.len() == 1 {
         return Err(Refusal::Root);
     }
-    if home.and_then(|path| path.canonicalize().ok()).as_deref() == Some(absolute.as_path()) {
-        return Err(Refusal::Home);
+    if let Some(home) = home {
+        let id = target.dir().identity().map_err(|_| Refusal::NotTube2Pod)?;
+        if Dir::home_identity(home).ok() == Some(id) {
+            return Err(Refusal::Home);
+        }
     }
+    require_marker(target.dir())?;
+    Ok(target)
+}
 
-    // Check the provided leaf without following links, even with a trailing slash or `.`.
-    let leaf: PathBuf = dir.components().collect();
-    let meta = leaf.symlink_metadata().map_err(|_| Refusal::NotTube2Pod)?;
-    if !meta.is_dir() || is_link(&meta) {
-        return Err(Refusal::NotTube2Pod);
-    }
-    if !MARKERS.iter().any(|name| {
-        absolute.join(name).symlink_metadata().is_ok_and(|meta| {
-            !is_link(&meta)
-                && if *name == "tools" {
-                    meta.is_dir()
+fn require_marker(dir: &Dir) -> Result<(), Refusal> {
+    let names = dir.names().map_err(|_| Refusal::NotTube2Pod)?;
+    // Validate the enumerated names, not a lookup that may ignore case on this volume.
+    if names.iter().any(|name| {
+        MARKERS.iter().any(|marker| name == *marker)
+            && dir.kind(name).is_ok_and(|kind| {
+                if name == "tools" {
+                    kind == Kind::Directory
                 } else {
-                    meta.is_file()
+                    matches!(kind, Kind::File(_))
                 }
-        })
+            })
     }) {
-        return Err(Refusal::NotTube2Pod);
+        Ok(())
+    } else {
+        Err(Refusal::NotTube2Pod)
     }
-    Ok(absolute)
 }
 
 pub fn check_purgeable(dir: &Path, home: Option<&Path>) -> Result<(), Refusal> {
-    purgeable_path(dir, home).map(|_| ())
-}
-
-fn remove_entry(path: &Path, meta: &Metadata) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-        if is_link(meta) && meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            return fs::remove_dir(path);
-        }
-    }
-    if meta.is_dir() && !is_link(meta) {
-        // The standard library's recursive removal does not follow nested symlinks.
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    }
+    validate_target(dir, home).map(|_| ())
 }
 
 pub fn purge_data(dir: &Path, home: Option<&Path>) -> anyhow::Result<PurgeReport> {
-    let dir = purgeable_path(dir, home)?;
+    purge_target(validate_target(dir, home)?)
+}
+
+fn purge_target(mut target: Target) -> anyhow::Result<PurgeReport> {
     let mut allowed = Vec::new();
     let mut kept = Vec::new();
-    let read_error = "Không đọc được thư mục dữ liệu";
-    for entry in fs::read_dir(&dir).context(read_error)? {
-        let entry = entry.context(read_error)?;
-        let name = entry.file_name();
+    for name in target
+        .dir()
+        .names()
+        .context("Không đọc được thư mục dữ liệu")?
+    {
         // Match actual entry names, even on filesystems with case-insensitive lookup.
         match ALLOWLIST.iter().position(|allowed| name == *allowed) {
-            Some(index) => allowed.push((index, entry.path())),
-            None => kept.push(entry.path()),
+            Some(index) => allowed.push((index, name)),
+            None => kept.push(target.path.join(name)),
         }
     }
     allowed.sort_unstable_by_key(|(index, _)| *index);
     let mut removed = Vec::new();
-    for (_, path) in allowed {
-        let result = match path.symlink_metadata() {
-            Ok(meta) => remove_entry(&path, &meta),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => Err(err),
-        };
-        result.with_context(|| format!("Không xoá được {}", path.display()))?;
-        removed.push(path);
+    for (_, name) in allowed {
+        let path = target.path.join(&name);
+        match target.dir().remove(&name) {
+            Ok(()) => removed.push(path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("Không xoá được {}", path.display()))
+            }
+        }
     }
 
     kept.sort();
     if kept.is_empty() {
-        fs::remove_dir(&dir).context("Không xoá được thư mục dữ liệu")?;
+        let leaf = target.dirs.pop().unwrap();
+        leaf.remove_empty(target.dir(), target.path.file_name().unwrap())
+            .context("Không xoá được thư mục dữ liệu")?;
     }
     Ok(PurgeReport { removed, kept })
 }
 
-fn write_failed_note(dir: &Path, error: &anyhow::Error) -> io::Result<()> {
+fn write_failed_note(dir: &Dir, error: &anyhow::Error) -> io::Result<()> {
     // Replace the note instead of opening an existing path that may be a link.
-    let tmp = dir.join(format!(".{FAILED_NOTE}-{}", uuid::Uuid::new_v4()));
-    let mut file = fs::File::create_new(&tmp)?;
+    let tmp = format!(".{FAILED_NOTE}-{}", uuid::Uuid::new_v4());
+    let tmp = OsStr::new(&tmp);
+    let mut file = dir.create_new(tmp)?;
     let result = writeln!(
         file,
         "Không gỡ được Tube2Pod; dữ liệu vẫn còn nguyên. Lý do: {error:#}"
     );
     drop(file);
-    let result = result.and_then(|_| fs::rename(&tmp, dir.join(FAILED_NOTE)));
+    let result = result.and_then(|_| dir.rename(tmp, OsStr::new(FAILED_NOTE)));
     if result.is_err() {
-        let _ = fs::remove_file(tmp);
+        let _ = dir.remove_file(tmp);
     }
     result
 }
@@ -161,59 +220,48 @@ pub fn uninstall_with(
     home: Option<&Path>,
     remove_program: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<PurgeReport> {
-    let dir = purgeable_path(dir, home)?;
-    if let Err(error) = remove_program() {
-        let note = purgeable_path(&dir, home)
-            .map_err(anyhow::Error::from)
-            .and_then(|dir| write_failed_note(&dir, &error).map_err(anyhow::Error::from));
-        return match note {
+    let target = validate_target(dir, home)?;
+    let result = remove_program();
+    let validated = target
+        .revalidate()
+        .and_then(|()| Ok(require_marker(target.dir())?));
+    match (result, validated) {
+        (Ok(()), Ok(())) => purge_target(target),
+        (Err(error), Ok(())) => match write_failed_note(target.dir(), &error) {
             Ok(()) => Err(error),
             Err(note_error) => {
                 Err(error.context(format!("Không ghi được lý do gỡ thất bại: {note_error}")))
             }
-        };
+        },
+        (Ok(()), Err(changed)) => Err(changed),
+        (Err(error), Err(changed)) => Err(error.context(changed)),
     }
-    purge_data(&dir, home)
 }
 
 pub fn dir_size(dir: &Path) -> u64 {
-    let dir: PathBuf = dir.components().collect();
-    let Ok(meta) = dir.symlink_metadata() else {
-        return 0;
-    };
-    if !meta.is_dir() || is_link(&meta) {
-        return 0;
+    fn size(dir: &Dir) -> u64 {
+        dir.names()
+            .unwrap_or_default()
+            .iter()
+            .fold(0u64, |total, name| {
+                let bytes = match dir.kind(name) {
+                    Ok(Kind::File(bytes)) => bytes,
+                    Ok(Kind::Directory) => dir.child(name).as_ref().map_or(0, size),
+                    _ => 0,
+                };
+                total.saturating_add(bytes)
+            })
     }
-
-    let mut total = 0u64;
-    let mut dirs = vec![dir];
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = path.symlink_metadata() else {
-                continue;
-            };
-            if is_link(&meta) {
-                continue;
-            }
-            if meta.is_dir() {
-                dirs.push(path);
-            } else if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            }
-        }
-    }
-    total
+    Target::open(dir).map_or(0, |target| size(target.dir()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, path::Path};
-    use tempfile::tempdir;
+    fn tempdir() -> io::Result<tempfile::TempDir> {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
 
     #[test]
     fn purges_only_allowlisted_entries() {
@@ -376,6 +424,61 @@ mod tests {
         assert!(fs::read_to_string(note).unwrap().contains("đã huỷ"));
     }
 
+    #[test]
+    fn case_only_marker_does_not_authorize_purge() {
+        let data = tempdir().unwrap();
+        let dir = data.path();
+        fs::create_dir(dir.join("TOOLS")).unwrap();
+        fs::create_dir(dir.join("audio")).unwrap();
+        assert_eq!(check_purgeable(dir, None), Err(Refusal::NotTube2Pod));
+        assert!(purge_data(dir, None).is_err());
+        assert!(dir.join("audio").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_in_data_dir_parent() {
+        use std::os::unix::fs::symlink;
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("parent/data/tools")).unwrap();
+        symlink(base.join("parent"), base.join("alias")).unwrap();
+
+        let dir = base.join("alias/data");
+        fs::write(base.join("parent/data/tools/ffmpeg"), "tool").unwrap();
+        assert_eq!(dir_size(&dir), 0);
+        assert_eq!(check_purgeable(&dir, None), Err(Refusal::NotTube2Pod));
+        assert!(purge_data(&dir, None).is_err());
+        assert!(base.join("parent/data/tools").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_rejects_replaced_data_dir_after_success_or_failure() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        for success in [true, false] {
+            let dir = base.join(format!("data-{success}"));
+            let moved = base.join(format!("moved-{success}"));
+            fs::create_dir_all(dir.join("tools")).unwrap();
+            let result = uninstall_with(&dir, None, || {
+                fs::rename(&dir, &moved).unwrap();
+                fs::create_dir_all(dir.join("tools")).unwrap();
+                fs::create_dir(dir.join("audio")).unwrap();
+                if success {
+                    Ok(())
+                } else {
+                    anyhow::bail!("đã huỷ")
+                }
+            });
+            assert!(result.is_err());
+            assert!(dir.join("audio").is_dir());
+            assert!(!dir.join(FAILED_NOTE).exists());
+            assert!(moved.join("tools").is_dir());
+            assert!(!moved.join(FAILED_NOTE).exists());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_linked_data_dir_and_link_only_marker() {
@@ -395,7 +498,11 @@ mod tests {
             check_purgeable(&alias.join("."), None),
             Err(Refusal::NotTube2Pod)
         );
-        assert_eq!(check_purgeable(&alias, Some(&other)), Err(Refusal::Home));
+        assert_eq!(
+            check_purgeable(&alias, Some(&other)),
+            Err(Refusal::NotTube2Pod)
+        );
+        assert_eq!(check_purgeable(&other, Some(&alias)), Err(Refusal::Home));
         assert!(purge_data(&alias, None).is_err());
         assert!(other.join("tube2pod.db").exists());
     }
