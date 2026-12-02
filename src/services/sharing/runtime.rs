@@ -111,9 +111,26 @@ pub struct Runtime {
     cache_write_pause: std::sync::Mutex<Option<Arc<tls::tests::CacheWritePause>>>,
 }
 
+/// Wakes the Duck DNS loop and lets a caller wait for the refresh it requested.
+#[derive(Default)]
+struct DnsRefresh {
+    wake: Notify,
+    finished: tokio::sync::watch::Sender<u64>,
+}
+
+impl DnsRefresh {
+    async fn refresh(&self) {
+        let mut finished = self.finished.subscribe();
+        finished.borrow_and_update();
+        self.wake.notify_one();
+        // The update request itself times out after 15 s.
+        let _ = tokio::time::timeout(Duration::from_secs(20), finished.changed()).await;
+    }
+}
+
 struct Workers {
     dns: JoinHandle<()>,
-    recheck_dns: Arc<Notify>,
+    recheck_dns: Arc<DnsRefresh>,
     https: Option<Https>,
 }
 
@@ -308,7 +325,7 @@ impl Runtime {
                 .update_dns(&client, &endpoint, &subdomain, token.as_deref())
                 .await;
         }
-        let recheck_dns = Arc::new(Notify::new());
+        let recheck_dns = Arc::new(DnsRefresh::default());
         let notify = recheck_dns.clone();
         let runtime = self.clone();
         let dns = tokio::spawn(async move {
@@ -316,12 +333,13 @@ impl Runtime {
                 if !dns_delay.is_zero() {
                     tokio::select! {
                         _ = tokio::time::sleep(dns_delay) => {},
-                        _ = notify.notified() => {},
+                        _ = notify.wake.notified() => {},
                     }
                 }
                 dns_delay = runtime
                     .update_dns(&client, &endpoint, &subdomain, token.as_deref())
                     .await;
+                notify.finished.send_modify(|runs| *runs += 1);
             }
         });
         *self.accept_certificates.lock().await = true;
@@ -552,7 +570,8 @@ impl Runtime {
             (meta.manual_cooldown(), remaining(meta.retry_at))
         };
         if let Some(workers) = workers.as_mut() {
-            workers.recheck_dns.notify_one();
+            // Validation must see the current public IP, so finish the DNS update first.
+            workers.recheck_dns.refresh().await;
             let (cooldown, backoff) = certificate_wait();
             if let Some(https) = workers
                 .https
@@ -1599,6 +1618,67 @@ pub(crate) mod tests {
         let connection = tokio::time::timeout(Duration::from_secs(2), ca.accept()).await;
         state.sharing.shutdown().await;
         assert!(connection.is_ok(), "recheck did not wake scheduled renewal");
+    }
+
+    #[tokio::test]
+    async fn recheck_orders_certificate_only_after_dns_refresh_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, ca) = fixture_with_ca(dir.path()).await;
+        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::make_mut(&mut state.cfg).duckdns_update_url =
+            format!("http://{}/update", dns.local_addr().unwrap())
+                .parse()
+                .unwrap();
+        // The first update answers at once; later ones wait until released.
+        let (release_tx, release) = tokio::sync::watch::channel(false);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dns_task = tokio::spawn(async move {
+            axum::serve(
+                dns,
+                Router::new().route(
+                    "/update",
+                    get(move || {
+                        let mut release = release.clone();
+                        let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                        async move {
+                            if !first {
+                                let _ = release.wait_for(|go| *go).await;
+                            }
+                            "OK"
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        seed(&state, &[(VERIFIED, "123")]).await;
+        tls::tests::seed_cached_cert(
+            &dir.path().join("sharing/acme"),
+            &state.cfg.acme_directory,
+            "mypod.duckdns.org",
+        )
+        .await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(state.sharing.status().cert, CertState::Verified { not_after, .. } if not_after > now_ts()) {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let runtime = state.sharing.clone();
+        let recheck_state = state.clone();
+        let recheck = tokio::spawn(async move { runtime.recheck(recheck_state).await });
+        let early = tokio::time::timeout(Duration::from_millis(300), ca.accept()).await;
+        release_tx.send(true).unwrap();
+        recheck.await.unwrap().unwrap();
+        let after = tokio::time::timeout(Duration::from_secs(2), ca.accept()).await;
+        state.sharing.shutdown().await;
+        dns_task.abort();
+        assert!(
+            early.is_err(),
+            "certificate order started before DNS was updated"
+        );
+        assert!(after.is_ok(), "recheck did not order after DNS was updated");
     }
 
     #[tokio::test]
