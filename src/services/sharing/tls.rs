@@ -35,9 +35,11 @@ pub enum CertEvent {
     Issued {
         not_after: i64,
         fresh_validation: bool,
+        renew_at: i64,
     },
     Restored {
         not_after: i64,
+        renew_at: i64,
     },
     Failed {
         kind: CertFailure,
@@ -272,14 +274,20 @@ pub(super) async fn serve_https_listener(
                                     .max(0) as u64;
                                 Instant::now() + Duration::from_secs(seconds)
                             };
+                            let renew_at = chrono::Utc::now().timestamp()
+                                + due.saturating_duration_since(Instant::now()).as_secs() as i64;
                             renewal = Some((due, recheck.idle()));
                             let event = if restored {
-                                CertEvent::Restored { not_after }
+                                CertEvent::Restored {
+                                    not_after,
+                                    renew_at,
+                                }
                             } else {
                                 failures = 0;
                                 CertEvent::Issued {
                                     not_after,
                                     fresh_validation,
+                                    renew_at,
                                 }
                             };
                             (event, false)
@@ -889,14 +897,16 @@ pub(super) mod tests {
                     CertEvent::Issued {
                         not_after,
                         fresh_validation: true,
+                        ..
                     },
                 )
-                | (1, CertEvent::Restored { not_after })
+                | (1, CertEvent::Restored { not_after, .. })
                 | (
                     2,
                     CertEvent::Issued {
                         not_after,
                         fresh_validation: false,
+                        ..
                     },
                 ) => not_after,
                 (_, event) => panic!("unexpected certificate source in run {run}: {event:?}"),

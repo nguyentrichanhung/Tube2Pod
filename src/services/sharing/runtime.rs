@@ -49,6 +49,8 @@ pub struct Status {
     pub dns: DnsState,
     pub cert: CertState,
     pub port_in_use: bool,
+    pub expires_at: i64,
+    pub renew_at: i64,
 }
 
 #[derive(Clone, Default)]
@@ -248,6 +250,8 @@ impl Runtime {
             if same_domain {
                 metadata.verified_at = retired.verified_at;
                 metadata.status.cert = retired.status.cert.clone();
+                metadata.status.expires_at = retired.status.expires_at;
+                metadata.status.renew_at = retired.status.renew_at;
             } else if metadata.retry_at > now_ts() {
                 metadata.status.cert = retry_status(metadata.retry_at);
             }
@@ -446,6 +450,7 @@ impl Runtime {
                 CertEvent::Failed { kind } => {
                     meta.failures = meta.failures.saturating_add(1);
                     meta.retry_at = now_ts() + retry_delay(meta.failures).as_secs() as i64;
+                    meta.status.renew_at = 0;
                     meta.status.cert = CertState::Failed {
                         kind,
                         retry_at: meta.retry_at,
@@ -455,6 +460,7 @@ impl Runtime {
                 CertEvent::Issued {
                     not_after,
                     fresh_validation,
+                    renew_at,
                 } => {
                     if fresh_validation {
                         meta.verified_at = now_ts();
@@ -462,13 +468,20 @@ impl Runtime {
                     meta.failures = 0;
                     meta.retry_at = 0;
                     meta.status.cert = cert_status(meta.verified_at, not_after);
+                    meta.status.expires_at = not_after;
+                    meta.status.renew_at = renew_at;
                     (
                         fresh_validation.then_some(meta.verified_at),
                         Some(not_after),
                         Some((0, 0)),
                     )
                 }
-                CertEvent::Restored { not_after } => {
+                CertEvent::Restored {
+                    not_after,
+                    renew_at,
+                } => {
+                    meta.status.expires_at = not_after;
+                    meta.status.renew_at = renew_at;
                     if meta.verified_at > 0 || meta.retry_at <= now_ts() {
                         meta.status.cert = cert_status(meta.verified_at, not_after);
                     }
@@ -643,16 +656,18 @@ async fn read_metadata<'e>(
     };
     let verified_at = read(VERIFIED);
     let retry_at = read(RETRY_AT);
+    let expires_at = read(EXPIRY);
     let cert = if verified_at <= 0 && retry_at > now_ts() {
         retry_status(retry_at)
     } else {
-        cert_status(verified_at, read(EXPIRY))
+        cert_status(verified_at, expires_at)
     };
     Ok(Metadata {
         status: Status {
             enabled: true,
             domain: Some(format!("{subdomain}.duckdns.org")),
             cert,
+            expires_at,
             ..Status::default()
         },
         verified_at,
@@ -1464,6 +1479,7 @@ pub(crate) mod tests {
                 CertEvent::Issued {
                     not_after: expiry,
                     fresh_validation: true,
+                    renew_at: expiry - 600,
                 },
             )
             .await;
@@ -1711,7 +1727,13 @@ pub(crate) mod tests {
         let expiry = now_ts() + 3600;
         state
             .sharing
-            .apply_cert_event(&state.pool, CertEvent::Restored { not_after: expiry })
+            .apply_cert_event(
+                &state.pool,
+                CertEvent::Restored {
+                    not_after: expiry,
+                    renew_at: expiry - 600,
+                },
+            )
             .await
             .unwrap();
         assert!(
@@ -1730,6 +1752,7 @@ pub(crate) mod tests {
                 CertEvent::Issued {
                     not_after: expiry + 1,
                     fresh_validation: false,
+                    renew_at: expiry - 600,
                 },
             )
             .await
@@ -1756,6 +1779,7 @@ pub(crate) mod tests {
                 CertEvent::Issued {
                     not_after: expiry + 2,
                     fresh_validation: true,
+                    renew_at: expiry - 600,
                 },
             )
             .await

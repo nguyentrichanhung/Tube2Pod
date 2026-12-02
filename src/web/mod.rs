@@ -7,6 +7,7 @@ pub mod observability;
 pub mod pagination;
 pub mod public;
 pub mod settings;
+mod sharing;
 pub mod shows;
 pub mod studio;
 
@@ -77,6 +78,7 @@ pub fn admin_router(state: AppState) -> Router {
         .route("/shows/{id}/feed/rotate", post(shows::rotate_feed))
         .route("/shows/{id}/publish-ready", post(shows::publish_ready))
         .route("/settings", get(settings::index).post(settings::save))
+        .merge(sharing::routes())
         .route("/observability", get(observability::index))
         .route("/healthz", get(crate::health::healthz))
         .layer(middleware::from_fn(csrf::csrf_middleware))
