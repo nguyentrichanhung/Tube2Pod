@@ -8,6 +8,10 @@ const SHARING_DIR: &str = "sharing";
 const TOKEN_FILE: &str = "duckdns-token";
 
 pub fn save_token(data_dir: &Path, token: &str) -> io::Result<()> {
+    install_token(stage_token(data_dir, token.as_bytes())?, data_dir)
+}
+
+fn stage_token(data_dir: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
     let dir = data_dir.join(SHARING_DIR);
     fs::create_dir_all(&dir)?;
     // Stage privately and replace the old file only after the whole token is written.
@@ -18,15 +22,48 @@ pub fn save_token(data_dir: &Path, token: &str) -> io::Result<()> {
         file.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(token.as_bytes())?;
+    file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(dir.join(TOKEN_FILE))
+    Ok(file)
+}
+
+fn token_path(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join(SHARING_DIR).join(TOKEN_FILE)
+}
+
+fn install_token(file: tempfile::NamedTempFile, data_dir: &Path) -> io::Result<()> {
+    file.persist(token_path(data_dir))
         .map_err(|error| error.error)?;
     Ok(())
 }
 
+// Copy the old bytes privately before replacing the live file. Rollback only
+// needs a rename (or removal), not another write when the disk may be full.
+pub(super) fn replace_token(
+    data_dir: &Path,
+    token: &str,
+) -> io::Result<Option<tempfile::NamedTempFile>> {
+    let backup = match fs::read(token_path(data_dir)) {
+        Ok(old) => Some(stage_token(data_dir, &old)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    save_token(data_dir, token)?;
+    Ok(backup)
+}
+
+pub(super) fn restore_token(
+    data_dir: &Path,
+    backup: Option<tempfile::NamedTempFile>,
+) -> io::Result<()> {
+    match backup {
+        Some(file) => install_token(file, data_dir),
+        None => fs::remove_file(token_path(data_dir)),
+    }
+}
+
 pub fn load_token(data_dir: &Path) -> Option<String> {
-    fs::read_to_string(data_dir.join(SHARING_DIR).join(TOKEN_FILE)).ok()
+    fs::read_to_string(token_path(data_dir)).ok()
 }
 
 pub fn forget(data_dir: &Path) -> io::Result<()> {

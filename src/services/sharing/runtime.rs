@@ -16,7 +16,7 @@ use axum::{
     Router,
 };
 use axum_server::Handle;
-use sqlx::SqlitePool;
+use sqlx::{Executor, Sqlite, SqlitePool};
 use std::{
     io,
     net::{SocketAddr, TcpListener},
@@ -87,6 +87,8 @@ pub struct Runtime {
     meta: RwLock<Metadata>,
     // Serialize settings and worker lifecycle changes, not status reads.
     workers: Mutex<Option<Workers>>,
+    // Pause certificate writes while changing settings, then retire the old worker.
+    accept_cert_events: Mutex<bool>,
 }
 
 struct Workers {
@@ -126,7 +128,12 @@ impl Runtime {
         };
         let token =
             store::load_token(&state.cfg.data_dir).filter(|token| duckdns::valid_token(token));
-        *workers = Some(self.start(&state, subdomain, token, false).await?);
+        let client = dns_client()?;
+        let metadata = read_metadata(&state.pool, &subdomain).await?;
+        *workers = Some(
+            self.start(&state, subdomain, token, false, client, metadata)
+                .await,
+        );
         Ok(())
     }
 
@@ -145,10 +152,13 @@ impl Runtime {
             return Err(AppError::BadRequest("Token Duck DNS không hợp lệ.".into()));
         }
         let mut workers = self.workers.lock().await;
-        Self::stop_workers(&mut workers).await;
-        let old = settings::get(&state.pool, SUBDOMAIN).await?;
-        store::save_token(&state.cfg.data_dir, &token)?;
+        let client = dns_client()?;
+        let mut accept_cert_events = self.accept_cert_events.lock().await;
         let mut tx = state.pool.begin().await?;
+        let old: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?1")
+            .bind(SUBDOMAIN)
+            .fetch_optional(&mut *tx)
+            .await?;
         // Verification is specific to the hostname; the rate limit is not.
         if old.as_deref() != Some(subdomain.as_str()) {
             sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2)")
@@ -158,8 +168,22 @@ impl Runtime {
                 .await?;
         }
         settings::set_many_in_tx(&mut tx, &[(ENABLED, "1"), (SUBDOMAIN, &subdomain)]).await?;
-        tx.commit().await?;
-        *workers = Some(self.start(&state, subdomain, Some(token), true).await?);
+        let metadata = read_metadata(&mut *tx, &subdomain).await?;
+        let backup = store::replace_token(&state.cfg.data_dir, &token)?;
+        if let Err(error) = tx.commit().await {
+            store::restore_token(&state.cfg.data_dir, backup).map_err(|rollback| {
+                anyhow::anyhow!("Không lưu được cấu hình chia sẻ ({error}) và không khôi phục được token Duck DNS ({rollback}).")
+            })?;
+            return Err(error.into());
+        }
+        drop(backup);
+        *accept_cert_events = false;
+        drop(accept_cert_events);
+        Self::stop_workers(&mut workers).await;
+        *workers = Some(
+            self.start(&state, subdomain, Some(token), true, client, metadata)
+                .await,
+        );
         Ok(())
     }
 
@@ -169,44 +193,15 @@ impl Runtime {
         subdomain: String,
         token: Option<String>,
         update_now: bool,
-    ) -> AppResult<Workers> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connection_verbose(false)
-            .build()
-            .map_err(|_| anyhow::anyhow!("Không tạo được kết nối Duck DNS."))?;
-        let verified_at = settings::read_i64(&state.pool, VERIFIED, 0).await?;
-        let not_after = settings::read_i64(&state.pool, EXPIRY, 0).await?;
-        let failures = settings::read_i64(&state.pool, FAILURES, 0)
-            .await?
-            .clamp(0, i64::from(u32::MAX)) as u32;
-        let retry_at = settings::read_i64(&state.pool, RETRY_AT, 0).await?;
-        let cert = if verified_at > 0 {
-            CertState::Verified {
-                at: verified_at,
-                not_after,
-            }
-        } else if retry_at > now_ts() {
-            CertState::Failed {
-                kind: CertFailure::Other("Chưa cấp được chứng chỉ HTTPS.".into()),
-                retry_at,
-            }
-        } else {
-            CertState::Pending
-        };
-        let domain = format!("{subdomain}.duckdns.org");
-        *self.meta.write().unwrap() = Metadata {
-            status: Status {
-                enabled: true,
-                domain: Some(domain.clone()),
-                cert,
-                ..Status::default()
-            },
-            verified_at,
-            failures,
-            retry_at,
-        };
+        client: reqwest::Client,
+        metadata: Metadata,
+    ) -> Workers {
+        let domain = metadata
+            .status
+            .domain
+            .clone()
+            .expect("sharing domain set at startup");
+        *self.meta.write().unwrap() = metadata;
         let endpoint = state.cfg.duckdns_update_url.clone();
         let mut dns_delay = Duration::ZERO;
         if update_now {
@@ -230,12 +225,13 @@ impl Runtime {
                     .await;
             }
         });
+        *self.accept_cert_events.lock().await = true;
         let https = self.start_https(state, domain);
-        Ok(Workers {
+        Workers {
             dns,
             recheck_dns,
             https,
-        })
+        }
     }
 
     async fn update_dns(
@@ -341,6 +337,10 @@ impl Runtime {
     }
 
     async fn record_cert_event(&self, pool: &SqlitePool, event: CertEvent) {
+        let accepting = self.accept_cert_events.lock().await;
+        if !*accepting {
+            return;
+        }
         if let Err(error) = self.apply_cert_event(pool, event).await {
             tracing::error!(%error, "Không lưu được trạng thái chứng chỉ HTTPS.");
         }
@@ -401,12 +401,14 @@ impl Runtime {
 
     pub async fn recheck(self: &Arc<Self>, state: AppState) -> Result<(), Duration> {
         let mut guard = self.workers.lock().await;
+        if let Some(workers) = guard.as_ref() {
+            workers.recheck_dns.notify_one();
+        }
         let wait = remaining(self.meta.read().unwrap().retry_at);
         if !wait.is_zero() {
             return Err(wait);
         }
         if let Some(workers) = guard.as_mut() {
-            workers.recheck_dns.notify_one();
             if workers
                 .https
                 .as_ref()
@@ -462,6 +464,56 @@ impl Runtime {
             let _ = workers.dns.await;
         }
     }
+}
+
+fn dns_client() -> AppResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connection_verbose(false)
+        .build()
+        .map_err(|_| anyhow::anyhow!("Không tạo được kết nối Duck DNS.").into())
+}
+
+async fn read_metadata<'e>(
+    db: impl Executor<'e, Database = Sqlite>,
+    subdomain: &str,
+) -> AppResult<Metadata> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4)")
+            .bind(VERIFIED)
+            .bind(EXPIRY)
+            .bind(FAILURES)
+            .bind(RETRY_AT)
+            .fetch_all(db)
+            .await?;
+    let read = |key| {
+        rows.iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| v.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    let verified_at = read(VERIFIED);
+    let retry_at = read(RETRY_AT);
+    let cert = if verified_at <= 0 && retry_at > now_ts() {
+        CertState::Failed {
+            kind: CertFailure::Other("Chưa cấp được chứng chỉ HTTPS.".into()),
+            retry_at,
+        }
+    } else {
+        cert_status(verified_at, read(EXPIRY))
+    };
+    Ok(Metadata {
+        status: Status {
+            enabled: true,
+            domain: Some(format!("{subdomain}.duckdns.org")),
+            cert,
+            ..Status::default()
+        },
+        verified_at,
+        failures: read(FAILURES).clamp(0, i64::from(u32::MAX)) as u32,
+        retry_at,
+    })
 }
 
 fn remaining(at: i64) -> Duration {
@@ -640,6 +692,124 @@ pub(crate) mod tests {
         assert!(!dir.path().join("sharing").exists());
         assert!(!state.sharing.status().enabled);
         assert!(state.sharing.public_origin().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_enable_keeps_token_and_running_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        let deadline = (now_ts() + 3600).to_string();
+        seed(&state, &[(RETRY_AT, &deadline)]).await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        let listener = state
+            .sharing
+            .workers
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .https
+            .as_ref()
+            .unwrap()
+            .0
+            .clone();
+        let addr = tokio::time::timeout(Duration::from_secs(2), listener.listening())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The statement succeeds, but the deferred foreign key rejects COMMIT.
+        sqlx::raw_sql(
+            "PRAGMA foreign_keys = ON;
+            CREATE TABLE parent (id INTEGER PRIMARY KEY);
+            CREATE TABLE child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER reject_replacement AFTER UPDATE ON settings
+            WHEN NEW.key = 'sharing_subdomain' AND NEW.value = 'otherpod'
+            BEGIN INSERT INTO child VALUES (1); END;",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let result = state
+            .sharing
+            .enable(
+                state.clone(),
+                "otherpod".into(),
+                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+            )
+            .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("FOREIGN KEY constraint failed"));
+        let saved_domain = settings::get(&state.pool, SUBDOMAIN).await.unwrap();
+        let saved_token = store::load_token(dir.path());
+        let listener_alive = tokio::net::TcpStream::connect(addr).await.is_ok();
+        let origin = state.sharing.public_origin().unwrap();
+        state.sharing.shutdown().await;
+        assert_eq!(saved_domain.as_deref(), Some("mypod"));
+        assert!(
+            saved_token.as_deref() == Some(TOKEN),
+            "failed enable replaced the saved token"
+        );
+        assert!(
+            listener_alive,
+            "failed enable stopped the previous listener"
+        );
+        assert_eq!(origin.as_str(), "https://mypod.duckdns.org/");
+    }
+
+    #[tokio::test]
+    async fn recheck_updates_dns_during_certificate_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        let ca = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = Arc::make_mut(&mut state.cfg);
+        cfg.acme_directory = format!("https://{}/directory", ca.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        cfg.duckdns_update_url = format!("http://{}/update", dns.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let dns_task = tokio::spawn(async move {
+            axum::serve(
+                dns,
+                Router::new().route(
+                    "/update",
+                    get(move || {
+                        let tx = tx.clone();
+                        async move {
+                            let _ = tx.send(());
+                            "OK"
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let deadline = (now_ts() + 3600).to_string();
+        seed(&state, &[(FAILURES, "3"), (RETRY_AT, &deadline)]).await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), requests.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        let wait = state.sharing.recheck(state.clone()).await.unwrap_err();
+        let refresh = tokio::time::timeout(Duration::from_secs(2), requests.recv()).await;
+        let early_attempt = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
+        state.sharing.shutdown().await;
+        dns_task.abort();
+        assert!(wait > Duration::from_secs(3000));
+        assert_eq!(refresh.expect("recheck did not refresh DNS"), Some(()));
+        assert!(
+            early_attempt.is_err(),
+            "recheck contacted ACME before the deadline"
+        );
     }
 
     #[tokio::test]
