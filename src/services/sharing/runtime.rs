@@ -18,6 +18,7 @@ use axum::{
 use axum_server::Handle;
 use sqlx::{Executor, Sqlite, SqlitePool};
 use std::{
+    future::Future,
     io,
     net::{SocketAddr, TcpListener},
     path::Path,
@@ -26,7 +27,7 @@ use std::{
 };
 use tokio::{
     sync::{mpsc, Mutex, Notify, OwnedMutexGuard},
-    task::JoinHandle,
+    task::{JoinError, JoinHandle},
     time::Instant,
 };
 use url::Url;
@@ -95,7 +96,13 @@ pub struct Runtime {
 struct Workers {
     dns: JoinHandle<()>,
     recheck_dns: Arc<Notify>,
-    https: Option<(Handle<SocketAddr>, JoinHandle<()>)>,
+    https: Option<Https>,
+}
+
+struct Https {
+    handle: Handle<SocketAddr>,
+    task: JoinHandle<()>,
+    recheck: Arc<tls::Recheck>,
 }
 
 impl Runtime {
@@ -113,8 +120,32 @@ impl Runtime {
         self.meta.read().unwrap().status.clone()
     }
 
+    async fn transition<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+        self: &Arc<Self>,
+        run: impl FnOnce(Arc<Self>, OwnedMutexGuard<Option<Workers>>) -> F,
+    ) -> Result<T, JoinError> {
+        // Acquire in caller order. After acceptance, the detached task owns the
+        // lock through retirement and commit, even if its caller disconnects.
+        let workers = self.workers.clone().lock_owned().await;
+        tokio::spawn(run(self.clone(), workers)).await
+    }
+
     pub async fn start_if_enabled(self: &Arc<Self>, state: AppState) -> AppResult<()> {
-        let mut workers = self.workers.lock().await;
+        self.transition(|runtime, mut workers| async move {
+            runtime
+                .start_if_enabled_locked(&state, &mut workers, false)
+                .await
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+
+    async fn start_if_enabled_locked(
+        self: &Arc<Self>,
+        state: &AppState,
+        workers: &mut Option<Workers>,
+        check_now: bool,
+    ) -> AppResult<()> {
         if state.cfg.public_base_url.is_some()
             || workers.is_some()
             || settings::get(&state.pool, ENABLED).await?.as_deref() != Some("1")
@@ -132,8 +163,15 @@ impl Runtime {
         let client = dns_client()?;
         let metadata = read_metadata(&state.pool, &subdomain).await?;
         *workers = Some(
-            self.start(&state, subdomain, token, false, client, metadata)
-                .await,
+            self.start(
+                state,
+                subdomain,
+                token,
+                client,
+                metadata,
+                Start::Resume { check_now },
+            )
+            .await,
         );
         Ok(())
     }
@@ -153,10 +191,7 @@ impl Runtime {
             return Err(AppError::BadRequest("Token Duck DNS không hợp lệ.".into()));
         }
         let client = dns_client()?;
-        let workers = self.workers.clone().lock_owned().await;
-        let runtime = self.clone();
-        // Once accepted, finish the settings and worker transition even if the caller disconnects.
-        tokio::spawn(async move {
+        self.transition(|runtime, workers| async move {
             runtime
                 .enable_locked(state, subdomain, token, client, workers)
                 .await
@@ -216,8 +251,15 @@ impl Runtime {
             }
         }
         *workers = Some(
-            self.start(&state, subdomain, Some(token), true, client, metadata)
-                .await,
+            self.start(
+                &state,
+                subdomain,
+                Some(token),
+                client,
+                metadata,
+                Start::Enable,
+            )
+            .await,
         );
         Ok(())
     }
@@ -227,9 +269,9 @@ impl Runtime {
         state: &AppState,
         subdomain: String,
         token: Option<String>,
-        update_now: bool,
         client: reqwest::Client,
         metadata: Metadata,
+        start: Start,
     ) -> Workers {
         let domain = metadata
             .status
@@ -239,7 +281,7 @@ impl Runtime {
         *self.meta.write().unwrap() = metadata;
         let endpoint = state.cfg.duckdns_update_url.clone();
         let mut dns_delay = Duration::ZERO;
-        if update_now {
+        if matches!(start, Start::Enable) {
             dns_delay = self
                 .update_dns(&client, &endpoint, &subdomain, token.as_deref())
                 .await;
@@ -261,7 +303,11 @@ impl Runtime {
             }
         });
         *self.accept_certificates.lock().await = true;
-        let https = self.start_https(state, domain);
+        let https = self.start_https(
+            state,
+            domain,
+            matches!(start, Start::Resume { check_now: true }),
+        );
         Workers {
             dns,
             recheck_dns,
@@ -303,7 +349,8 @@ impl Runtime {
         self: &Arc<Self>,
         state: &AppState,
         domain: String,
-    ) -> Option<(Handle<SocketAddr>, JoinHandle<()>)> {
+        check_now: bool,
+    ) -> Option<Https> {
         let listener = TcpListener::bind(state.cfg.bind_sharing).and_then(|listener| {
             listener.set_nonblocking(true)?;
             Ok(listener)
@@ -328,6 +375,7 @@ impl Runtime {
             (meta.retry_at, meta.failures)
         };
         let start_after = Instant::now() + remaining(retry_at).min(Duration::from_secs(21_600));
+        let recheck = Arc::new(tls::Recheck::new(start_after));
         let server = tls::serve_https_listener(
             domain.clone(),
             state.cfg.data_dir.join("sharing/acme"),
@@ -337,6 +385,8 @@ impl Runtime {
                 handle: handle.clone(),
                 start_after,
                 failures,
+                check_now,
+                recheck: recheck.clone(),
             },
             sharing_router(state.clone(), domain),
             tx,
@@ -360,7 +410,11 @@ impl Runtime {
                 runtime.listener_failed();
             }
         });
-        Some((handle, worker))
+        Some(Https {
+            handle,
+            task: worker,
+            recheck,
+        })
     }
 
     fn listener_failed(&self) {
@@ -435,70 +489,125 @@ impl Runtime {
     }
 
     pub async fn recheck(self: &Arc<Self>, state: AppState) -> Result<(), Duration> {
-        let mut guard = self.workers.lock().await;
-        if let Some(workers) = guard.as_ref() {
+        if state.cfg.public_base_url.is_some() {
+            return Ok(());
+        }
+        self.transition(|runtime, mut workers| async move {
+            runtime.recheck_locked(&state, &mut workers).await
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "Không kiểm tra lại được chia sẻ ra Internet.");
+            Ok(())
+        })
+    }
+
+    async fn recheck_locked(
+        self: &Arc<Self>,
+        state: &AppState,
+        workers: &mut Option<Workers>,
+    ) -> Result<(), Duration> {
+        if let Some(workers) = workers.as_mut() {
             workers.recheck_dns.notify_one();
+            if let Some(https) = workers
+                .https
+                .as_ref()
+                .filter(|https| !https.task.is_finished())
+            {
+                return https.recheck.request();
+            }
         }
         let wait = remaining(self.meta.read().unwrap().retry_at);
         if !wait.is_zero() {
             return Err(wait);
         }
-        if let Some(workers) = guard.as_mut() {
-            if workers
-                .https
-                .as_ref()
-                .is_none_or(|(_, task)| task.is_finished())
-            {
-                if let Some(domain) = self.status().domain {
-                    workers.https = self.start_https(&state, domain);
-                }
+        if let Some(workers) = workers.as_mut() {
+            if let Some(domain) = self.status().domain {
+                workers.https = self.start_https(state, domain, true);
             }
-            // A live certificate worker already retries at the deadline and renews valid certs.
+        } else {
+            if let Err(error) = self.start_if_enabled_locked(state, workers, true).await {
+                tracing::warn!(%error, "Không khởi động được chia sẻ ra Internet.");
+            }
+            // A cold start can discover previously persisted backoff.
+            let wait = remaining(self.meta.read().unwrap().retry_at);
+            if !wait.is_zero() {
+                return Err(wait);
+            }
         }
         Ok(())
     }
 
-    pub async fn disable(&self, pool: &SqlitePool) -> AppResult<()> {
-        let mut workers = self.workers.lock().await;
+    pub async fn disable(self: &Arc<Self>, pool: &SqlitePool) -> AppResult<()> {
+        let pool = pool.clone();
+        self.transition(|runtime, mut workers| async move {
+            runtime.disable_locked(&pool, &mut workers).await
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+
+    async fn disable_locked(
+        &self,
+        pool: &SqlitePool,
+        workers: &mut Option<Workers>,
+    ) -> AppResult<()> {
         settings::set_many(pool, &[(ENABLED, "0")]).await?;
-        Self::stop_workers(&mut workers).await;
         self.meta.write().unwrap().status.enabled = false;
+        Self::stop_workers(workers).await;
         Ok(())
     }
 
-    pub async fn forget(&self, pool: &SqlitePool, data_dir: &Path) -> AppResult<()> {
-        let mut workers = self.workers.lock().await;
-        settings::set_many(pool, &[(ENABLED, "0")]).await?;
-        Self::stop_workers(&mut workers).await;
-        *self.meta.write().unwrap() = Metadata::default();
-        store::forget(data_dir)?;
-        sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)")
-            .bind(ENABLED)
-            .bind(SUBDOMAIN)
-            .bind(VERIFIED)
-            .bind(EXPIRY)
-            .bind(FAILURES)
-            .bind(RETRY_AT)
-            .execute(pool)
-            .await?;
-        Ok(())
+    pub async fn forget(self: &Arc<Self>, pool: &SqlitePool, data_dir: &Path) -> AppResult<()> {
+        let pool = pool.clone();
+        let data_dir = data_dir.to_owned();
+        self.transition(|runtime, mut workers| async move {
+            runtime.disable_locked(&pool, &mut workers).await?;
+            *runtime.meta.write().unwrap() = Metadata::default();
+            store::forget(&data_dir)?;
+            sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)")
+                .bind(ENABLED)
+                .bind(SUBDOMAIN)
+                .bind(VERIFIED)
+                .bind(EXPIRY)
+                .bind(FAILURES)
+                .bind(RETRY_AT)
+                .execute(&pool)
+                .await?;
+            Ok(())
+        })
+        .await
+        .map_err(anyhow::Error::from)?
     }
 
     /// Stop work for process shutdown without changing the user's preference.
-    pub async fn shutdown(&self) {
-        Self::stop_workers(&mut *self.workers.lock().await).await;
+    pub async fn shutdown(self: &Arc<Self>) {
+        if let Err(error) = self
+            .transition(|runtime, mut workers| async move {
+                runtime.meta.write().unwrap().status.enabled = false;
+                Self::stop_workers(&mut workers).await;
+            })
+            .await
+        {
+            tracing::error!(%error, "Không dừng được chia sẻ ra Internet.");
+        }
     }
 
     async fn stop_workers(workers: &mut Option<Workers>) {
         if let Some(workers) = workers.take() {
             workers.dns.abort();
-            if let Some((handle, task)) = workers.https {
-                handle.shutdown();
-                let _ = task.await;
+            if let Some(https) = workers.https {
+                https.handle.shutdown();
+                let _ = https.task.await;
             }
             let _ = workers.dns.await;
         }
     }
+}
+
+enum Start {
+    Enable,
+    Resume { check_now: bool },
 }
 
 fn dns_client() -> AppResult<reqwest::Client> {
@@ -750,7 +859,7 @@ pub(crate) mod tests {
             .https
             .as_ref()
             .unwrap()
-            .0
+            .handle
             .clone();
         let addr = tokio::time::timeout(Duration::from_secs(2), listener.listening())
             .await
@@ -800,8 +909,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cancelled_enable_finishes_after_dns_returns() {
+        cancelled_enable_at_dns(false).await;
+    }
+
+    async fn cancelled_enable_at_dns(change_domain: bool) {
         let dir = tempfile::tempdir().unwrap();
         let mut state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        let original_dns = state.cfg.duckdns_update_url.clone();
         let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         Arc::make_mut(&mut state.cfg).duckdns_update_url =
             format!("http://{}/update", dns.local_addr().unwrap())
@@ -831,10 +945,21 @@ pub(crate) mod tests {
         settings::set(&state.pool, RETRY_AT, &(now_ts() + 3600).to_string())
             .await
             .unwrap();
+        let (domain, token) = if change_domain {
+            seed(&state, &[(VERIFIED, "123")]).await;
+            let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut old = state.clone();
+            Arc::make_mut(&mut old.cfg).bind_sharing = occupied.local_addr().unwrap();
+            Arc::make_mut(&mut old.cfg).duckdns_update_url = original_dns;
+            state.sharing.start_if_enabled(old).await.unwrap();
+            ("nextpod", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        } else {
+            ("mypod", TOKEN)
+        };
         let app = state.clone();
         let enable = tokio::spawn(async move {
             app.sharing
-                .enable(app.clone(), "mypod".into(), TOKEN.into())
+                .enable(app.clone(), domain.into(), token.into())
                 .await
         });
         tokio::time::timeout(Duration::from_secs(3), entered.notified())
@@ -860,7 +985,7 @@ pub(crate) mod tests {
                 .as_ref()
                 .expect("committed enable did not install workers");
             assert!(!workers.dns.is_finished());
-            workers.https.as_ref().unwrap().0.clone()
+            workers.https.as_ref().unwrap().handle.clone()
         };
         assert!(
             tokio::time::timeout(Duration::from_secs(2), handle.listening())
@@ -872,8 +997,361 @@ pub(crate) mod tests {
             state.sharing.status().dns,
             DnsState::Updated { .. }
         ));
+        assert_eq!(
+            settings::get(&state.pool, SUBDOMAIN)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(domain)
+        );
+        assert_eq!(store::load_token(dir.path()).as_deref(), Some(token));
+        assert_eq!(
+            state.sharing.public_origin().unwrap().as_str(),
+            format!("https://{domain}.duckdns.org/")
+        );
+        if change_domain {
+            assert!(settings::get(&state.pool, VERIFIED)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(!matches!(
+                state.sharing.status().cert,
+                CertState::Verified { .. }
+            ));
+        }
         state.sharing.shutdown().await;
         dns_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_hostname_change_finishes_after_dns_returns() {
+        cancelled_enable_at_dns(true).await;
+    }
+
+    // Gate only worker retirement; the real transition still commits SQLite and filesystem changes.
+    async fn gate_retirement(
+        state: &AppState,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let runtime = &state.sharing;
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        seed(state, &[(VERIFIED, "123"), (FAILURES, "2")]).await;
+        let cache = state.cfg.data_dir.join("sharing/acme");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(cache.join("cached_cert"), b"test cert").unwrap();
+        *runtime.meta.write().unwrap() = read_metadata(&state.pool, "mypod").await.unwrap();
+        *runtime.workers.lock().await = Some(Workers {
+            dns: tokio::spawn(async move {
+                struct OnStop(Option<tokio::sync::oneshot::Sender<()>>);
+                impl Drop for OnStop {
+                    fn drop(&mut self) {
+                        let _ = self.0.take().unwrap().send(());
+                    }
+                }
+                let _stopped = OnStop(Some(entered));
+                std::future::pending::<()>().await;
+            }),
+            recheck_dns: Default::default(),
+            https: Some(Https {
+                handle: Handle::new(),
+                task: tokio::spawn(async {
+                    let _ = resume.await;
+                }),
+                recheck: Arc::new(tls::Recheck::new(Instant::now())),
+            }),
+        });
+        tokio::task::yield_now().await;
+        (release, waiting)
+    }
+
+    async fn check_cancelled_stop(forget: bool, shutdown: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        let (release, waiting) = gate_retirement(&state).await;
+        let app = state.clone();
+        let caller = tokio::spawn(async move {
+            if shutdown {
+                app.sharing.shutdown().await;
+            } else if forget {
+                app.sharing
+                    .forget(&app.pool, &app.cfg.data_dir)
+                    .await
+                    .unwrap();
+            } else {
+                app.sharing.disable(&app.pool).await.unwrap();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settings::get(&state.pool, ENABLED)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(if shutdown { "1" } else { "0" })
+        );
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(
+            state.sharing.workers.try_lock().is_err(),
+            "cancelled caller released the lifecycle lock during retirement"
+        );
+        release.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), state.sharing.workers.lock())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.sharing.public_origin().is_none());
+        if forget {
+            for key in [ENABLED, SUBDOMAIN, VERIFIED, EXPIRY, FAILURES, RETRY_AT] {
+                assert!(
+                    settings::get(&state.pool, key).await.unwrap().is_none(),
+                    "{key} survived forget"
+                );
+            }
+            assert!(!dir.path().join("sharing").exists());
+            assert!(state.sharing.status().domain.is_none());
+        } else {
+            assert_eq!(
+                settings::get(&state.pool, ENABLED)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(if shutdown { "1" } else { "0" })
+            );
+            assert_eq!(store::load_token(dir.path()).as_deref(), Some(TOKEN));
+            assert!(dir.path().join("sharing/acme/cached_cert").is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_disable_finishes_retirement() {
+        check_cancelled_stop(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_forget_removes_settings_and_cache() {
+        check_cancelled_stop(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_shutdown_finishes_without_changing_saved_preference() {
+        check_cancelled_stop(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn enable_waits_for_cancelled_disable_to_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        let (release, waiting) = gate_retirement(&state).await;
+        let app = state.clone();
+        let disable = tokio::spawn(async move { app.sharing.disable(&app.pool).await });
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        disable.abort();
+        assert!(disable.await.unwrap_err().is_cancelled());
+
+        let enable = state
+            .sharing
+            .enable(state.clone(), "nextpod".into(), TOKEN.into());
+        tokio::pin!(enable);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut enable)
+                .await
+                .is_err(),
+            "Enable overtook the still-retiring Disable"
+        );
+        assert_eq!(
+            settings::get(&state.pool, ENABLED)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), enable)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settings::get(&state.pool, ENABLED)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            settings::get(&state.pool, SUBDOMAIN)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("nextpod")
+        );
+        assert_eq!(
+            state.sharing.public_origin().unwrap().as_str(),
+            "https://nextpod.duckdns.org/"
+        );
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_startup_finishes_installing_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        seed(&state, &[(RETRY_AT, &(now_ts() + 600).to_string())]).await;
+        let gate = state.sharing.accept_certificates.lock().await;
+        let app = state.clone();
+        let start = tokio::spawn(async move { app.sharing.start_if_enabled(app.clone()).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.sharing.public_origin().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        start.abort();
+        assert!(start.await.unwrap_err().is_cancelled());
+        drop(gate);
+        let workers = tokio::time::timeout(Duration::from_secs(2), state.sharing.workers.lock())
+            .await
+            .unwrap();
+        assert!(workers.as_ref().is_some_and(|w| w.https.is_some()));
+        drop(workers);
+        assert_eq!(
+            settings::get(&state.pool, ENABLED)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(store::load_token(dir.path()).as_deref(), Some(TOKEN));
+        assert_eq!(
+            state.sharing.public_origin().unwrap().as_str(),
+            "https://mypod.duckdns.org/"
+        );
+        state.sharing.shutdown().await;
+    }
+
+    async fn fixture_with_ca(dir: &Path) -> (AppState, tokio::net::TcpListener) {
+        let mut state = fixture(dir, "127.0.0.1:0", None).await;
+        let ca = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::make_mut(&mut state.cfg).acme_directory =
+            format!("https://{}/directory", ca.local_addr().unwrap())
+                .parse()
+                .unwrap();
+        (state, ca)
+    }
+
+    #[tokio::test]
+    async fn recheck_starts_missing_worker_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, ca) = fixture_with_ca(dir.path()).await;
+        seed(&state, &[]).await;
+        state.sharing.recheck(state.clone()).await.unwrap();
+        let connection = tokio::time::timeout(Duration::from_secs(2), ca.accept()).await;
+        state.sharing.shutdown().await;
+        assert!(connection.is_ok(), "recheck did not start an ACME worker");
+    }
+
+    #[tokio::test]
+    async fn recheck_starts_missing_listener_after_port_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, ca) = fixture_with_ca(dir.path()).await;
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        Arc::make_mut(&mut state.cfg).bind_sharing = occupied.local_addr().unwrap();
+        seed(&state, &[]).await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        assert!(state.sharing.status().port_in_use);
+        drop(occupied);
+        state.sharing.recheck(state.clone()).await.unwrap();
+        let connection = tokio::time::timeout(Duration::from_secs(2), ca.accept()).await;
+        state.sharing.shutdown().await;
+        assert!(connection.is_ok(), "recheck did not restart the listener");
+    }
+
+    #[tokio::test]
+    async fn recheck_respects_saved_backoff_without_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, ca) = fixture_with_ca(dir.path()).await;
+        seed(
+            &state,
+            &[(FAILURES, "2"), (RETRY_AT, &(now_ts() + 1800).to_string())],
+        )
+        .await;
+        let wait = state.sharing.recheck(state.clone()).await;
+        let early = tokio::time::timeout(Duration::from_millis(100), ca.accept()).await;
+        state.sharing.shutdown().await;
+        assert!(wait.unwrap_err() > Duration::from_secs(1700));
+        assert!(early.is_err());
+    }
+
+    #[tokio::test]
+    async fn recheck_wakes_scheduled_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, ca) = fixture_with_ca(dir.path()).await;
+        seed(&state, &[(VERIFIED, "123")]).await;
+        tls::tests::seed_cached_cert(
+            &dir.path().join("sharing/acme"),
+            &state.cfg.acme_directory,
+            "mypod.duckdns.org",
+        )
+        .await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(state.sharing.status().cert, CertState::Verified { not_after, .. } if not_after > now_ts()) {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), ca.accept())
+                .await
+                .is_err(),
+            "cached certificate triggered an early order"
+        );
+        state.sharing.recheck(state.clone()).await.unwrap();
+        let connection = tokio::time::timeout(Duration::from_secs(2), ca.accept()).await;
+        state.sharing.shutdown().await;
+        assert!(connection.is_ok(), "recheck did not wake scheduled renewal");
+    }
+
+    #[tokio::test]
+    async fn recheck_coalesces_while_attempt_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, ca) = fixture_with_ca(dir.path()).await;
+        seed(&state, &[]).await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        let (first, _) = tokio::time::timeout(Duration::from_secs(2), ca.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        // Leave the first TCP connection open but do not complete its TLS handshake.
+        for _ in 0..5 {
+            state.sharing.recheck(state.clone()).await.unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), ca.accept())
+                .await
+                .is_err()
+        );
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(state.sharing.status().cert, CertState::Failed { .. }) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(state.sharing.recheck(state.clone()).await.unwrap_err() > Duration::from_secs(890));
+        state.sharing.shutdown().await;
     }
 
     #[tokio::test]
@@ -978,7 +1456,11 @@ pub(crate) mod tests {
         *runtime.workers.lock().await = Some(Workers {
             dns: tokio::spawn(std::future::pending()),
             recheck_dns: Default::default(),
-            https: Some((Handle::new(), cert_worker)),
+            https: Some(Https {
+                handle: Handle::new(),
+                task: cert_worker,
+                recheck: Arc::new(tls::Recheck::new(Instant::now())),
+            }),
         });
 
         // Hold the sole connection until enable acquires its certificate guard
@@ -1094,7 +1576,7 @@ pub(crate) mod tests {
             .https
             .as_ref()
             .unwrap()
-            .0
+            .handle
             .clone();
         let addr = tokio::time::timeout(Duration::from_secs(2), https.listening())
             .await

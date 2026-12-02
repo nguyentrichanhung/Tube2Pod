@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
     time::Duration,
 };
@@ -22,7 +22,11 @@ use rustls_acme::{
     ResolvesServerCertAcme,
 };
 use sha2::{Digest, Sha256};
-use tokio::{sync::mpsc, task::AbortHandle, time::Instant};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::AbortHandle,
+    time::Instant,
+};
 use url::Url;
 
 #[derive(Debug)]
@@ -58,6 +62,7 @@ pub async fn serve_https(
 ) -> anyhow::Result<()> {
     let socket = TcpListener::bind(addr)?;
     socket.set_nonblocking(true)?;
+    let start_after = Instant::now();
     serve_https_listener(
         domain,
         cache_dir,
@@ -65,8 +70,10 @@ pub async fn serve_https(
         Listener {
             socket,
             handle,
-            start_after: Instant::now(),
+            start_after,
             failures: 0,
+            check_now: false,
+            recheck: Arc::new(Recheck::new(start_after)),
         },
         app,
         events,
@@ -79,6 +86,55 @@ pub(super) struct Listener {
     pub handle: Handle<SocketAddr>,
     pub start_after: Instant,
     pub failures: u32,
+    pub check_now: bool,
+    pub recheck: Arc<Recheck>,
+}
+
+pub(super) struct Recheck(Mutex<Schedule>);
+
+struct Schedule {
+    not_before: Instant,
+    // Set only while idle; consuming this sender cannot queue a second attempt.
+    wake: Option<oneshot::Sender<()>>,
+}
+
+impl Recheck {
+    pub(super) fn new(not_before: Instant) -> Self {
+        Self(Mutex::new(Schedule {
+            not_before,
+            wake: None,
+        }))
+    }
+
+    pub(super) fn request(&self) -> Result<(), Duration> {
+        let mut schedule = self.0.lock().unwrap();
+        let wait = schedule
+            .not_before
+            .saturating_duration_since(Instant::now());
+        if !wait.is_zero() {
+            return Err(wait);
+        }
+        if let Some(wake) = schedule.wake.take() {
+            let _ = wake.send(());
+        }
+        Ok(())
+    }
+
+    fn idle(&self) -> oneshot::Receiver<()> {
+        let (wake, receiver) = oneshot::channel();
+        self.0.lock().unwrap().wake = Some(wake);
+        receiver
+    }
+
+    fn active(&self) {
+        self.0.lock().unwrap().wake = None;
+    }
+
+    fn backoff(&self, deadline: Instant) {
+        let mut schedule = self.0.lock().unwrap();
+        schedule.not_before = deadline;
+        schedule.wake = None;
+    }
 }
 
 pub(super) async fn serve_https_listener(
@@ -94,6 +150,8 @@ pub(super) async fn serve_https_listener(
         handle,
         start_after,
         mut failures,
+        check_now,
+        recheck,
     } = listener;
     let mut builder = tokio::fs::DirBuilder::new();
     builder.recursive(true);
@@ -115,9 +173,13 @@ pub(super) async fn serve_https_listener(
     let domains = [domain.clone()];
     #[cfg(test)]
     let pebble_client = tests::pebble_client_config(&directory)?;
-    let new_state = move |domains: &[String], cache_dir: &Path, directory: &Url| {
+    let new_state = move |restore: bool, domains: &[String], cache_dir: &Path, directory: &Url| {
         let acme = AcmeConfig::new(domains)
-            .cache(AtomicCache(cache_dir.to_owned(), Some(start_after)))
+            .cache(AtomicCache {
+                path: cache_dir.to_owned(),
+                start_after: Some(start_after),
+                restore,
+            })
             .directory(directory.as_str());
         #[cfg(test)]
         let acme = match &pebble_client {
@@ -126,7 +188,7 @@ pub(super) async fn serve_https_listener(
         };
         acme.state()
     };
-    let mut state = new_state(&domains, &cache_dir, &directory);
+    let mut state = new_state(true, &domains, &cache_dir, &directory);
     let mut tls = (*state.default_rustls_config()).clone();
     tls.alpn_protocols = [b"h2".as_slice(), b"http/1.1", b"acme-tls/1"]
         .map(Vec::from)
@@ -144,10 +206,10 @@ pub(super) async fn serve_https_listener(
         if listening.listening().await.is_none() {
             return;
         }
-        let cache = AtomicCache(cache_dir.clone(), None);
-        let mut first_state = true;
+        let cache = AtomicCache::new(cache_dir.clone());
         let mut fresh_validation = false;
         while let Some(event) = state.next().await {
+            let mut renewal = None;
             let (event, restart_order) = match event {
                 Ok(EventOk::DeployedNewCert) => {
                     // The CA may issue using a previous authorization without probing us.
@@ -163,29 +225,43 @@ pub(super) async fn serve_https_listener(
                     let restored = matches!(kind, EventOk::DeployedCachedCert);
                     if restored {
                         *resolver.deployed.write().unwrap() = Some(state.resolver());
-                        // Internal retries re-read the cache; only the initial restore is an event.
-                        if !first_state {
-                            continue;
-                        }
-                    } else {
-                        failures = 0;
                     }
-                    // Report fresh issuance only once the certificate is safely cached.
+                    // Report issuance only once the certificate is safely cached. Own the
+                    // idle timer so a recheck can wake renewal without cancelling an order.
                     let pem = cache.load_cert(&domains, directory.as_str()).await;
-                    let expiry = pem.ok().flatten().as_deref().and_then(certificate_expiry);
-                    let event = match expiry {
-                        Some(not_after) if restored => CertEvent::Restored { not_after },
-                        Some(not_after) => CertEvent::Issued {
-                            not_after,
-                            fresh_validation,
-                        },
-                        None => CertEvent::Failed {
-                            kind: CertFailure::Other(
-                                "Không đọc được chứng chỉ HTTPS đã lưu.".into(),
-                            ),
-                        },
-                    };
-                    (event, false)
+                    match pem.ok().flatten().as_deref().and_then(certificate_times) {
+                        Some((not_after, renew_at)) => {
+                            let due = if restored
+                                && (check_now || failures > 0 || start_after > Instant::now())
+                            {
+                                start_after
+                            } else {
+                                let seconds = renew_at
+                                    .saturating_sub(chrono::Utc::now().timestamp())
+                                    .max(0) as u64;
+                                Instant::now() + Duration::from_secs(seconds)
+                            };
+                            renewal = Some((due, recheck.idle()));
+                            let event = if restored {
+                                CertEvent::Restored { not_after }
+                            } else {
+                                failures = 0;
+                                CertEvent::Issued {
+                                    not_after,
+                                    fresh_validation,
+                                }
+                            };
+                            (event, false)
+                        }
+                        None => (
+                            CertEvent::Failed {
+                                kind: CertFailure::Other(
+                                    "Không đọc được chứng chỉ HTTPS đã lưu.".into(),
+                                ),
+                            },
+                            true,
+                        ),
+                    }
                 }
                 Err(error @ (EventError::Order(_) | EventError::NewCertParse(_))) => {
                     let kind = match error {
@@ -194,35 +270,46 @@ pub(super) async fn serve_https_listener(
                     };
                     (CertEvent::Failed { kind }, true)
                 }
-                Err(_) => (
+                Err(error) => (
                     CertEvent::Failed {
                         kind: CertFailure::Other(
                             "Không đọc hoặc lưu được thông tin chứng chỉ HTTPS.".into(),
                         ),
                     },
-                    false,
+                    matches!(error, EventError::CertCacheStore(_)),
                 ),
                 Ok(_) => continue,
             };
             let retry_at = if matches!(&event, CertEvent::Failed { .. }) {
                 failures = failures.saturating_add(1);
-                Some(Instant::now() + retry_delay(failures))
+                let deadline = Instant::now() + retry_delay(failures);
+                recheck.backoff(deadline);
+                Some(deadline)
             } else {
                 None
             };
             if events.send(event).await.is_err() {
                 return;
             }
-            if let Some(deadline) = retry_at {
+            if let Some((due, wake)) = renewal {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(due.max(start_after)) => {},
+                    _ = wake => {},
+                }
+                recheck.active();
+                // Keep serving the deployed resolver while ordering a new cert;
+                // reloading the cached cert here would only restart the idle timer.
+                state = new_state(false, &domains, &cache_dir, &directory);
+                *resolver.challenge.write().unwrap() = Some(state.resolver());
+            } else if let Some(deadline) = retry_at {
                 if restart_order {
                     // Replace the upstream retry timer, keeping the deployed cert available.
                     *resolver.challenge.write().unwrap() = None;
                     resolver.challenge_seen.store(false, Ordering::Relaxed);
                     drop(state);
                     tokio::time::sleep_until(deadline).await;
-                    state = new_state(&domains, &cache_dir, &directory);
+                    state = new_state(false, &domains, &cache_dir, &directory);
                     *resolver.challenge.write().unwrap() = Some(state.resolver());
-                    first_state = false;
                 } else {
                     tokio::time::sleep_until(deadline).await;
                 }
@@ -278,9 +365,21 @@ impl Drop for AbortOnDrop {
     }
 }
 
-struct AtomicCache(PathBuf, Option<Instant>);
+struct AtomicCache {
+    path: PathBuf,
+    start_after: Option<Instant>,
+    restore: bool,
+}
 
 impl AtomicCache {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            start_after: None,
+            restore: true,
+        }
+    }
+
     fn entry(&self, kind: &str, names: &[String], directory: &str) -> PathBuf {
         // Keep the existing rustls-acme DirCache filenames so upgrades reuse credentials.
         let mut hash = Sha256::new();
@@ -289,7 +388,7 @@ impl AtomicCache {
             hash.update([0]);
         }
         hash.update(directory.as_bytes());
-        self.0.join(format!(
+        self.path.join(format!(
             "cached_{kind}_{}",
             URL_SAFE_NO_PAD.encode(hash.finalize())
         ))
@@ -304,7 +403,7 @@ impl AtomicCache {
     }
 
     async fn write(&self, path: PathBuf, contents: &[u8]) -> io::Result<()> {
-        let dir = self.0.clone();
+        let dir = self.path.clone();
         let contents = contents.to_vec();
         tokio::task::spawn_blocking(move || {
             let mut staged = tempfile::NamedTempFile::new_in(dir)?;
@@ -328,7 +427,7 @@ impl AccountCache for AtomicCache {
     ) -> io::Result<Option<Vec<u8>>> {
         // rustls-acme loads the certificate before the account. Restore service
         // immediately, but do not start an order until the persisted deadline.
-        if let Some(deadline) = self.1 {
+        if let Some(deadline) = self.start_after {
             tokio::time::sleep_until(deadline).await;
         }
         Self::read(self.entry("account", contact, directory)).await
@@ -350,7 +449,11 @@ impl CertCache for AtomicCache {
     type EC = io::Error;
 
     async fn load_cert(&self, domains: &[String], directory: &str) -> io::Result<Option<Vec<u8>>> {
-        Self::read(self.entry("cert", domains, directory)).await
+        if self.restore {
+            Self::read(self.entry("cert", domains, directory)).await
+        } else {
+            Ok(None)
+        }
     }
 
     async fn store_cert(
@@ -364,10 +467,13 @@ impl CertCache for AtomicCache {
     }
 }
 
-fn certificate_expiry(pem: &[u8]) -> Option<i64> {
+fn certificate_times(pem: &[u8]) -> Option<(i64, i64)> {
     let der = CertificateDer::from_pem_slice(pem).ok()?;
     let (_, cert) = x509_parser::parse_x509_certificate(&der).ok()?;
-    Some(cert.validity().not_after.timestamp())
+    let not_after = cert.validity().not_after.timestamp();
+    let not_before = cert.validity().not_before.timestamp();
+    // Match rustls-acme: renew two thirds of the way through the certificate lifetime.
+    Some((not_after, not_after - (not_after - not_before) / 3))
 }
 
 fn order_failure(error: &OrderError) -> CertFailure {
@@ -395,11 +501,32 @@ fn order_failure(error: &OrderError) -> CertFailure {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use axum::{routing::get, Router};
     use std::{env, time::Duration};
     use tokio::time::timeout;
+
+    pub(in crate::services::sharing) async fn seed_cached_cert(
+        cache: &Path,
+        directory: &Url,
+        domain: &str,
+    ) {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(cache).unwrap();
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec![domain.to_owned()]).unwrap();
+        let pem = format!("{}\n{}", key_pair.serialize_pem(), cert.pem());
+        AtomicCache::new(cache.to_owned())
+            .store_cert(&[domain.to_owned()], directory.as_str(), pem.as_bytes())
+            .await
+            .unwrap();
+    }
 
     pub(super) fn pebble_client_config(
         directory: &Url,
@@ -451,7 +578,7 @@ mod tests {
     #[tokio::test]
     async fn cache_replaces_entries_without_overwriting_the_old_files() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = AtomicCache(dir.path().to_owned(), None);
+        let cache = AtomicCache::new(dir.path().to_owned());
         let snapshots = tempfile::tempdir().unwrap();
         let domains = ["sharing.example.test".to_owned()];
         let directory = "https://127.0.0.1/directory";
