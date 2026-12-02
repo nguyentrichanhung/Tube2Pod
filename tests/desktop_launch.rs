@@ -352,3 +352,118 @@ fn uninstall_refuses_unregistered_windows_uninstaller() {
         assert!(sibling.is_file());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn uninstall_helper_refuses_a_replacement_directory() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let data = dir.path().join("data");
+    let original = dir.path().join("original");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("tube2pod.db"), "original").unwrap();
+    let meta = std::fs::metadata(&data).unwrap();
+    let identity = serde_json::to_string(&(meta.dev(), meta.ino())).unwrap();
+    std::fs::rename(&data, &original).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    let db = data.join("tube2pod.db");
+    std::fs::write(&db, "replacement").unwrap();
+    let output = uninstall_command()
+        .args([
+            "--uninstall-helper",
+            "--exe",
+            env!("CARGO_BIN_EXE_tube2pod"),
+        ])
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["--data-identity", &identity])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("Thư mục dữ liệu đã thay đổi"), "{error}");
+    assert_eq!(
+        std::fs::read(original.join("tube2pod.db")).unwrap(),
+        b"original"
+    );
+    assert_eq!(std::fs::read(&db).unwrap(), b"replacement");
+    assert_eq!(data.read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn uninstall_uses_portable_defaults_from_the_environment_only() {
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let real = dir.path().join("environment");
+    let other = dir.path().join("config");
+    let (key, suffix) = if cfg!(windows) {
+        ("LOCALAPPDATA", "Tube2Pod")
+    } else if cfg!(target_os = "macos") {
+        ("HOME", "Library/Application Support/Tube2Pod")
+    } else {
+        ("XDG_DATA_HOME", "tube2pod")
+    };
+    for root in [&real, &other] {
+        let data = root.join(suffix);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("tube2pod.db"), "test data").unwrap();
+    }
+    let config = dir.path().join("settings.env");
+    std::fs::write(&config, format!("{key}={}\n", other.display())).unwrap();
+    let mut command = uninstall_command();
+    command
+        .args(["--uninstall-data", "--yes", "--config"])
+        .arg(config)
+        .env_remove("DATA_DIR");
+    if cfg!(any(windows, target_os = "macos")) {
+        command.env(key, &real);
+    } else {
+        // Use HOME as the default while only the config supplies XDG_DATA_HOME.
+        std::fs::create_dir_all(real.join(".local/share")).unwrap();
+        std::fs::rename(real.join(suffix), real.join(".local/share").join(suffix)).unwrap();
+        command.env_remove(key).env("HOME", &real);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let default = if cfg!(any(windows, target_os = "macos")) {
+        real.join(suffix)
+    } else {
+        real.join(".local/share").join(suffix)
+    };
+    assert!(!default.exists());
+    assert!(other.join(suffix).join("tube2pod.db").is_file());
+}
+
+#[test]
+fn uninstall_preview_only_lists_purgeable_entries_and_sizes() {
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let data = dir.path();
+    std::fs::write(data.join("tube2pod.db"), "db").unwrap();
+    std::fs::create_dir(data.join("audio")).unwrap();
+    std::fs::write(data.join("audio/song.mp3"), "song").unwrap();
+    std::fs::write(data.join("tools"), "not a directory").unwrap();
+    std::fs::create_dir(data.join("tube2pod.db-wal")).unwrap();
+    std::fs::write(data.join("notes.txt"), "keep this").unwrap();
+    let output = uninstall_command()
+        .arg("--uninstall-data")
+        .env("DATA_DIR", data)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let preview = String::from_utf8_lossy(&output.stdout);
+    for (name, bytes) in [("tube2pod.db", 2), ("audio", 4)] {
+        assert!(preview.lines().any(|line| line.contains(&format!("{} ({bytes} byte)", data.join(name).display()))), "{preview}");
+    }
+    for name in ["tools", "notes.txt", "tube2pod.db-wal"] {
+        assert!(!preview.contains(name), "{preview}");
+    }
+    assert!(
+        preview.contains("Tổng dung lượng sẽ xoá: 6 byte"),
+        "{preview}"
+    );
+    assert!(data.join("tube2pod.db").is_file());
+    assert!(data.join("audio/song.mp3").is_file());
+}

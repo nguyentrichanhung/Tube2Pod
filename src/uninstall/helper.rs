@@ -1,6 +1,6 @@
 use super::{
     program::{current_kind, removal_command, InstallKind},
-    purge::{acquire_locks, check_purgeable, dir_size, LockedData, PurgeReport},
+    purge::{acquire_locks, data_identity, LockedData, PurgeReport},
 };
 use crate::launch;
 use anyhow::{bail, Context};
@@ -23,6 +23,7 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(200);
 
 pub struct HelperArgs {
     pub data_dir: PathBuf,
+    pub data_identity: Option<OsString>,
     pub exe: PathBuf,
     pub config: Option<PathBuf>,
     pub interactive: bool,
@@ -50,21 +51,21 @@ pub fn locks_free(dir: &Path) -> bool {
 }
 
 pub fn wait_for_locks(dir: &Path, timeout: Duration) -> anyhow::Result<()> {
-    if !wait_until(timeout, || locks_free(dir)) {
+    if wait_until(timeout, || locks_free(dir).then_some(())).is_none() {
         bail!("Tube2Pod chưa thoát hẳn");
     }
     Ok(())
 }
 
-fn wait_until(timeout: Duration, mut ready: impl FnMut() -> bool) -> bool {
+fn wait_until<T>(timeout: Duration, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
     let start = Instant::now();
     loop {
-        if ready() {
-            return true;
+        if let Some(result) = ready() {
+            return Some(result);
         }
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
-            return false;
+            return None;
         }
         thread::sleep(remaining.min(CHECK_INTERVAL));
     }
@@ -95,6 +96,17 @@ pub fn spawn_helper(
     interactive: bool,
 ) -> anyhow::Result<()> {
     check_user()?;
+    let identity = data_identity(data_dir, env::home_dir().as_deref())?;
+    spawn_confirmed_helper(data_dir, &identity, exe, config, interactive)
+}
+
+fn spawn_confirmed_helper(
+    data_dir: &Path,
+    identity: &str,
+    exe: &Path,
+    config: Option<&Path>,
+    interactive: bool,
+) -> anyhow::Result<()> {
     let data_dir =
         path::absolute(data_dir).context("Không xác định được đường dẫn thư mục dữ liệu")?;
     let exe = path::absolute(exe).context("Không xác định được đường dẫn chương trình")?;
@@ -123,6 +135,8 @@ pub fn spawn_helper(
             .arg("--uninstall-helper")
             .arg("--data-dir")
             .arg(data_dir)
+            .arg("--data-identity")
+            .arg(identity)
             .arg("--exe")
             .arg(exe);
         if let Some(config) = config {
@@ -217,10 +231,12 @@ fn remove_program(args: &HelperArgs, kind: &InstallKind) -> anyhow::Result<()> {
     })?;
     if let InstallKind::WindowsInno { uninstaller } = kind {
         // Inno moves the operation to a temporary process, so the initial exit code isn't final.
-        if !wait_until(Duration::from_secs(120), || {
+        if wait_until(Duration::from_secs(120), || {
             let _ = child.try_wait();
-            is_missing(&args.exe) && is_missing(uninstaller)
-        }) {
+            (is_missing(&args.exe) && is_missing(uninstaller)).then_some(())
+        })
+        .is_none()
+        {
             bail!("Hết thời gian chờ trình gỡ cài đặt");
         }
     } else if !child
@@ -240,12 +256,18 @@ fn report_purge(report: PurgeReport) {
     }
 }
 
-fn confirm(data: &Path) -> anyhow::Result<()> {
+fn confirm(data: &Path, locked: &LockedData) -> anyhow::Result<()> {
+    let entries = locked.preview()?;
     println!(
-        "Sẽ xoá dữ liệu Tube2Pod (cơ sở dữ liệu, âm thanh, bản sao lưu và công cụ đã tải) trong {}",
+        "Sẽ xoá các mục dữ liệu Tube2Pod sau trong {}:",
         data.display()
     );
-    println!("Dung lượng hiện tại của thư mục: {} byte", dir_size(data));
+    let mut total = 0u64;
+    for (path, bytes) in entries {
+        println!("- {} ({bytes} byte)", path.display());
+        total = total.saturating_add(bytes);
+    }
+    println!("Tổng dung lượng sẽ xoá: {total} byte");
     print!("Gõ YES để xác nhận: ");
     io::stdout()
         .flush()
@@ -263,9 +285,14 @@ fn confirm(data: &Path) -> anyhow::Result<()> {
 fn run_helper_inner(args: &HelperArgs) -> anyhow::Result<()> {
     ensure_supported(&current_kind(&args.exe))?;
     let home = env::home_dir();
-    check_purgeable(&args.data_dir, home.as_deref())?;
-    wait_for_locks(&args.data_dir, Duration::from_secs(60))?;
-    let locked = LockedData::acquire(&args.data_dir, home.as_deref())?;
+    let identity = args
+        .data_identity
+        .as_deref()
+        .context("Chưa xác nhận thư mục dữ liệu sẽ xoá")?;
+    let locked = wait_until(Duration::from_secs(60), || {
+        LockedData::try_acquire_confirmed(&args.data_dir, home.as_deref(), identity).transpose()
+    })
+    .context("Tube2Pod chưa thoát hẳn")??;
     let kind = current_kind(&args.exe);
     ensure_supported(&kind)?;
     let mut program_failed = false;
@@ -324,6 +351,7 @@ pub fn run_cli(mode: &str, mut args: impl Iterator<Item = OsString>) -> anyhow::
     let helper = mode == "--uninstall-helper";
     let mut config = None;
     let mut data = None;
+    let mut data_identity = None;
     let mut exe = None;
     let mut yes = false;
     let mut interactive = false;
@@ -331,6 +359,13 @@ pub fn run_cli(mode: &str, mut args: impl Iterator<Item = OsString>) -> anyhow::
         let target = match flag.to_str() {
             Some("--config") if config.is_none() => &mut config,
             Some("--data-dir") if helper && data.is_none() => &mut data,
+            Some("--data-identity") if helper && data_identity.is_none() => {
+                data_identity = Some(
+                    args.next()
+                        .context("Chưa xác nhận thư mục dữ liệu sẽ xoá")?,
+                );
+                continue;
+            }
             Some("--exe") if helper && exe.is_none() => &mut exe,
             Some("--yes") if !helper && !yes => {
                 yes = true;
@@ -347,6 +382,7 @@ pub fn run_cli(mode: &str, mut args: impl Iterator<Item = OsString>) -> anyhow::
     if helper {
         return run_helper(HelperArgs {
             data_dir: data.context("Thiếu thư mục dữ liệu")?,
+            data_identity,
             exe: exe.context("Thiếu đường dẫn chương trình")?,
             config,
             interactive,
@@ -369,14 +405,20 @@ pub fn run_cli(mode: &str, mut args: impl Iterator<Item = OsString>) -> anyhow::
     let home = env::home_dir();
     let locked = LockedData::acquire(&data, home.as_deref())?;
     if !yes {
-        confirm(&data)?;
+        confirm(&data, &locked)?;
     }
     if mode == "--uninstall-data" {
         report_purge(locked.purge()?);
         return Ok(());
     }
     locked.revalidate()?;
-    spawn_helper(&data, &exe, config.as_deref(), true)?;
+    spawn_confirmed_helper(
+        &data,
+        &locked.data_identity()?,
+        &exe,
+        config.as_deref(),
+        true,
+    )?;
     // On Windows the original image must exit before Inno can remove it.
     std::process::exit(0);
 }

@@ -62,6 +62,17 @@ enum Removal {
     Any,
 }
 
+impl Removal {
+    fn accepts(&self, kind: &Kind) -> bool {
+        !matches!(
+            (self, kind),
+            (Self::FileOnly, Kind::Directory) | (Self::DirectoryOnly, Kind::File(_))
+        )
+    }
+}
+
+const DATA_CHANGED: &str = "Thư mục dữ liệu đã thay đổi; không xoá dữ liệu";
+
 struct Target {
     input: PathBuf,
     path: PathBuf,
@@ -119,11 +130,20 @@ impl Target {
         self.dirs.last().unwrap()
     }
 
+    fn data_identity(&self) -> anyhow::Result<String> {
+        let identity = self
+            .dir()
+            .identity()
+            .context("Không xác định được thư mục dữ liệu")?;
+        Ok(serde_json::to_string(&identity)?)
+    }
+
     fn revalidate(&self) -> anyhow::Result<()> {
-        let changed = "Thư mục dữ liệu đã thay đổi; không xoá dữ liệu";
-        let current = Self::open(&self.input).context(changed)?;
-        if current.dir().identity().context(changed)? != self.dir().identity().context(changed)? {
-            anyhow::bail!("{changed}");
+        let current = Self::open(&self.input).context(DATA_CHANGED)?;
+        if current.dir().identity().context(DATA_CHANGED)?
+            != self.dir().identity().context(DATA_CHANGED)?
+        {
+            anyhow::bail!("{DATA_CHANGED}");
         }
         Ok(())
     }
@@ -167,6 +187,10 @@ pub fn check_purgeable(dir: &Path, home: Option<&Path>) -> Result<(), Refusal> {
     validate_target(dir, home).map(|_| ())
 }
 
+pub(super) fn data_identity(dir: &Path, home: Option<&Path>) -> anyhow::Result<String> {
+    validate_target(dir, home)?.data_identity()
+}
+
 pub(super) fn acquire_locks(dir: &Path) -> anyhow::Result<[InstanceLock; 2]> {
     lock_target(&Target::open(dir)?)
 }
@@ -203,6 +227,45 @@ impl LockedData {
         Ok(Self { target, locks })
     }
 
+    pub(super) fn try_acquire_confirmed(
+        dir: &Path,
+        home: Option<&Path>,
+        expected: &OsStr,
+    ) -> anyhow::Result<Option<Self>> {
+        let target = validate_target(dir, home)?;
+        if expected != target.data_identity()?.as_str() {
+            anyhow::bail!("{DATA_CHANGED}");
+        }
+        Ok(lock_target(&target)
+            .ok()
+            .map(|locks| Self { target, locks }))
+    }
+
+    pub(super) fn data_identity(&self) -> anyhow::Result<String> {
+        self.target.data_identity()
+    }
+
+    pub(super) fn preview(&self) -> anyhow::Result<Vec<(PathBuf, u64)>> {
+        self.revalidate()?;
+        let dir = self.target.dir();
+        let read_error = "Không tính được dung lượng dữ liệu sẽ xoá";
+        let mut entries = Vec::new();
+        for name in dir.names().context(read_error)? {
+            let Some((_, removal)) = allowed_entry(&name) else {
+                continue;
+            };
+            let kind = dir.kind(&name).context(read_error)?;
+            if removal.accepts(&kind) {
+                entries.push((
+                    self.target.path.join(&name),
+                    entry_size(dir, &name, kind).context(read_error)?,
+                ));
+            }
+        }
+        entries.sort_unstable();
+        Ok(entries)
+    }
+
     pub(super) fn revalidate(&self) -> anyhow::Result<()> {
         self.target.revalidate()?;
         Ok(require_marker(self.target.dir())?)
@@ -228,6 +291,30 @@ pub fn purge_data(dir: &Path, home: Option<&Path>) -> anyhow::Result<PurgeReport
     purge_target(validate_target(dir, home)?, || {})
 }
 
+fn entry_size(dir: &Dir, name: &OsStr, kind: Kind) -> io::Result<u64> {
+    match kind {
+        Kind::File(bytes) => Ok(bytes),
+        Kind::Directory => {
+            let child = dir.child_on_same_mount(name)?;
+            child.names()?.iter().try_fold(0u64, |total, name| {
+                Ok(total.saturating_add(entry_size(&child, name, child.kind(name)?)?))
+            })
+        }
+        Kind::Other => Ok(0),
+    }
+}
+
+fn allowed_entry(name: &OsStr) -> Option<(usize, Removal)> {
+    // Match actual entry names, even on filesystems with case-insensitive lookup.
+    let index = ALLOWLIST.iter().position(|allowed| name == *allowed)?;
+    let removal = match ALLOWLIST[index] {
+        "audio" | "transcripts" | "shows" | "backups" | "identity" | "tmp" | "tools"
+        | "sharing" => Removal::DirectoryOnly,
+        _ => Removal::FileOnly,
+    };
+    Some((index, removal))
+}
+
 fn purge_target(mut target: Target, before_unlock: impl FnOnce()) -> anyhow::Result<PurgeReport> {
     let mut allowed = Vec::new();
     let mut kept = Vec::new();
@@ -236,39 +323,21 @@ fn purge_target(mut target: Target, before_unlock: impl FnOnce()) -> anyhow::Res
         .names()
         .context("Không đọc được thư mục dữ liệu")?
     {
-        // Match actual entry names, even on filesystems with case-insensitive lookup.
-        match ALLOWLIST.iter().position(|allowed| name == *allowed) {
-            Some(index) => allowed.push((index, name)),
+        match allowed_entry(&name) {
+            Some((index, removal)) => allowed.push((index, name, removal)),
             None => kept.push(target.path.join(name)),
         }
     }
-    allowed.sort_unstable_by_key(|(index, _)| *index);
+    allowed.sort_unstable_by_key(|(index, _, _)| *index);
     let mut removed = Vec::new();
     let mut before_unlock = Some(before_unlock);
-    for (_, name) in allowed {
+    for (_, name, removal) in allowed {
         if LOCKS.iter().any(|lock| name == *lock) {
             if let Some(unlock) = before_unlock.take() {
                 unlock();
             }
         }
         let path = target.path.join(&name);
-        let removal = if matches!(
-            name.to_str(),
-            Some(
-                "audio"
-                    | "transcripts"
-                    | "shows"
-                    | "backups"
-                    | "identity"
-                    | "tmp"
-                    | "tools"
-                    | "sharing"
-            )
-        ) {
-            Removal::DirectoryOnly
-        } else {
-            Removal::FileOnly
-        };
         match target.dir().remove(&name, removal) {
             Ok(true) => removed.push(path),
             Ok(false) => kept.push(path),

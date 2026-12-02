@@ -104,11 +104,12 @@ mod imp {
         }
 
         pub(in super::super) fn remove(&self, name: &OsStr, removal: Removal) -> io::Result<bool> {
-            match (self.kind(name)?, removal) {
-                (Kind::Directory, Removal::FileOnly) | (Kind::File(_), Removal::DirectoryOnly) => {
-                    return Ok(false);
-                }
-                (Kind::Directory, _) => {
+            let kind = self.kind(name)?;
+            if !removal.accepts(&kind) {
+                return Ok(false);
+            }
+            match kind {
+                Kind::Directory => {
                     let child = self.child_on_same_mount(name)?;
                     for entry in child.names()? {
                         child.remove(&entry, Removal::Any)?;
@@ -208,6 +209,18 @@ mod imp {
         meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 
+    fn classify(meta: &fs::Metadata) -> Kind {
+        if is_reparse_point(meta) {
+            Kind::Other
+        } else if meta.is_dir() {
+            Kind::Directory
+        } else if meta.is_file() {
+            Kind::File(meta.len())
+        } else {
+            Kind::Other
+        }
+    }
+
     impl Dir {
         pub(in super::super) fn open_root(path: &Path) -> io::Result<Self> {
             // Holding every ancestor open without write/delete sharing pins the path and
@@ -261,15 +274,7 @@ mod imp {
 
         pub(in super::super) fn kind(&self, name: &OsStr) -> io::Result<Kind> {
             let meta = self.path.join(name).symlink_metadata()?;
-            Ok(if is_reparse_point(&meta) {
-                Kind::Other
-            } else if meta.is_dir() {
-                Kind::Directory
-            } else if meta.is_file() {
-                Kind::File(meta.len())
-            } else {
-                Kind::Other
-            })
+            Ok(classify(&meta))
         }
 
         pub(in super::super) fn remove(&self, name: &OsStr, removal: Removal) -> io::Result<bool> {
@@ -277,12 +282,7 @@ mod imp {
             let meta = path.symlink_metadata()?;
             let directory = meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
             let reparse_point = is_reparse_point(&meta);
-            if !reparse_point
-                && matches!(
-                    (directory, removal),
-                    (true, Removal::FileOnly) | (false, Removal::DirectoryOnly)
-                )
-            {
+            if !removal.accepts(&classify(&meta)) {
                 return Ok(false);
             }
             if !directory {
