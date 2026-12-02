@@ -33,6 +33,7 @@ systemd-run --quiet --wait --pipe --property=User=tube2pod \
     '
 install -m 0755 "$1" /opt/tube2pod/tube2pod.new
 mv -f /opt/tube2pod/tube2pod.new /opt/tube2pod/tube2pod
+install -m 0755 "$script_dir/uninstall-linux-x86_64.sh" /opt/tube2pod/uninstall-linux-x86_64.sh
 install -m 0644 "$script_dir/tube2pod.service" /etc/systemd/system/tube2pod.service
 systemctl daemon-reload
 systemctl enable tube2pod
