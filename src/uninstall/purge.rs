@@ -389,12 +389,12 @@ pub struct FailedNote {
 }
 
 impl FailedNote {
-    /// Empties the file that was read, then removes its name from the data folder.
-    /// Unlinking relative to the open folder only drops that one entry, whatever it is now.
+    /// Empties the file that was read, then removes it if the name still refers to it.
+    /// A replacement (or a case-only alias) is left alone.
     pub fn clear(self) -> io::Result<()> {
         self.file.set_len(0)?;
-        drop(self.file);
-        self.dir.remove_file(OsStr::new(FAILED_NOTE))
+        self.dir
+            .remove_same_file(OsStr::new(FAILED_NOTE), self.file)
     }
 }
 
@@ -495,6 +495,24 @@ pub fn dir_size(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_failed_note_leaves_a_replacement_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join(FAILED_NOTE);
+        fs::write(&note, "old reason").unwrap();
+        let opened = open_failed_note(dir.path()).unwrap();
+        assert_eq!(opened.text, "old reason");
+        // Swap in another file under the same name before clearing.
+        fs::rename(&note, dir.path().join("moved.txt")).unwrap();
+        fs::write(&note, "replacement").unwrap();
+        assert!(opened.clear().is_err());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "replacement");
+
+        let opened = open_failed_note(dir.path()).unwrap();
+        opened.clear().unwrap();
+        assert!(!note.exists());
+    }
     use std::{fs, path::Path};
     fn tempdir() -> io::Result<tempfile::TempDir> {
         tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)

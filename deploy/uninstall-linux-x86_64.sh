@@ -20,9 +20,11 @@ if [ "$#" -eq 0 ]; then
     fi
 fi
 
-# Stop first: a loaded unit can keep running after its file is gone.
-if systemctl is-active --quiet tube2pod; then
-    systemctl stop tube2pod
+# Stop first and wait for it: a loaded unit can keep running (or still be
+# stopping) after its file is gone. A systemctl error aborts here via set -e.
+load_state=$(systemctl show --property=LoadState --value tube2pod.service)
+if [ "$load_state" != not-found ]; then
+    systemctl stop tube2pod.service
 fi
 if [ -e /etc/systemd/system/tube2pod.service ]; then
     systemctl disable tube2pod
