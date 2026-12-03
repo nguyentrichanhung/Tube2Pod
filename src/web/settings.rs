@@ -2,6 +2,7 @@ use crate::db::settings;
 use crate::db::shows;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
+use crate::uninstall::purge::open_failed_note;
 use crate::web::csrf::{self, CsrfToken};
 use askama::Template;
 use axum::extract::State;
@@ -33,6 +34,7 @@ pub struct AppSettings {
 pub struct SettingsTemplate {
     csrf: String,
     settings: AppSettings,
+    failed_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -66,13 +68,23 @@ pub async fn index(
     Extension(token): Extension<CsrfToken>,
 ) -> AppResult<Html<String>> {
     let settings = load(&state.pool).await?;
-    Ok(Html(
-        SettingsTemplate {
-            csrf: token.0,
-            settings,
-        }
-        .render()?,
-    ))
+    let dir = state.cfg.data_dir.clone();
+    let note = tokio::task::spawn_blocking(move || open_failed_note(&dir))
+        .await
+        .map_err(anyhow::Error::from)?;
+    let html = SettingsTemplate {
+        csrf: token.0,
+        settings,
+        failed_note: note
+            .as_ref()
+            .map(|note| note.text.clone())
+            .filter(|text| !text.trim().is_empty()),
+    }
+    .render()?;
+    if let Some(note) = note {
+        let _ = tokio::task::spawn_blocking(move || note.clear()).await;
+    }
+    Ok(Html(html))
 }
 
 pub async fn save(
@@ -161,6 +173,7 @@ mod tests {
     use crate::config::Config;
     use crate::db::settings as db_settings;
     use crate::state::AppState;
+    use crate::uninstall::purge::FAILED_NOTE;
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
     use std::sync::Arc;
@@ -175,7 +188,10 @@ mod tests {
     }
 
     async fn ctx() -> Ctx {
-        let dir = tempfile::tempdir().unwrap();
+        ctx_in(tempfile::tempdir().unwrap()).await
+    }
+
+    async fn ctx_in(dir: tempfile::TempDir) -> Ctx {
         let path = dir.path().to_path_buf();
         let cfg = Config::from_lookup(move |key| match key {
             "PUBLIC_BASE_URL" => Some("https://pod.example.ts.net:8443".into()),
@@ -325,6 +341,77 @@ mod tests {
         assert!(!html.contains("https://pod.example.ts.net:8443"));
         assert!(html.contains(&format!(r#"value="{TOKEN}""#)));
         assert!(html.contains(r#"name="max_source_minutes" min="30" max="1440" value="360""#));
+    }
+
+    #[tokio::test]
+    async fn settings_shows_and_clears_failed_note() {
+        let context = ctx().await;
+        let note = context._dir.path().join(FAILED_NOTE);
+        std::fs::write(&note, "Đã huỷ <hộp thoại>").unwrap();
+        let response = send(&context, "GET", "/settings", "", Vec::new(), &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(
+            html.contains("Đã huỷ &lt;hộp thoại&gt;")
+                || html.contains("Đã huỷ &#60;hộp thoại&#62;")
+        );
+        assert!(html.contains("href=\"/uninstall\""));
+        // Emptied in place (never deleted by name), so it is not shown again.
+        assert_eq!(std::fs::read(&note).unwrap(), b"");
+        let response = send(&context, "GET", "/settings", "", Vec::new(), &[]).await;
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert!(!std::str::from_utf8(&body).unwrap().contains("Đã huỷ"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_ignores_linked_failed_note() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        for hard in [false, true] {
+            std::fs::write(&secret, "bí mật ngoài thư mục").unwrap();
+            let context = ctx().await;
+            let note = context._dir.path().join(FAILED_NOTE);
+            if hard {
+                std::fs::hard_link(&secret, &note).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&secret, &note).unwrap();
+            }
+            let response = send(&context, "GET", "/settings", "", Vec::new(), &[]).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            assert!(
+                !std::str::from_utf8(&body).unwrap().contains("bí mật"),
+                "hard: {hard}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&secret).unwrap(),
+                "bí mật ngoài thư mục"
+            );
+            assert!(note.symlink_metadata().is_ok());
+            std::fs::remove_file(&note).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a case-insensitive directory in T2P_CASE_INSENSITIVE_TMP"]
+    async fn settings_preserves_case_variant_of_failed_note() {
+        let parent = std::env::var_os("T2P_CASE_INSENSITIVE_TMP").unwrap();
+        let context = ctx_in(tempfile::tempdir_in(parent).unwrap()).await;
+        let variant = context._dir.path().join("UNINSTALL-FAILED.TXT");
+        let personal = "Tệp riêng của người dùng";
+        std::fs::write(&variant, personal).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(context._dir.path().join(FAILED_NOTE)).unwrap(),
+            personal
+        );
+
+        let response = send(&context, "GET", "/settings", "", Vec::new(), &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert!(!std::str::from_utf8(&body).unwrap().contains(personal));
+        assert_eq!(std::fs::read_to_string(variant).unwrap(), personal);
     }
 
     #[tokio::test]

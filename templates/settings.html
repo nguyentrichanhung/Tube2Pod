@@ -2,6 +2,9 @@
 {% block title %}Cài đặt{% endblock %}
 {% block content %}
 <header class="page-header"><h1>Cài đặt</h1></header>
+{% if let Some(note) = failed_note %}
+<section class="card" role="alert"><p>{{ note }}</p></section>
+{% endif %}
 
 <form method="post" action="/settings" class="stack settings-form">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
@@ -38,4 +41,11 @@
     <button class="btn" type="submit">Lưu cài đặt</button>
   </div>
 </form>
+<section class="card settings-section">
+  <h2>Gỡ cài đặt Tube2Pod</h2>
+  <div class="stack">
+    <p>Xem dữ liệu sẽ bị xoá và cách gỡ Tube2Pod khỏi máy này.</p>
+    <p><a class="btn" href="/uninstall">Gỡ cài đặt Tube2Pod</a></p>
+  </div>
+</section>
 {% endblock %}

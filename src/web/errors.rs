@@ -15,6 +15,11 @@ pub async fn html_errors(request: Request, next: Next) -> Response {
     if !wants_html
         || is_htmx
         || is_api
+        || response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/html"))
         || !(response.status().is_client_error() || response.status().is_server_error())
     {
         return response;

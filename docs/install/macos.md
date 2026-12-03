@@ -31,3 +31,8 @@ open "/Applications/Tube2Pod.app"
 - Chỉ có notarize bằng Apple Developer Program mới bỏ được cảnh báo hoàn toàn; việc
   đó cần trả phí hằng năm nên chưa làm.
 - Không dùng `spctl --master-disable`: lệnh đó tắt Gatekeeper cho toàn máy.
+
+## Gỡ cài đặt
+
+- **Gỡ sạch:** trong Tube2Pod, vào **Cài đặt › Gỡ cài đặt**. macOS sẽ hỏi mật khẩu quản trị để xoá app; sau đó dữ liệu Tube2Pod trong `~/Library/Application Support/Tube2Pod` bị xoá, tệp riêng của bạn được giữ.
+- Kéo app vào Thùng rác chỉ gỡ chương trình; dữ liệu còn nguyên.

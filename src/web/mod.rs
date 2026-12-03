@@ -9,6 +9,7 @@ pub mod public;
 pub mod settings;
 pub mod shows;
 pub mod studio;
+mod uninstall;
 
 use crate::services::cover;
 use crate::state::AppState;
@@ -82,7 +83,10 @@ pub fn admin_router(state: AppState) -> Router {
         .layer(middleware::from_fn(csrf::csrf_middleware))
         .layer(middleware::from_fn(errors::html_errors));
     let assets = Router::new().route("/assets/{*path}", get(asset));
-    pages.merge(assets).with_state(state)
+    pages
+        .merge(uninstall::routes(uninstall::detect_current))
+        .merge(assets)
+        .with_state(state)
 }
 
 pub fn owner_router(state: AppState, origin: url::Url) -> Router {

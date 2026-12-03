@@ -20,8 +20,8 @@ cp "$source_dir/start.sh" "$source_dir/portable.env.example" "$source_dir/Caddyf
 chmod 755 "$stage/$name/tube2pod" "$stage/$name/start.sh"
 if [ "$1" = x86_64-unknown-linux-gnu ]; then
     mkdir "$stage/$name/deploy"
-    cp "$source_dir/install-linux-x86_64.sh" "$source_dir/tube2pod.service" "$source_dir/tube2pod.env.example" "$stage/$name/deploy/"
-    chmod 755 "$stage/$name/deploy/install-linux-x86_64.sh"
+    cp "$source_dir/install-linux-x86_64.sh" "$source_dir/uninstall-linux-x86_64.sh" "$source_dir/tube2pod.service" "$source_dir/tube2pod.env.example" "$stage/$name/deploy/"
+    chmod 755 "$stage/$name/deploy/install-linux-x86_64.sh" "$stage/$name/deploy/uninstall-linux-x86_64.sh"
 fi
 tar -czf "$out_dir/$name.tar.gz" -C "$stage" "$name"
 printf '%s\n' "$out_dir/$name.tar.gz"

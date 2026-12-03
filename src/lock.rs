@@ -17,6 +17,10 @@ impl InstanceLock {
             .write(true)
             .truncate(false)
             .open(path)?;
+        Self::from_file(file)
+    }
+
+    pub(crate) fn from_file(file: File) -> AppResult<Self> {
         FileExt::try_lock_exclusive(&file).map_err(|_| {
             AppError::Conflict("Tube2Pod đang chạy với cùng thư mục dữ liệu.".into())
         })?;
