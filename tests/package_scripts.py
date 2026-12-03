@@ -34,7 +34,7 @@ assert 'set -eu' in uninstall and '$(id -u)' in uninstall
 removed = [line.split('rm -rf', 1)[1].split() for line in uninstall.splitlines()
            if 'rm -rf' in line and not line.lstrip().startswith('#')]
 assert removed == [['/opt/tube2pod', '/etc/tube2pod', '/var/lib/tube2pod']], removed
-assert 'rm -f /etc/systemd/system/tube2pod.service' in uninstall
+assert 'rm -f /etc/systemd/system/tube2pod.service /etc/systemd/system/multi-user.target.wants/tube2pod.service' in uninstall
 assert '|| true' not in uninstall
 assert 'uninstall-linux-x86_64.sh' in (repo / 'deploy/install-linux-x86_64.sh').read_text()
 assert 'uninstall-linux-x86_64.sh' in (repo / 'deploy/package.sh').read_text()

@@ -53,7 +53,8 @@ esac
 if [ -e /etc/systemd/system/tube2pod.service ]; then
     systemctl disable tube2pod
 fi
-rm -f /etc/systemd/system/tube2pod.service
+# disable cannot run once the unit file is gone, so drop its enable link directly too.
+rm -f /etc/systemd/system/tube2pod.service /etc/systemd/system/multi-user.target.wants/tube2pod.service
 systemctl daemon-reload
 rm -rf /opt/tube2pod /etc/tube2pod /var/lib/tube2pod
 if id tube2pod >/dev/null 2>&1; then
