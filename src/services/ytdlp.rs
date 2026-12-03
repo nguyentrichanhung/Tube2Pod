@@ -217,12 +217,13 @@ pub async fn download_audio(
     video: &VideoId,
     format_id: &str,
     dir: &Path,
+    timeout: Duration,
 ) -> AppResult<PathBuf> {
     tokio::fs::create_dir_all(dir).await?;
     let dir = tokio::fs::canonicalize(dir).await?;
     let template = dir.join("source.%(ext)s");
     let output = tokio::time::timeout(
-        Duration::from_secs(900),
+        timeout,
         Command::new(&cfg.ytdlp_path)
             .kill_on_drop(true)
             .args([
@@ -310,6 +311,7 @@ mod tests {
             },
             "251-1",
             &root.path().join("episode"),
+            Duration::from_secs(900),
         )
         .await
         .unwrap();
@@ -331,7 +333,8 @@ mod tests {
                 id: "dQw4w9WgXcQ".into()
             },
             "251-1",
-            &root.path().join("episode")
+            &root.path().join("episode"),
+            Duration::from_secs(900)
         )
         .await
         .is_err());

@@ -1,1 +1,3 @@
-<div class="notice error">{{ message }}</div>
+<div class="notice error" role="alert">{{ message }}
+  {% if expired %}<button type="button" data-preview-reload>Tải lại trang</button>{% else %}<button type="button" data-preview-retry>Thử lại</button>{% endif %}
+</div>
