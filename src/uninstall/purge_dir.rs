@@ -134,20 +134,6 @@ mod imp {
             Ok(fs::unlinkat(&self.0, name, AtFlags::empty())?)
         }
 
-        /// Removes `name` only if it is still the file behind `file`.
-        pub(in super::super) fn remove_same_file(
-            &self,
-            name: &OsStr,
-            file: File,
-        ) -> io::Result<()> {
-            // POSIX has no unlink-by-handle; compare identities right before unlinking.
-            let current = fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
-            if identity(current) != identity(fs::fstat(&file)?) {
-                return Err(io::Error::other("Tệp ghi chú đã thay đổi"));
-            }
-            Ok(fs::unlinkat(&self.0, name, AtFlags::empty())?)
-        }
-
         pub(in super::super) fn create_new(&self, name: &OsStr) -> io::Result<File> {
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
             Ok(fs::openat(&self.0, name, flags, Mode::RUSR | Mode::WUSR)?.into())
@@ -308,39 +294,6 @@ mod imp {
                 fs::remove_dir_all(path)?;
             }
             Ok(true)
-        }
-
-        /// Removes `name` only if it is still the file behind `file`, deleting by handle.
-        pub(in super::super) fn remove_same_file(
-            &self,
-            name: &OsStr,
-            file: File,
-        ) -> io::Result<()> {
-            let id = identity(&file)?;
-            // The read handle does not share DELETE; close it before opening for deletion.
-            drop(file);
-            let delete = open(
-                &self.path.join(name),
-                FILE_READ_ATTRIBUTES | DELETE,
-                FILE_SHARE_READ,
-            )?;
-            if identity(&delete)? != id {
-                return Err(io::Error::other("Tệp ghi chú đã thay đổi"));
-            }
-            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-            // SAFETY: the handle has DELETE access and the struct matches FileDispositionInfo.
-            if unsafe {
-                SetFileInformationByHandle(
-                    delete.as_raw_handle(),
-                    FileDispositionInfo,
-                    (&info as *const FILE_DISPOSITION_INFO).cast(),
-                    size_of::<FILE_DISPOSITION_INFO>() as u32,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
         }
 
         pub(in super::super) fn remove_empty(

@@ -350,7 +350,11 @@ mod tests {
                 || html.contains("Đã huỷ &#60;hộp thoại&#62;")
         );
         assert!(html.contains("href=\"/uninstall\""));
-        assert!(!note.exists());
+        // Emptied in place (never deleted by name), so it is not shown again.
+        assert_eq!(std::fs::read(&note).unwrap(), b"");
+        let response = send(&context, "GET", "/settings", "", Vec::new(), &[]).await;
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert!(!std::str::from_utf8(&body).unwrap().contains("Đã huỷ"));
     }
 
     #[cfg(unix)]

@@ -21,11 +21,25 @@ if [ "$#" -eq 0 ]; then
 fi
 
 # Stop first and wait for it: a loaded unit can keep running (or still be
-# stopping) after its file is gone. A systemctl error aborts here via set -e.
-load_state=$(systemctl show --property=LoadState --value tube2pod.service)
-if [ "$load_state" != not-found ]; then
-    systemctl stop tube2pod.service
-fi
+# stopping) after its file is gone. Skip only a unit that is unknown and idle;
+# a systemctl error aborts here via set -e.
+state=$(systemctl show --property=LoadState --property=ActiveState tube2pod.service)
+case "$state" in
+    *LoadState=not-found*ActiveState=inactive*|*ActiveState=inactive*LoadState=not-found*) ;;
+    *LoadState=not-found*ActiveState=failed*|*ActiveState=failed*LoadState=not-found*) ;;
+    *)
+        systemctl stop tube2pod.service
+        tries=0
+        while ! systemctl show --property=ActiveState --value tube2pod.service | grep -qx -e inactive -e failed; do
+            tries=$((tries + 1))
+            if [ "$tries" -gt 60 ]; then
+                echo 'Tube2Pod did not stop within 60 seconds; nothing was removed.' >&2
+                exit 1
+            fi
+            sleep 1
+        done
+        ;;
+esac
 if [ -e /etc/systemd/system/tube2pod.service ]; then
     systemctl disable tube2pod
 fi

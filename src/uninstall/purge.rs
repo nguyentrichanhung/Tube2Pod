@@ -384,17 +384,14 @@ fn purge_target(mut target: Target, before_unlock: impl FnOnce()) -> anyhow::Res
 /// The failure note left by an earlier uninstall, opened without following links.
 pub struct FailedNote {
     pub text: String,
-    dir: Dir,
     file: File,
 }
 
 impl FailedNote {
-    /// Empties the file that was read, then removes it if the name still refers to it.
-    /// A replacement (or a case-only alias) is left alone.
+    /// Empties exactly the file that was read; nothing is deleted by name. An empty
+    /// note counts as absent, and the next full uninstall removes the file.
     pub fn clear(self) -> io::Result<()> {
-        self.file.set_len(0)?;
-        self.dir
-            .remove_same_file(OsStr::new(FAILED_NOTE), self.file)
+        self.file.set_len(0)
     }
 }
 
@@ -412,7 +409,7 @@ pub fn open_failed_note(dir: &Path) -> Option<FailedNote> {
     let mut file = dir.open_single_link_file_for_write(name).ok()?;
     let mut text = String::new();
     io::Read::read_to_string(&mut file, &mut text).ok()?;
-    Some(FailedNote { text, dir, file })
+    (!text.trim().is_empty()).then_some(FailedNote { text, file })
 }
 
 fn write_failed_note(dir: &Dir, error: &anyhow::Error) -> io::Result<()> {
@@ -497,21 +494,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clearing_failed_note_leaves_a_replacement_alone() {
+    fn cleared_failed_note_is_emptied_in_place_and_counts_as_absent() {
         let dir = tempfile::tempdir().unwrap();
         let note = dir.path().join(FAILED_NOTE);
         fs::write(&note, "old reason").unwrap();
         let opened = open_failed_note(dir.path()).unwrap();
         assert_eq!(opened.text, "old reason");
-        // Swap in another file under the same name before clearing.
-        fs::rename(&note, dir.path().join("moved.txt")).unwrap();
-        fs::write(&note, "replacement").unwrap();
-        assert!(opened.clear().is_err());
-        assert_eq!(fs::read_to_string(&note).unwrap(), "replacement");
-
-        let opened = open_failed_note(dir.path()).unwrap();
         opened.clear().unwrap();
-        assert!(!note.exists());
+        assert_eq!(fs::read(&note).unwrap(), b"");
+        assert!(open_failed_note(dir.path()).is_none());
     }
     use std::{fs, path::Path};
     fn tempdir() -> io::Result<tempfile::TempDir> {
