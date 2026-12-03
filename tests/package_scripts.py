@@ -58,6 +58,7 @@ def run_uninstall_script(show_states, show_fails=False):
                 'if [ "$1" = show ]; then\n'
                 + ('  exit 1\n' if show_fails else '') +
                 '  state=$(head -n1 "$STATES"); [ "$(wc -l < "$STATES")" -gt 1 ] && sed -i 1d "$STATES"\n'
+                '  [ "$state" = ERROR ] && exit 1\n'
                 '  case "$*" in *--value*) echo "${state#*ActiveState=}";; *) echo "LoadState=${state%% *}"; echo "ActiveState=${state#*ActiveState=}";; esac\n'
                 'fi'),
         }
@@ -84,4 +85,12 @@ if os.name != 'nt':
     # systemctl error: abort before deleting anything.
     code, calls = run_uninstall_script(['loaded ActiveState=active'], show_fails=True)
     assert code != 0 and not any(call.startswith('rm') for call in calls), calls
+    # An error while polling after stop also aborts before deleting.
+    code, calls = run_uninstall_script(['loaded ActiveState=active', 'ERROR', 'loaded ActiveState=inactive'])
+    assert code != 0 and not any(call.startswith('rm') for call in calls), calls
+    # Failed after stop: reset it and wait for inactive before deleting.
+    code, calls = run_uninstall_script(['loaded ActiveState=active', 'loaded ActiveState=failed', 'loaded ActiveState=inactive'])
+    assert code == 0, calls
+    reset = calls.index('systemctl reset-failed tube2pod.service')
+    assert min(i for i, call in enumerate(calls) if call.startswith('rm -rf')) > reset, calls
 print('Package script self-check passed')

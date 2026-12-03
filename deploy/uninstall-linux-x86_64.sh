@@ -30,7 +30,17 @@ case "$state" in
     *)
         systemctl stop tube2pod.service
         tries=0
-        while ! systemctl show --property=ActiveState --value tube2pod.service | grep -qx -e inactive -e failed; do
+        while :; do
+            # Assignment keeps systemctl's exit status, so set -e aborts on an error.
+            active=$(systemctl show --property=ActiveState --value tube2pod.service)
+            if [ "$active" = failed ]; then
+                # Stopped, but left in the failed state; clear it and check again.
+                systemctl reset-failed tube2pod.service
+                continue
+            fi
+            if [ "$active" = inactive ]; then
+                break
+            fi
             tries=$((tries + 1))
             if [ "$tries" -gt 60 ]; then
                 echo 'Tube2Pod did not stop within 60 seconds; nothing was removed.' >&2
