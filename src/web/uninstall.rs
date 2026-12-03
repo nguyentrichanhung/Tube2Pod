@@ -307,6 +307,7 @@ mod tests {
                     cfg: Arc::new(cfg),
                     notify: Default::default(),
                     relay: Default::default(),
+                    sharing: Default::default(),
                 },
                 calls,
                 server,

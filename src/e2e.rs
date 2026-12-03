@@ -71,6 +71,7 @@ json={{"title":"Video","description":"Source description","duration":600,"format
         cfg: cfg.clone(),
         notify: Arc::new(Notify::new()),
         relay: Default::default(),
+        sharing: Default::default(),
     };
     let csrf = "a".repeat(64);
     let body = url::form_urlencoded::Serializer::new(String::new())

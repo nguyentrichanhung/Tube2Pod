@@ -17,11 +17,11 @@
 - 管理节目、单集、任务队列和封面；每个节目有独立的 RSS feed。
 - 试听、发布和筛选音频库；支持浅色、深色及跟随系统主题。
 - 通过一次性二维码在局域网内配对手机应用；管理入口保留在家中电脑上。
-- 通过 Caddy 和路由器 NAT 直接提供 HTTPS；桌面安装程序会下载媒体工具，Caddy 需单独安装。
+- 通过内置 HTTPS 直接分享播客；Tube2Pod 自动更新 Duck DNS 并续期证书，使用 Duck DNS 域名无需安装 Caddy。
 
 ```text
 YouTube → yt-dlp → ffmpeg → 家中电脑上的 MP3 + SQLite
-听众 → HTTPS/域名 → 路由器 NAT → Caddy → public :8401
+听众 → Duck DNS 域名（HTTPS）→ 路由器（TCP 443）→ Tube2Pod :8443
 所有者 → http://localhost:8402 → 管理网站
 ```
 
@@ -70,8 +70,8 @@ YouTube → yt-dlp → ffmpeg → 家中电脑上的 MP3 + SQLite
 | Tube2Pod 原生程序 | 必需 | 从源码构建或下载成功的 workflow 产物 |
 | 独立版 `yt-dlp` | 预览、下载音频 | [官方发行文件](https://github.com/yt-dlp/yt-dlp#release-files) |
 | `ffmpeg` 和 `ffprobe` | 转换、检查 MP3 | [FFmpeg 下载页面](https://ffmpeg.org/download.html) |
-| Caddy | 向外网提供 HTTPS | [Caddy 安装说明](https://caddyserver.com/docs/install) |
-| 公网 IP 与路由器/NAT 配置权限 | 在外网收听 | 将 TCP 80/443 转发到 Caddy |
+| 公网 IP 与路由器配置权限 | 在家中使用内置分享 | 将 TCP 443 转发到 Tube2Pod |
+| Duck DNS 账号 | 内置分享的域名 | [Duck DNS](https://www.duckdns.org/) |
 
 Linux x64 使用 `yt-dlp_linux`，macOS 使用 `yt-dlp_macos`，Windows 使用 `yt-dlp.exe`。应用会为 yt-dlp 设置独立的 HOME/cache，`pip install --user` 安装的入口可能因此找不到 Python 模块，建议使用独立可执行文件。需要足够的音频存储空间，听众连接时电脑必须保持运行。使用合适的预编译包无需安装 Rust。
 
@@ -130,8 +130,10 @@ FFMPEG_PATH=C:\Media Tools\ffmpeg.exe
 FFPROBE_PATH=C:\Media Tools\ffprobe.exe
 # 可选；建议将数据放在安装包目录之外
 DATA_DIR=C:\Tube2Pod data
-# 确定 HTTPS 主机名后再设置
-# PUBLIC_BASE_URL=https://your-name.duckdns.org
+# 仅用于自行管理的 HTTPS 域名（例如使用 Caddy）
+# PUBLIC_BASE_URL=https://podcast.example.com
+# 可选：内置分享的监听地址
+# BIND_SHARING=0.0.0.0:8443
 ```
 
 配置使用 UTF-8 的 `KEY=VALUE` 格式，支持 BOM/CRLF、空行、行首 `#` 注释及成对的外层引号。不展开 `$HOME`、`~`、shell 命令、转义或行尾注释。重复键或格式错误会导致启动失败。优先级为：**非空环境变量 → 配置文件 → 默认值**。启动脚本会切换到安装包目录，工具和数据请使用绝对路径。
@@ -152,7 +154,7 @@ DATA_DIR=C:\Tube2Pod data
 
 如果 PowerShell 禁止执行脚本，可直接运行程序：` .\tube2pod.exe --config .\tube2pod.env `，无需关闭整个系统的安全保护。
 
-在运行服务的电脑上打开 **[http://localhost:8402](http://localhost:8402)**。如果改过端口，使用终端打印的 owner 地址。保持终端打开；**Ctrl+C** 停止服务，关闭浏览器标签不会停止服务。Windows/macOS 不会自动后台运行或开机启动。Caddy 是单独的进程。
+在运行服务的电脑上打开 **[http://localhost:8402](http://localhost:8402)**。如果改过端口，使用终端打印的 owner 地址。保持终端打开；**Ctrl+C** 停止服务，关闭浏览器标签不会停止服务。Windows/macOS 不会自动后台运行或开机启动。如果使用 Caddy 管理自定义域名，请单独运行 Caddy。
 
 <a id="usage"></a>
 ## 创建和分享播客
@@ -161,7 +163,7 @@ DATA_DIR=C:\Tube2Pod data
 2. 打开 **Show**，创建节目，填写简介、语言、分类并检查封面。
 3. 打开 **创建单集 / Tạo tập**，粘贴有权使用的 YouTube URL，选择节目，等待预览并选择音轨。
 4. 点击 **Tạo tập**，查看队列。状态变成 **就绪 / Sẵn sàng** 后打开单集试听。
-5. 打开节目的 **Feed RSS** 标签页，完成检查清单、启用 RSS 并发布就绪单集。启用 RSS 需要有效的 public origin。
+5. 打开节目的 **Feed RSS** 标签页，完成检查清单、启用 RSS 并发布就绪单集。启用 RSS 需要有效的公开地址，例如内置分享提供的地址。
 6. 将**完整 feed URL**复制到播客应用。如需提交到 Apple，请使用 [Apple Podcasts Connect](https://podcastsconnect.apple.com/)。
 
 手机与服务器连接同一 Wi-Fi 后，打开 **连接 / Kết nối → Tạo mã ghép cặp**，使用 Tube2Pod 手机应用扫码。每台设备生成新二维码；二维码有有效期且只能使用一次。可在同一页面撤销设备。参见[手机应用 README](../apps/mobile/README.md)。
@@ -169,34 +171,13 @@ DATA_DIR=C:\Tube2Pod data
 <a id="https"></a>
 ## 家庭 HTTPS 与免费域名
 
-1. 运行 `whoami` 获取用户名；Windows 使用 `\` 后面的部分。登录 [DuckDNS](https://www.duckdns.org/)，如果名称有效且未被占用，创建 `<username>.duckdns.org`。这只是命名建议，不会自动注册。
-2. 将主机名指向家庭公网 IP。IP 改变时，使用自行管理的方式更新，参见 [DuckDNS API](https://www.duckdns.org/spec.jsp)。Tube2Pod 不会自动更新 DNS。
-3. 设置 `PUBLIC_BASE_URL=https://your-name.duckdns.org` 并重启服务器。
-4. 将 `Caddyfile.example` 复制为 `Caddyfile`（源码中位于 `deploy/Caddyfile.example`），替换主机名：
+1. 在运行 Tube2Pod 的电脑上打开 **Cài đặt → Chia sẻ ra Internet**（设置 → 分享到互联网）。在 [Duck DNS](https://www.duckdns.org/) 创建子域名，输入 `.duckdns.org` 前的名称和令牌，再点击 **Bật**（启用）。请勿分享令牌。
+2. 按设置页的说明，在路由器上将 **外部 TCP 443 转发到 Tube2Pod 电脑的局域网地址及端口 8443**。在路由器上为电脑保留固定地址，并允许 Tube2Pod 通过防火墙。**不要将 8400–8403 转发到公网。**
+3. 点击 **Kiểm tra lại**（重新检查）；若页面提示等待，请在显示的时间之后重试。Tube2Pod 自动更新 Duck DNS，并申请和续期 HTTPS 证书。启用节目的 RSS 后复制完整链接。从 4G/5G 或其他外部网络检查订阅源、封面和 MP3 播放；在本机能打开并不代表公网可访问。
 
-```caddyfile
-your-name.duckdns.org {
-    reverse_proxy 127.0.0.1:8401
-}
-```
+如果运营商使用 **CGNAT**，仅在家中路由器上转发端口通常不够。请向运营商咨询如何获取公网 IP。Tube2Pod 尚未内置互联网隧道。
 
-5. 将 TCP **80/443** 转发到运行 Caddy 的电脑，并在防火墙中允许这两个端口。在第二个终端运行：
-
-```sh
-caddy run --config Caddyfile --adapter caddyfile
-```
-
-DNS 和端口配置正确后，Caddy 会[申请并续期证书](https://caddyserver.com/docs/automatic-https)。请持久保存 Caddy 数据。DNS/证书属于互联网基础设施；音频流直接连接家中电脑，不经中继服务器。
-
-| 默认端口 | 用途 | 访问范围 |
-| --- | --- | --- |
-| 8400 | 原有 admin 入口 | 回环地址 |
-| 8401 | RSS/音频/封面/健康检查 | 回环地址；仅由 Caddy 代理 |
-| 8402 | Owner 管理界面 | 回环地址；在家中电脑上管理 |
-| 8403 | 手机配对与连接 | 局域网 |
-| 80/443 | Caddy/HTTPS | 公网 NAT |
-
-**不要将 8400–8403 转发到公网。** 使用 4G/5G 检查 feed、封面、播放及跳转。家庭路由器可能不支持 NAT 回环；localhost 测试不能证明公网可达。参见[详细 HTTPS 指南（越南语）](../deploy/direct-https.md)。
+已有自定义域名？可继续使用 Caddy，并将 `PUBLIC_BASE_URL` 设为自己的 HTTPS 地址。该地址优先于内置分享和中继；设置后不会开启内置分享的监听端口。参见[详细 HTTPS 指南（越南语）](../deploy/direct-https.md)。
 
 <a id="operations"></a>
 ## 运维、备份与升级
@@ -226,7 +207,7 @@ sudo systemctl stop tube2pod
 sudo systemctl restart tube2pod
 ```
 
-安装脚本会创建服务账户，保留已有配置和数据，替换程序/unit 并重启。Caddy 仍需单独管理。
+安装脚本会创建服务账户，保留已有配置和数据，替换程序/unit 并重启。只有使用自定义域名的进阶方案时，才需单独管理 Caddy。
 
 ### 备份与迁移
 
@@ -238,9 +219,9 @@ sudo systemctl restart tube2pod
 
 - 不再被引用或已被替代的音频：默认 7 天（`retention_old_audio_days`）；保留所有单集的当前音频。关联单集的版本文件按其 `updated_at` 计算，孤立文件按 mtime 计算。
 - `failed/cancelled/ready/published` 单集及孤立 UUID 的临时目录：默认 24 小时（`retention_tmp_hours`），按 mtime 计算；跳过 queued/running、`tmp/yt-dlp` 和非 UUID 目录。两项 retention 的最低值分别为 1 天和 1 小时。
-- 正式转写文件不会被 retention 删除。`backups/` 中的自动数据库备份不含音频，不能替代完整数据备份。
+- 正式转写文件不会被 retention 删除。`backups/` 中的自动 SQLite 备份不含音频或 Duck DNS 令牌。完整数据备份可能包含令牌和证书私钥，请妥善保管。
 
-更换 token 会立即使旧 URL 失效。更换域名可能破坏已有订阅；仅在仍控制旧地址时设置重定向。已有中继部署可继续参考[独立部署指南](../deploy/relay.md)。
+更换 RSS 令牌会立即使旧 URL 失效。更换域名可能破坏已有订阅；仅在仍控制旧地址时设置重定向。已有中继部署可继续参考[独立部署指南](../deploy/relay.md)。
 
 <details>
 <summary>已有部署可选的 Tailscale 方式</summary>
@@ -250,7 +231,7 @@ sudo tailscale serve --bg --https=443 http://127.0.0.1:8400
 sudo tailscale funnel --bg --https=8443 http://127.0.0.1:8401
 ```
 
-Admin 仅在 tailnet 内访问；Funnel 在 8443 提供 public 服务。PUBLIC_BASE_URL 必须与 Funnel origin 一致，包括 `:8443`，末尾不要加 `/`。不要通过 Funnel 暴露 admin。按上述 Caddy 指南新安装无需 Tailscale。
+Admin 仅在 tailnet 内访问；Funnel 在 8443 提供 public 服务。PUBLIC_BASE_URL 必须与 Funnel origin 一致，包括 `:8443`，末尾不要加 `/`。不要通过 Funnel 暴露 admin。内置分享无需 Tailscale。
 
 </details>
 
@@ -262,9 +243,9 @@ Admin 仅在 tailnet 内访问；Funnel 在 8443 提供 public 服务。PUBLIC_B
 | 找不到媒体工具或 Python 模块 | 使用独立版和绝对路径，检查执行权限及 version 命令 |
 | ffmpeg 找不到临时文件 | 检查权限和安装包沙箱；Snap 版本可能看不到应用的 `/tmp` |
 | YouTube 预览或下载失败 | 检查 URL、网络和最新 yt-dlp；上游可能超时或不可用。查看终端日志，之前预览成功不保证后续下载成功 |
-| 端口被占用 | 停止冲突进程或修改对应 BIND；public 端口改变时也修改 Caddy upstream |
-| 无法启用 feed | 补全节目、所有者、封面和 PUBLIC_BASE_URL 检查项 |
-| 外网无法访问 feed | 检查 DNS、公网 IP、NAT 80/443、防火墙及两个进程，并从外网测试 |
+| 端口被占用 | 停止冲突进程或更改端口。更改内置分享端口时，请更新路由器转发规则；更改 Caddy 转发的端口时，请更新 Caddy 配置。 |
+| 无法启用 feed | 补全节目、所有者和封面检查项，并检查公开地址 |
+| 外网无法访问 feed | 检查域名、证书、公网 IP、TCP 443 转发和防火墙，并从外网测试。若使用 Caddy，也请检查 Caddy 进程和端口 80。 |
 | 手机无法配对 | 保持同一 LAN，允许局域网端口 8403，二维码已用或过期时重新生成 |
 
 <a id="development"></a>

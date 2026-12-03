@@ -17,16 +17,17 @@ trong README trước khi coi một nền tảng đã được thử thực tế
   Windows dùng bản build được liên kết tại trang FFmpeg, giải nén và trỏ hai
   đường dẫn `.exe` trong cấu hình. Không cần thêm chúng vào PATH nếu đã trỏ đường dẫn.
 - [Caddy chính thức](https://caddyserver.com/docs/install): tải binary phù hợp
-  hệ điều hành/kiến trúc. Chỉ cần khi chia sẻ HTTPS; server local không đòi Caddy.
+  hệ điều hành/kiến trúc nếu dùng tên miền riêng. Chia sẻ tích hợp không cần Caddy.
 
-Kiểm tra `yt-dlp --version`, `ffmpeg -version`, `ffprobe -version`, `caddy version`
-(hoặc dùng đường dẫn tuyệt đối tương ứng). Gói không chứa các công cụ này và
-không tự tải chúng. Không cần Rust để sử dụng binary Tube2Pod đã build.
+Kiểm tra `yt-dlp --version`, `ffmpeg -version`, `ffprobe -version`
+(và `caddy version` nếu dùng Caddy). Có thể dùng đường dẫn tuyệt đối tương ứng.
+Gói không chứa hoặc tự tải các công cụ này. Không cần Rust để sử dụng binary Tube2Pod đã build.
 
 ## Chạy server
 
 Giải nén gói đúng kiến trúc. Copy `portable.env.example` thành `tube2pod.env`
-và sửa đường dẫn công cụ nếu cần. Chưa có tên miền thì để PUBLIC_BASE_URL trống.
+và sửa đường dẫn công cụ nếu cần. Để `PUBLIC_BASE_URL` trống nếu dùng chia sẻ
+tích hợp hoặc chỉ dùng trong mạng nội bộ.
 
 Linux/macOS, terminal thứ nhất:
 
@@ -65,7 +66,11 @@ YTDLP_PATH=C:\Media Tools\yt-dlp.exe
 FFMPEG_PATH=C:\Media Tools\ffmpeg.exe
 FFPROBE_PATH=C:\Media Tools\ffprobe.exe
 DATA_DIR=C:\Tube2Pod data
-PUBLIC_BASE_URL=https://ten-ban.duckdns.org
+
+# Chỉ đặt nếu dùng tên miền HTTPS riêng (ví dụ qua Caddy)
+# PUBLIC_BASE_URL=https://podcast.example.com
+# Tuỳ chọn: địa chỉ lắng nghe của tính năng chia sẻ tích hợp
+# BIND_SHARING=0.0.0.0:8443
 ```
 
 Biến môi trường không rỗng ưu tiên hơn file, rồi mới đến mặc định. Chạy không
@@ -89,20 +94,16 @@ giữ audio, transcript, summary và URL. Thử nâng cấp trên bản sao trư
 
 ## Chia sẻ Internet
 
-Làm theo [hướng dẫn HTTPS/NAT và DuckDNS miễn phí](direct-https.md). Username
-của tài khoản trên máy là gợi ý tên miền phụ; phải còn trống và được tạo trong
-tài khoản DuckDNS của bạn. DNS không relay nội dung audio.
+Trên máy chạy Tube2Pod, mở **Cài đặt → Chia sẻ ra Internet**. Tạo tên miền
+phụ trên Duck DNS, nhập tên và token vào trang, rồi bấm **Bật**. Trên router,
+chuyển tiếp **TCP 443 từ Internet → địa chỉ mạng nội bộ của máy, cổng 8443**
+(hoặc cổng đã đặt trong `BIND_SHARING`). Không chuyển tiếp các cổng 8400–8403.
+Tube2Pod tự cập nhật Duck DNS và gia hạn chứng chỉ. Thử feed, ảnh bìa và MP3
+qua 4G/5G hoặc một mạng ngoài nhà; thử từ localhost không đủ.
 
-Terminal thứ hai, sau khi cấu hình hostname trong bản sao `Caddyfile.example`:
-
-```sh
-caddy run --config Caddyfile --adapter caddyfile
-```
-
-Caddy chỉ proxy tới public `127.0.0.1:8401`. NAT TCP 80/443 tới Caddy; không đưa
-8400/8401/8402/8403 ra Internet. Giữ cả hai tiến trình chạy. Kiểm tra bằng mạng
-ngoài nhà: feed tải được trong app podcast, phát và tua MP3. Localhost không
-chứng minh NAT/HTTPS Internet hoạt động.
+Nếu dùng tên miền riêng, chạy Caddy và đặt `PUBLIC_BASE_URL` theo địa chỉ
+HTTPS của bạn. Khi đặt biến này, Tube2Pod không mở listener chia sẻ tích hợp.
+Xem [hướng dẫn HTTPS](direct-https.md) để biết cách thiết lập hoặc xử lý CGNAT.
 
 ## Linux systemd có sẵn
 

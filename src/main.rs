@@ -142,6 +142,7 @@ async fn main() -> anyhow::Result<()> {
         cfg: cfg.clone(),
         notify,
         relay,
+        sharing: Default::default(),
     };
     let admin_listener = tokio::net::TcpListener::bind(admin_addr)
         .await
@@ -160,6 +161,9 @@ async fn main() -> anyhow::Result<()> {
     let handle = || axum_server::Handle::with_control(http.clone());
     println!("Owner: {owner_origin}");
     tracing::info!(%admin_addr, %public_addr, %owner_addr, "tube2pod listening");
+    if let Err(error) = state.sharing.start_if_enabled(state.clone()).await {
+        tracing::warn!(%error, "Không khởi động được chia sẻ ra Internet.");
+    }
     let admin = axum_server::Server::<SocketAddr>::from_listener(admin_listener)
         .handle(handle())
         .serve(web::admin_router(state.clone()).into_make_service());
@@ -189,6 +193,7 @@ async fn main() -> anyhow::Result<()> {
     if result.is_err() {
         http.shutdown();
     }
+    state.sharing.shutdown().await;
     worker.abort();
     cleanup.abort();
     let _ = tokio::join!(worker, cleanup);
