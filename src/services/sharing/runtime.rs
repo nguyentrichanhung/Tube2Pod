@@ -600,7 +600,13 @@ impl Runtime {
             let (cooldown, backoff) = certificate_wait();
             if !refreshed {
                 tracing::warn!("Chưa cập nhật được DNS; tạm chưa xin chứng chỉ.");
-                let wait = cooldown.max(backoff);
+                // The live worker's own deadline is exact; the saved one is in whole seconds.
+                let worker_wait = workers
+                    .https
+                    .as_ref()
+                    .filter(|https| !https.task.is_finished())
+                    .map_or(Duration::ZERO, |https| https.recheck.remaining());
+                let wait = cooldown.max(backoff).max(worker_wait);
                 return if wait.is_zero() { Ok(()) } else { Err(wait) };
             }
             if let Some(https) = workers

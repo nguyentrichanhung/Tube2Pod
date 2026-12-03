@@ -121,6 +121,14 @@ impl Recheck {
         }))
     }
 
+    /// Time left before the worker would accept a check; does not wake it.
+    pub(super) fn remaining(&self) -> Duration {
+        let schedule = self.0.lock().unwrap();
+        schedule
+            .not_before
+            .saturating_duration_since(Instant::now())
+    }
+
     pub(super) fn request(&self) -> Result<(), Duration> {
         let mut schedule = self.0.lock().unwrap();
         let wait = schedule
@@ -585,6 +593,18 @@ fn order_failure(error: &OrderError) -> CertFailure {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn recheck_remaining_reports_wait_without_waking() {
+        let recheck = Recheck::new(Instant::now() + Duration::from_secs(30));
+        let wake = recheck.idle(Duration::ZERO);
+        let wait = recheck.remaining();
+        assert!(wait > Duration::from_secs(25) && wait <= Duration::from_secs(30));
+        // Reading the wait must leave the idle worker asleep.
+        let mut wake = wake;
+        assert!(wake.try_recv().is_err());
+        assert!(matches!(recheck.0.lock().unwrap().phase, Phase::Idle(_)));
+    }
     use axum::Router;
     use std::{env, time::Duration};
     use tokio::time::timeout;
