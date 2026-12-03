@@ -17,12 +17,18 @@ pub async fn csrf_middleware(mut request: Request, next: Next) -> Response {
     let existing = cookie_value(request.headers(), CSRF_COOKIE);
     let token = existing.clone().unwrap_or_else(new_token);
     let owner_origin = request.extensions().get::<Url>().cloned();
+    // Safari drops Secure cookies set over plain-HTTP localhost (#20); keep Secure
+    // everywhere else, e.g. the admin router behind an HTTPS proxy.
+    let secure = owner_origin
+        .as_ref()
+        .is_none_or(|url| url.scheme() == "https");
     request
         .extensions_mut()
         .insert(CsrfToken(token.clone(), owner_origin));
     let mut response = next.run(request).await;
     if existing.is_none() {
-        let value = format!("{CSRF_COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Strict");
+        let secure = if secure { "; Secure" } else { "" };
+        let value = format!("{CSRF_COOKIE}={token}; Path=/; HttpOnly{secure}; SameSite=Strict");
         if let Ok(value) = HeaderValue::from_str(&value) {
             response.headers_mut().append(header::SET_COOKIE, value);
         }
@@ -255,5 +261,44 @@ mod tests {
     fn rejects_malformed_origin() {
         let headers = headers_with(Some("not a url"), Some("pod.example.ts.net:8443"));
         assert!(verify(&token(), &headers, "").is_err());
+    }
+
+    async fn set_cookie(origin: Option<&str>) -> String {
+        use tower::ServiceExt;
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(csrf_middleware));
+        let mut request = axum::http::Request::get("/")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        if let Some(origin) = origin {
+            request.extensions_mut().insert(Url::parse(origin).unwrap());
+        }
+        let response = app.oneshot(request).await.unwrap();
+        response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn cookie_is_not_secure_for_plain_http_owner_origin() {
+        let cookie = set_cookie(Some("http://localhost:8402")).await;
+        assert!(cookie.contains("t2p_csrf="));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+        assert!(!cookie.contains("Secure"));
+    }
+
+    #[tokio::test]
+    async fn cookie_stays_secure_without_owner_origin() {
+        // Admin router may sit behind an HTTPS proxy such as Tailscale Serve.
+        assert!(set_cookie(None).await.contains("; Secure"));
+    }
+
+    #[tokio::test]
+    async fn cookie_is_secure_for_https_owner_origin() {
+        let cookie = set_cookie(Some("https://pod.example.ts.net:8443")).await;
+        assert!(cookie.contains("; Secure"));
     }
 }

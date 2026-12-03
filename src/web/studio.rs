@@ -50,6 +50,7 @@ pub(crate) struct PreviewTemplate {
 #[template(path = "partials/preview_error.html")]
 pub struct PreviewErrorTemplate {
     message: String,
+    expired: bool,
 }
 
 struct PreviewTrack {
@@ -112,6 +113,11 @@ pub(crate) fn selected_track(
     key: &str,
     language: Option<&str>,
 ) -> AppResult<(ytdlp::AudioTrack, String)> {
+    if key.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "Hãy chờ thông tin video hiện ra và chọn một bản audio.".into(),
+        ));
+    }
     let tracks = ytdlp::audio_tracks(meta);
     let index = tracks
         .iter()
@@ -369,6 +375,7 @@ pub async fn preview(
         Err(error) if is_htmx(&headers) => Ok(Html(
             PreviewErrorTemplate {
                 message: preview_error_message(&error),
+                expired: matches!(error, AppError::Forbidden),
             }
             .render()?,
         )
@@ -394,6 +401,9 @@ fn duration_label(seconds: Option<i64>) -> String {
 fn preview_error_message(error: &AppError) -> String {
     match error {
         AppError::BadRequest(message) | AppError::Conflict(message) => message.clone(),
+        AppError::Forbidden => {
+            "Phiên làm việc đã hết hạn. Hãy tải lại trang rồi dán link lại.".into()
+        }
         _ => "Không xem trước được video. Vui lòng thử lại sau.".into(),
     }
 }
@@ -631,6 +641,41 @@ mod tests {
     #[test]
     fn create_rejects_a_track_that_disappeared_from_preview() {
         assert!(selected_track(&audio_metadata(Some("en")), "ko", "missing", None).is_err());
+    }
+
+    #[test]
+    fn selected_track_rejects_empty_key_with_choose_message() {
+        for key in ["", "  "] {
+            let error = selected_track(&audio_metadata(Some("en")), "ko", key, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("chọn một bản audio"), "{error}");
+            assert!(!error.contains("không còn khả dụng"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_track_asks_to_choose_and_does_not_queue() {
+        let (state, _dir) = state_with_probe().await;
+        let show = create_show(&state).await;
+        let response = post(
+            &state,
+            "/episodes",
+            form(&[
+                ("_csrf", TOKEN),
+                ("url", WATCH),
+                ("show_id", &show.to_string()),
+            ]),
+            &[],
+        )
+        .await;
+        let html = response_body(response).await;
+        assert!(html.contains("chọn một bản audio"));
+        assert!(!html.contains("không còn khả dụng"));
+        assert!(episodes::list(&state.pool, &Default::default())
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     async fn state_with_probe() -> (AppState, tempfile::TempDir) {
@@ -952,7 +997,6 @@ mod tests {
             AppError::Upstream("secret upstream".into()),
             AppError::Internal(anyhow::anyhow!("secret internal")),
             AppError::NotFound,
-            AppError::Forbidden,
         ] {
             assert_eq!(
                 preview_error_message(&error),
@@ -975,6 +1019,44 @@ mod tests {
         assert!(content_type(&response).starts_with("text/html"));
         let html = response_body(response).await;
         assert!(html.contains("Chỉ nhận link video YouTube."));
+    }
+
+    #[tokio::test]
+    async fn studio_marks_submit_as_requiring_audio() {
+        let (state, _dir) = state_with_probe().await;
+        create_show(&state).await;
+        let html = response_body(get(&state, "/").await).await;
+        assert!(html.contains("data-requires-audio"));
+        assert!(html.contains("Đang tải thông tin video…"));
+        assert!(html.contains("htmx:responseError"));
+        assert!(html.contains("htmx:sendError"));
+    }
+
+    #[tokio::test]
+    async fn preview_csrf_failure_says_session_expired() {
+        let state = test_state().await;
+        let body = form(&[("_csrf", "wrong"), ("url", WATCH)]);
+        let response = post(&state, "/api/preview", body, &[("hx-request", "true")]).await;
+        let html = response_body(response).await;
+        assert!(html.contains("Phiên làm việc đã hết hạn"), "{html}");
+        assert!(html.contains("data-preview-reload"), "{html}");
+        assert!(!html.contains("data-preview-retry"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn preview_upstream_failure_offers_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state().await;
+        Arc::make_mut(&mut state.cfg).ytdlp_path =
+            crate::test_tools::tool(dir.path(), "probe-fail", "fail")
+                .to_string_lossy()
+                .into_owned();
+        let body = form(&[("_csrf", TOKEN), ("url", WATCH)]);
+        let response = post(&state, "/api/preview", body, &[("hx-request", "true")]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = response_body(response).await;
+        assert!(html.contains("data-preview-retry"), "{html}");
+        assert!(!html.contains("data-preview-reload"), "{html}");
     }
 
     #[tokio::test]

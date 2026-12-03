@@ -98,7 +98,13 @@ pub async fn fetch_episode(
     let path = match crate::worker::cancellable(
         pool,
         &episode.uuid,
-        ytdlp::download_audio(cfg, &video, &track.format_id, &dir),
+        ytdlp::download_audio(
+            cfg,
+            &video,
+            &track.format_id,
+            &dir,
+            crate::services::source_timeout(Some(duration), 2),
+        ),
     )
     .await
     {

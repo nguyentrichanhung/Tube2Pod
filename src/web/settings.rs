@@ -135,9 +135,9 @@ pub fn validate(form: SettingsForm) -> AppResult<AppSettings> {
             "Email chủ sở hữu không hợp lệ.".into(),
         ));
     }
-    if !(30..=600).contains(&form.max_source_minutes) {
+    if !(30..=1440).contains(&form.max_source_minutes) {
         return Err(AppError::BadRequest(
-            "Giới hạn video phải từ 30 đến 600 phút.".into(),
+            "Giới hạn video phải từ 30 đến 1440 phút.".into(),
         ));
     }
     if !(10..=600).contains(&form.min_source_seconds) {
@@ -242,8 +242,15 @@ mod tests {
         assert!(validate(form.clone()).is_err());
 
         let mut too_long = SettingsForm::default_values();
-        too_long.max_source_minutes = 601;
-        assert!(validate(too_long).is_err());
+        too_long.max_source_minutes = 1441;
+        assert!(validate(too_long)
+            .unwrap_err()
+            .to_string()
+            .contains("Giới hạn video phải từ 30 đến 1440 phút."));
+
+        let mut day_long = SettingsForm::default_values();
+        day_long.max_source_minutes = 1440;
+        assert!(validate(day_long).is_ok());
 
         let mut too_short = SettingsForm::default_values();
         too_short.min_source_seconds = 9;
@@ -317,7 +324,7 @@ mod tests {
         assert!(!html.contains("127.0.0.1"));
         assert!(!html.contains("https://pod.example.ts.net:8443"));
         assert!(html.contains(&format!(r#"value="{TOKEN}""#)));
-        assert!(html.contains(r#"name="max_source_minutes" min="30" max="600" value="360""#));
+        assert!(html.contains(r#"name="max_source_minutes" min="30" max="1440" value="360""#));
     }
 
     #[tokio::test]

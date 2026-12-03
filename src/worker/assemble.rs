@@ -24,7 +24,12 @@ pub async fn assemble_episode(
     let probe = match crate::worker::cancellable(
         pool,
         &episode.uuid,
-        ffmpeg::convert_to_mp3(cfg, &source, &out),
+        ffmpeg::convert_to_mp3(
+            cfg,
+            &source,
+            &out,
+            crate::services::source_timeout(episode.source_duration_s, 4),
+        ),
     )
     .await
     {
