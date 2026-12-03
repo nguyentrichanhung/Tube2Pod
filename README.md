@@ -96,6 +96,7 @@ xem [docs/install/macos.md](docs/install/macos.md) để mở bằng Open Anyway
 ## Tạo và chia sẻ podcast
 
 1. Mở **Cài đặt**: nhập tên/email chủ sở hữu và giới hạn thời lượng nguồn.
+   Giới hạn độ dài video: 30–1440 phút. Video dài hơn sẽ bị từ chối và không tự thử lại.
 2. Mở **Show**: tạo show, điền mô tả/ngôn ngữ/danh mục và kiểm tra ảnh bìa.
 3. Mở **Tạo tập**: dán URL YouTube có quyền sử dụng, chọn show, chờ preview và chọn bản audio.
 4. Nhấn **Tạo tập**, theo dõi hàng đợi; khi **Sẵn sàng**, mở tập để nghe thử.

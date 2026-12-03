@@ -33,7 +33,7 @@
 
     <div class="row between">
       {% if shows.is_empty() %}<a href="/shows">Tạo show trước</a>{% endif %}
-      <button type="submit" data-no-shows="{% if shows.is_empty() %}true{% else %}false{% endif %}" {% if shows.is_empty() %}disabled{% endif %}>Tạo tập</button>
+      <button type="submit" data-requires-audio data-no-shows="{% if shows.is_empty() %}true{% else %}false{% endif %}" {% if shows.is_empty() %}disabled{% endif %}>Tạo tập</button>
     </div>
   </form>
 </section>

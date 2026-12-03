@@ -92,6 +92,7 @@ The Windows and macOS installers are unsigned. [Manual installation and portable
 ## Create and share a podcast
 
 1. Open **Settings / Cài đặt** and enter the owner's name/email and source duration limits.
+   The maximum video length is 30–1440 minutes. Longer videos are rejected and are not retried automatically.
 2. Open **Show**, create a show, fill in its description/language/category and check its artwork.
 3. Open **Create episode / Tạo tập**, paste an authorized YouTube URL, select the show, wait for the preview and choose an audio track.
 4. Click **Tạo tập** and watch the queue. When **Ready / Sẵn sàng**, open the episode to preview it.
