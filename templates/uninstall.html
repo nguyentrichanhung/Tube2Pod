@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Gỡ cài đặt Tube2Pod{% endblock %}
+{% block content %}
+<header class="page-header"><h1>Gỡ cài đặt Tube2Pod</h1></header>
+{% if let Some(preview) = preview %}
+<section class="card stack">
+  <h2>Dữ liệu trên máy này</h2>
+  <p>{{ preview.show_count }} show, {{ preview.episode_count }} tập.</p>
+  <p class="muted">Thư mục dữ liệu: <code>{{ preview.data_dir }}</code></p>
+  <p>Dung lượng sẽ xoá: {{ preview.size }}.</p>
+  <p>Tube2Pod chỉ xoá dữ liệu do ứng dụng tạo ra và không tự sao lưu. Hãy chép dữ liệu bạn muốn giữ trước khi gỡ.</p>
+  <p>Người đã đăng ký podcast sẽ không tải được tập nào nữa. Điện thoại đã ghép nối sẽ mất kết nối.</p>
+  {% if preview.sharing %}
+  <p>Nếu đã chia sẻ ra Internet, hãy tự gỡ chuyển tiếp cổng 443 trên bộ định tuyến và xoá tên miền phụ Duck DNS.</p>
+  {% endif %}
+  {% if let Some(message) = preview.error %}<p role="alert">{{ message }}</p>{% endif %}
+  {% if let Some(message) = preview.instructions %}
+  <p>{{ message }}</p>
+  {% else %}
+  <form method="post" action="/uninstall" class="stack">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <label><span>Gõ <strong>GỠ CÀI ĐẶT</strong> để xác nhận</span>
+      <input name="confirm" required autocomplete="off">
+    </label>
+    <div><button class="btn btn-danger" type="submit">Gỡ cài đặt</button></div>
+  </form>
+  {% endif %}
+  <p><a href="/settings">Quay lại Cài đặt</a></p>
+</section>
+{% else %}
+<section class="card stack" role="status">
+  <h2>Đang gỡ Tube2Pod…</h2>
+  <p>Có thể hệ thống sẽ hỏi mật khẩu.</p>
+  <p>Nếu hộp thoại mật khẩu bị huỷ, Tube2Pod sẽ mở lại và dữ liệu vẫn còn nguyên.</p>
+  <p>Sau khi gỡ xong: Tube2Pod đã được gỡ. Bạn có thể đóng tab này.</p>
+</section>
+{% endif %}
+{% endblock %}

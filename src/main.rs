@@ -16,6 +16,8 @@ mod setup;
 mod state;
 #[cfg(test)]
 mod test_tools;
+#[allow(dead_code)] // The helper and settings page are added in later tasks.
+mod uninstall;
 mod web;
 mod worker;
 
@@ -30,10 +32,19 @@ use tokio::sync::Notify;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = env::args_os().skip(1);
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--desktop")) {
-        return setup::desktop(args.skip(1).collect()).await;
+    let first = args.next();
+    match first.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some(flag @ ("--uninstall" | "--uninstall-data" | "--uninstall-helper")) => {
+            if let Err(error) = uninstall::helper::run_cli(flag, args) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Some("--desktop") => return setup::desktop(args.collect()).await,
+        _ => {}
     }
-    let file = match args.next() {
+    let file = match first {
         None => None,
         Some(flag) if flag == "--config" => {
             let path = args.next().context("--config requires a path")?;
@@ -57,8 +68,8 @@ async fn main() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::new(get("RUST_LOG").unwrap_or_default());
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let data_dir = if file.is_some() && get("DATA_DIR").is_none_or(|v| v.trim().is_empty()) {
-        Some(launch::portable_data_dir(|key| env::var(key).ok())?)
+    let data_dir = if file.is_some() {
+        Some(launch::resolve_data_dir(get)?)
     } else {
         None
     };
@@ -78,10 +89,10 @@ async fn main() -> anyhow::Result<()> {
     let admin_addr = parse_loopback_bind("BIND_ADMIN", &cfg.bind_admin)?;
     let owner_addr = parse_loopback_bind("BIND_OWNER", &cfg.bind_owner)?;
     let public_addr = parse_loopback_bind("BIND_PUBLIC", &cfg.bind_public)?;
+    let _lock = lock::acquire(&cfg.data_dir.join("tube2pod.lock"))?;
     for dir in ["tmp", "audio", "transcripts", "shows"] {
         tokio::fs::create_dir_all(cfg.data_dir.join(dir)).await?;
     }
-    let _lock = lock::acquire(&cfg.data_dir.join("tube2pod.lock"))?;
 
     let pool = db::connect(&cfg.database_path()).await?;
     db::migrate(&pool).await?;
@@ -93,8 +104,8 @@ async fn main() -> anyhow::Result<()> {
         .context("recover running episodes")?;
 
     let notify = Arc::new(Notify::new());
-    worker::spawn(pool.clone(), cfg.clone(), notify.clone());
-    cleanup::spawn(pool.clone(), cfg.clone());
+    let worker = worker::spawn(pool.clone(), cfg.clone(), notify.clone());
+    let cleanup = cleanup::spawn(pool.clone(), cfg.clone());
 
     let identity = device::identity::Identity::load(&cfg.data_dir).await?;
     let lan_addr: SocketAddr = get("BIND_LAN")
@@ -145,51 +156,48 @@ async fn main() -> anyhow::Result<()> {
         .context("bind owner listener")?;
     let owner_addr = owner_listener.local_addr()?;
     let owner_origin = url::Url::parse(&format!("http://localhost:{}", owner_addr.port()))?;
+    let http = axum_server::Control::new();
+    tokio::spawn(shutdown_http(http.clone()));
+    let handle = || axum_server::Handle::with_control(http.clone());
     println!("Owner: {owner_origin}");
     tracing::info!(%admin_addr, %public_addr, %owner_addr, "tube2pod listening");
     if let Err(error) = state.sharing.start_if_enabled(state.clone()).await {
         tracing::warn!(%error, "Không khởi động được chia sẻ ra Internet.");
     }
-    let sharing = state.sharing.clone();
-    let admin = axum::serve(admin_listener, web::admin_router(state.clone()))
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            sharing.shutdown().await;
-        });
-    let owner = axum::serve(
-        owner_listener,
-        web::owner_connection_router(state.clone(), identity.clone(), lan_addr, owner_origin),
-    )
-    .with_graceful_shutdown(shutdown_signal());
-    let public = axum::serve(public_listener, web::public::public_router(state.clone()))
-        .with_graceful_shutdown(shutdown_signal());
+    let admin = axum_server::Server::<SocketAddr>::from_listener(admin_listener)
+        .handle(handle())
+        .serve(web::admin_router(state.clone()).into_make_service());
+    let owner = axum_server::Server::<SocketAddr>::from_listener(owner_listener)
+        .handle(handle())
+        .serve(
+            web::owner_connection_router(state.clone(), identity.clone(), lan_addr, owner_origin)
+                .into_make_service(),
+        );
+    let public = axum_server::Server::<SocketAddr>::from_listener(public_listener)
+        .handle(handle())
+        .serve(web::public::public_router(state.clone()).into_make_service());
     let mobile_state = mobile_api::MobileState {
         app: state.clone(),
         server_id: Arc::new(identity.server_id),
     };
-    let remote_handle = axum_server::Handle::new();
-    let remote_shutdown = remote_handle.clone();
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        remote_shutdown.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
-    });
     let remote = axum_server::from_tcp_rustls(remote_listener, tls.clone())?
-        .handle(remote_handle)
+        .handle(handle())
         .serve(
             mobile_api::router(mobile_state.clone(), mobile_api::RouteKind::Relay)
                 .into_make_service(),
         );
-    let lan_handle = axum_server::Handle::new();
-    let shutdown_handle = lan_handle.clone();
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
-    });
     let lan = axum_server::bind_rustls(lan_addr, tls)
-        .handle(lan_handle)
+        .handle(handle())
         .serve(mobile_api::router(mobile_state, mobile_api::RouteKind::Lan).into_make_service());
     let result = tokio::try_join!(admin, public, owner, lan, remote);
+    if result.is_err() {
+        http.shutdown();
+    }
     state.sharing.shutdown().await;
+    worker.abort();
+    cleanup.abort();
+    let _ = tokio::join!(worker, cleanup);
+    state.pool.close().await;
     result?;
     Ok(())
 }
@@ -200,6 +208,26 @@ fn parse_loopback_bind(name: &str, value: &str) -> anyhow::Result<SocketAddr> {
         anyhow::bail!("{name} must bind to loopback (127.0.0.1 or ::1), got {addr}");
     }
     Ok(addr)
+}
+
+async fn shutdown_http(http: axum_server::Control) {
+    let desktop = env::var_os("TUBE2POD_DESKTOP_SESSION").is_some();
+    tokio::select! {
+        _ = shutdown_signal() => {},
+        _ = desktop_pipe_closed(), if desktop => {},
+    }
+    // Leave time for workers and SQLite to close before the launcher gives up.
+    http.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
+}
+
+async fn desktop_pipe_closed() {
+    // Tokio stdin can hold up runtime shutdown while a blocking read is in flight.
+    let (notify, closed) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        let _ = notify.send(());
+    });
+    let _ = closed.await;
 }
 
 async fn shutdown_signal() {

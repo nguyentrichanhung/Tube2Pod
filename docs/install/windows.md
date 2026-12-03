@@ -59,3 +59,8 @@ Gửi cả `tube2pod.exe` và bộ cài `.exe` đã ký lên
 
 Phương án dự phòng: đặt `WINDOWS_CERT_PFX` (base64 của file `.pfx`) và
 `WINDOWS_CERT_PASSWORD`; workflow sẽ ký bằng `signtool` với timestamp.
+
+## Gỡ cài đặt
+
+- **Gỡ sạch:** trong Tube2Pod, vào **Cài đặt › Gỡ cài đặt**. Chương trình và toàn bộ dữ liệu Tube2Pod bị xoá; tệp riêng của bạn trong thư mục dữ liệu được giữ.
+- **Cài đặt Windows › Ứng dụng › Tube2Pod › Gỡ:** trình gỡ hỏi "Xoá cả dữ liệu Tube2Pod?". Chọn **Không** (mặc định) để giữ dữ liệu cho lần cài sau.

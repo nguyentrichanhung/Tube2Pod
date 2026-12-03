@@ -31,7 +31,7 @@ windows = name.endswith('windows-msvc')
 expected = {'tube2pod.exe' if windows else 'tube2pod', 'start.ps1' if windows else 'start.sh',
             'portable.env.example', 'Caddyfile.example', 'portable.md', 'direct-https.md'}
 if name.endswith('linux-gnu'):
-    expected |= {'deploy/install-linux-x86_64.sh', 'deploy/tube2pod.service', 'deploy/tube2pod.env.example'}
+    expected |= {'deploy/install-linux-x86_64.sh', 'deploy/uninstall-linux-x86_64.sh', 'deploy/tube2pod.service', 'deploy/tube2pod.env.example'}
 if windows:
     with zipfile.ZipFile(args.archive) as archive:
         files = {p.replace('\\', '/').removeprefix(name + '/') for p in archive.namelist() if not p.endswith('/')}

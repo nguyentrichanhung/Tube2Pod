@@ -1,4 +1,5 @@
 """Install a native package on a disposable runner and exercise its desktop launcher."""
+from contextlib import closing
 import json
 import math
 import os
@@ -15,7 +16,8 @@ import time
 import urllib.request
 
 package = Path(sys.argv[1]).resolve()
-root = Path(tempfile.mkdtemp(prefix='native installer smoke '))
+# Resolve symlinked temp roots (macOS /var/folders); purge refuses linked ancestors.
+root = Path(tempfile.mkdtemp(prefix='native installer smoke ')).resolve()
 data = root / 'persistent data'
 env = os.environ.copy()
 for key in list(env):
@@ -117,6 +119,29 @@ def uninstall_app():
     else:
         subprocess.run(uninstall, check=True)
 
+def installed_binary():
+    return (app / 'tube2pod.exe') if windows else (app / 'Contents/MacOS/tube2pod') if mac else Path('/usr/bin/tube2pod')
+
+def package_registered():
+    if windows:
+        return windows_registered()
+    probe = ['pkgutil', '--pkg-info', 'org.tube2pod.desktop'] if mac else ['dpkg', '-s', 'tube2pod']
+    return subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+def uninstall_everything():
+    # A data folder shared with the user's own files: only Tube2Pod entries go.
+    shared = root / 'shared data'
+    shared.mkdir()
+    (shared / 'tube2pod.db').write_bytes((data / 'tube2pod.db').read_bytes())
+    (shared / 'notes.txt').write_text('personal notes')
+    subprocess.run([str(installed_binary()), '--uninstall-data', '--yes'], check=True,
+                   env={**env, 'DATA_DIR': str(shared)})
+    assert (shared / 'notes.txt').read_text() == 'personal notes'
+    assert not (shared / 'tube2pod.db').exists()
+
+    subprocess.run([str(installed_binary()), '--uninstall', '--yes'], check=True, env=env)
+    wait_for(lambda: not installed_binary().exists() and not data.exists() and not package_registered(), 120)
+
 def session():
     return json.loads((data / 'desktop-session.json').read_text())
 
@@ -202,7 +227,8 @@ try:
     cover = data / 'shows' / 'fixture-cover.jpg'
     cover.write_bytes(b'fixture cover')
     token = 'installer-smoke-feed-token'
-    with sqlite3.connect(data / 'tube2pod.db') as db:
+    # closing(): sqlite3's own context manager only commits, and Windows cannot delete an open file.
+    with closing(sqlite3.connect(data / 'tube2pod.db')) as db, db:
         db.execute("INSERT INTO shows (id,title,description,category,owner_name,owner_email,cover_path,feed_token,feed_enabled,created_at,updated_at) VALUES (1,'Installer fixture','Fixture show','Technology','Fixture','fixture@example.com',?,?,1,1,1)", (str(cover), token))
         db.execute("INSERT INTO episodes (uuid,show_id,video_id,source_url,source_title,language,stage,status,audio_path,audio_bytes,audio_duration_s,published_at,created_at,updated_at) VALUES ('00000000-0000-4000-8000-000000000001',1,'fixture','https://example.com/fixture','Fixture episode','en','complete','published',?,?,?,1,1,1)", (str(audio), audio.stat().st_size, max(1, round(duration))))
     feed_path = '/feed/' + token + '.xml'
@@ -238,6 +264,9 @@ try:
     assert public_get(audio_path) == before_audio
     request(info, '/action', 'stop')
     expect(info, 'ready')
+    shutdown()
+    uninstall_everything()
+    installed = False
 finally:
     original_error = sys.exc_info()[0] is not None
     cleanup_error = None
@@ -252,4 +281,4 @@ finally:
             print('Cleanup failed:', error, file=sys.stderr)
     if cleanup_error and not original_error:
         raise cleanup_error
-print('Native install, tool setup, start, stop, uninstall and reinstall passed; published fixture RSS and MP3 preserved (no real source)')
+print('Native install, tool setup, start, stop, uninstall and reinstall passed; published fixture RSS and MP3 preserved (no real source); full uninstall removed program and data and kept shared files')
