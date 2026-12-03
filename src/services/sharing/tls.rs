@@ -213,7 +213,12 @@ pub(super) async fn serve_https_listener(
             let acme = AcmeConfig::new(domains)
                 .cache(AtomicCache {
                     path: cache_dir.to_owned(),
-                    ordering: Some((order_after, recheck.clone())),
+                    // The manual cooldown gates only the startup order; a scheduled
+                    // renewal keeps its own deadline.
+                    ordering: Some((
+                        if restore { order_after } else { start_after },
+                        recheck.clone(),
+                    )),
                     restore,
                     writes: writes.clone(),
                     #[cfg(test)]

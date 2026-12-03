@@ -342,7 +342,8 @@ impl Runtime {
         *self.meta.write().unwrap() = metadata;
         let endpoint = state.cfg.duckdns_update_url.clone();
         let mut dns_delay = Duration::ZERO;
-        if matches!(start, Start::Enable) {
+        // A recheck may be about a new public IP: update DNS before any certificate order.
+        if matches!(start, Start::Enable | Start::Resume { check_now: true }) {
             dns_delay = self
                 .update_dns(&client, &endpoint, &subdomain, token.as_deref())
                 .await;
@@ -595,11 +596,13 @@ impl Runtime {
         };
         if let Some(workers) = workers.as_mut() {
             // Validation must see the current public IP, so finish the DNS update first.
-            if !workers.recheck_dns.refresh().await {
-                tracing::warn!("Chưa cập nhật được DNS; tạm chưa xin chứng chỉ.");
-                return Ok(());
-            }
+            let refreshed = workers.recheck_dns.refresh().await;
             let (cooldown, backoff) = certificate_wait();
+            if !refreshed {
+                tracing::warn!("Chưa cập nhật được DNS; tạm chưa xin chứng chỉ.");
+                let wait = cooldown.max(backoff);
+                return if wait.is_zero() { Ok(()) } else { Err(wait) };
+            }
             if let Some(https) = workers
                 .https
                 .as_ref()
