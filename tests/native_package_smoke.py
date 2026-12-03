@@ -1,4 +1,5 @@
 """Install a native package on a disposable runner and exercise its desktop launcher."""
+from contextlib import closing
 import json
 import math
 import os
@@ -226,7 +227,8 @@ try:
     cover = data / 'shows' / 'fixture-cover.jpg'
     cover.write_bytes(b'fixture cover')
     token = 'installer-smoke-feed-token'
-    with sqlite3.connect(data / 'tube2pod.db') as db:
+    # closing(): sqlite3's own context manager only commits, and Windows cannot delete an open file.
+    with closing(sqlite3.connect(data / 'tube2pod.db')) as db, db:
         db.execute("INSERT INTO shows (id,title,description,category,owner_name,owner_email,cover_path,feed_token,feed_enabled,created_at,updated_at) VALUES (1,'Installer fixture','Fixture show','Technology','Fixture','fixture@example.com',?,?,1,1,1)", (str(cover), token))
         db.execute("INSERT INTO episodes (uuid,show_id,video_id,source_url,source_title,language,stage,status,audio_path,audio_bytes,audio_duration_s,published_at,created_at,updated_at) VALUES ('00000000-0000-4000-8000-000000000001',1,'fixture','https://example.com/fixture','Fixture episode','en','complete','published',?,?,?,1,1,1)", (str(audio), audio.stat().st_size, max(1, round(duration))))
     feed_path = '/feed/' + token + '.xml'

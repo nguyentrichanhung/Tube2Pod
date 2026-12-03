@@ -57,7 +57,7 @@ def run_uninstall_script(show_states, show_fails=False):
                 'echo "systemctl $*" >> "$LOG"\n'
                 'if [ "$1" = show ]; then\n'
                 + ('  exit 1\n' if show_fails else '') +
-                '  state=$(head -n1 "$STATES"); [ "$(wc -l < "$STATES")" -gt 1 ] && sed -i 1d "$STATES"\n'
+                '  state=$(head -n1 "$STATES"); [ "$(wc -l < "$STATES")" -gt 1 ] && tail -n +2 "$STATES" > "$STATES.next" && mv "$STATES.next" "$STATES"\n'
                 '  [ "$state" = ERROR ] && exit 1\n'
                 '  case "$*" in *--value*) echo "${state#*ActiveState=}";; *) echo "LoadState=${state%% *}"; echo "ActiveState=${state#*ActiveState=}";; esac\n'
                 'fi'),
