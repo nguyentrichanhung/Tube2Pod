@@ -92,5 +92,6 @@ if os.name != 'nt':
     code, calls = run_uninstall_script(['loaded ActiveState=active', 'loaded ActiveState=failed', 'loaded ActiveState=inactive'])
     assert code == 0, calls
     reset = calls.index('systemctl reset-failed tube2pod.service')
-    assert min(i for i, call in enumerate(calls) if call.startswith('rm -rf')) > reset, calls
+    first_rm = min(i for i, call in enumerate(calls) if call.startswith('rm -rf'))
+    assert any(call.startswith('systemctl show') for call in calls[reset:first_rm]), calls
 print('Package script self-check passed')

@@ -33,11 +33,6 @@ case "$state" in
         while :; do
             # Assignment keeps systemctl's exit status, so set -e aborts on an error.
             active=$(systemctl show --property=ActiveState --value tube2pod.service)
-            if [ "$active" = failed ]; then
-                # Stopped, but left in the failed state; clear it and check again.
-                systemctl reset-failed tube2pod.service
-                continue
-            fi
             if [ "$active" = inactive ]; then
                 break
             fi
@@ -45,6 +40,11 @@ case "$state" in
             if [ "$tries" -gt 60 ]; then
                 echo 'Tube2Pod did not stop within 60 seconds; nothing was removed.' >&2
                 exit 1
+            fi
+            if [ "$active" = failed ]; then
+                # Stopped, but left in the failed state; clear it and check again.
+                systemctl reset-failed tube2pod.service
+                continue
             fi
             sleep 1
         done
