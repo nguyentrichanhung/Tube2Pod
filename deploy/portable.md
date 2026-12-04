@@ -94,16 +94,15 @@ giữ audio, transcript, summary và URL. Thử nâng cấp trên bản sao trư
 
 ## Chia sẻ Internet
 
-Trên máy chạy Tube2Pod, mở **Cài đặt → Chia sẻ ra Internet**. Tạo tên miền
-phụ trên Duck DNS, nhập tên và token vào trang, rồi bấm **Bật**. Trên router,
-chuyển tiếp **TCP 443 từ Internet → địa chỉ mạng nội bộ của máy, cổng 8443**
-(hoặc cổng đã đặt trong `BIND_SHARING`). Không chuyển tiếp các cổng 8400–8403.
-Tube2Pod tự cập nhật Duck DNS và gia hạn chứng chỉ. Thử feed, ảnh bìa và MP3
-qua 4G/5G hoặc một mạng ngoài nhà; thử từ localhost không đủ.
+Mở **Cài đặt → Chia sẻ ra Internet**, rồi bấm **Bật chia sẻ**. Tube2Pod sẽ mở cổng 443 trên router và công khai feed, file MP3 và ảnh bìa qua IP nhà bạn. Tube2Pod dùng UPnP mở TCP 443 với lease 1 giờ, tự làm mới, đồng thời xin và gia hạn chứng chỉ HTTPS.
 
-Nếu dùng tên miền riêng, chạy Caddy và đặt `PUBLIC_BASE_URL` theo địa chỉ
-HTTPS của bạn. Khi đặt biến này, Tube2Pod không mở listener chia sẻ tích hợp.
-Xem [hướng dẫn HTTPS](direct-https.md) để biết cách thiết lập hoặc xử lý CGNAT.
+Nếu router không hỗ trợ UPnP hoặc không tự mở được cổng, chuyển tiếp TCP `443 → <IP LAN>:8443` trên router (nếu đổi `BIND_SHARING`, dùng cổng tương ứng). Cho phép qua tường lửa; không chuyển tiếp 8400–8403 ra Internet. Bấm **Kiểm tra lại** sau khi cấu hình. Nếu máy có IP công khai trực tiếp, mở cổng 443 trên tường lửa và chuyển về cổng chia sẻ.
+
+Bật feed và kiểm tra feed, ảnh bìa, phát và tua MP3 từ 4G/5G hoặc mạng ngoài nhà. Wi-Fi nhà có thể không mở được link công khai nếu router thiếu NAT loopback; localhost không chứng minh truy cập Internet. CGNAT hoặc hai lớp NAT có thể ngăn kết nối vào; hỏi nhà mạng về IPv4 công khai. Cảnh báo IP lệch có thể do VPN và không tự nó chặn xin chứng chỉ.
+
+Khi IP đổi, link cũ không còn dùng được: gửi link mới cho người nghe. App mobile tự cập nhật các feed của máy nhà khi kết nối lại. Nếu nâng cấp, bạn có thể xoá tên miền phụ Duck DNS cũ. Sao lưu toàn bộ thư mục dữ liệu chứa khoá chứng chỉ, nên giữ bản sao riêng tư; sao lưu SQLite không chứa các khoá này.
+
+Nếu dùng tên miền riêng, chạy Caddy và đặt `PUBLIC_BASE_URL`; xem [hướng dẫn HTTPS](direct-https.md).
 
 ## Linux systemd có sẵn
 
