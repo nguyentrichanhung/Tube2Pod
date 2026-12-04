@@ -96,7 +96,7 @@ The Windows and macOS installers are unsigned. [Manual installation and portable
 3. Open **Create episode / Tạo tập**, paste an authorized YouTube URL, select the show, wait for the preview and choose an audio track.
 4. Click **Tạo tập** and watch the queue. When **Ready / Sẵn sàng**, open the episode to preview it.
 5. Open the show's **Feed RSS** tab, complete its checklist, enable RSS and publish ready episodes. Enabling RSS requires a valid public origin, such as the address from built-in sharing.
-6. Copy the **complete feed URL** into your podcast app. For Apple submission, use [Apple Podcasts Connect](https://podcastsconnect.apple.com/).
+6. Copy the **complete feed URL** to follow it by URL in a podcast app. IP feeds are not for submission to the Apple Podcasts directory; playback in Apple Podcasts has not yet been verified.
 
 To pair a phone on the same Wi-Fi, open **Connection / Kết nối → Tạo mã ghép cặp** and scan with Tube2Pod's mobile app. Generate a new QR per device; codes expire and are single-use. Revoke devices on the same page. See the [mobile app README](apps/mobile/README.md).
 
@@ -109,7 +109,7 @@ If UPnP is unavailable or cannot open the port, manually forward TCP `443 → <L
 
 Enable the feed and test feed, artwork, playback and seeking over 4G/5G or another outside network. Home Wi-Fi may fail to open the public link if the router lacks NAT loopback; localhost does not prove Internet access. CGNAT or double NAT can prevent incoming connections: ask your ISP for public IPv4. An IP mismatch can be caused by a VPN and does not itself block certificate issuance.
 
-When the IP changes, the old link stops working: send listeners the new link. The mobile app updates home feeds when it reconnects. Upgraders may delete their old Duck DNS subdomain. A full data-directory backup contains certificate keys, so keep it private; SQLite backups do not contain these keys.
+When the IP changes, the old link stops working: send listeners the new link. The mobile app updates home feeds when it reconnects. After upgrading, built-in sharing is disabled; select **Bật chia sẻ** again and send listeners the new link. You may then delete your old Duck DNS subdomain. A full data-directory backup contains certificate keys, so keep it private; SQLite backups do not contain these keys.
 
 For a custom domain, use Caddy and set `PUBLIC_BASE_URL`; it takes priority over built-in sharing and relay. See the [HTTPS guide](deploy/direct-https.md).
 

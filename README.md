@@ -100,7 +100,7 @@ xem [docs/install/macos.md](docs/install/macos.md) để mở bằng Open Anyway
 3. Mở **Tạo tập**: dán URL YouTube có quyền sử dụng, chọn show, chờ preview và chọn bản audio.
 4. Nhấn **Tạo tập**, theo dõi hàng đợi; khi **Sẵn sàng**, mở tập để nghe thử.
 5. Vào show → **Feed RSS**, hoàn tất checklist, bật feed và phát hành các tập sẵn sàng. Cần địa chỉ công khai hợp lệ để bật RSS, chẳng hạn địa chỉ từ chia sẻ tích hợp.
-6. Sao chép **toàn bộ URL feed** và thêm vào app podcast. Nếu gửi lên Apple Podcasts, dùng [Apple Podcasts Connect](https://podcastsconnect.apple.com/).
+6. Sao chép **toàn bộ URL feed** để theo dõi bằng URL trong app podcast. Feed dùng IP không dành để gửi lên thư mục Apple Podcasts; khả năng phát trên Apple Podcasts chưa được kiểm chứng.
 
 Ghép điện thoại trong cùng Wi-Fi: **Kết nối → Tạo mã ghép cặp**, quét bằng app Tube2Pod; tạo QR mới cho mỗi thiết bị. QR dùng một lần/có hạn; thu hồi thiết bị ở cùng trang. Xem [app mobile](apps/mobile/README.md).
 
@@ -113,7 +113,7 @@ Nếu router không hỗ trợ UPnP hoặc không tự mở được cổng, chu
 
 Bật feed và kiểm tra feed, ảnh bìa, phát và tua MP3 từ 4G/5G hoặc mạng ngoài nhà. Wi-Fi nhà có thể không mở được link công khai nếu router thiếu NAT loopback; localhost không chứng minh truy cập Internet. CGNAT hoặc hai lớp NAT có thể ngăn kết nối vào; hỏi nhà mạng về IPv4 công khai. Cảnh báo IP lệch có thể do VPN và không tự nó chặn xin chứng chỉ.
 
-Khi IP đổi, link cũ không còn dùng được: gửi link mới cho người nghe. App mobile tự cập nhật các feed của máy nhà khi kết nối lại. Nếu nâng cấp, bạn có thể xoá tên miền phụ Duck DNS cũ. Sao lưu toàn bộ thư mục dữ liệu chứa khoá chứng chỉ, nên giữ bản sao riêng tư; sao lưu SQLite không chứa các khoá này.
+Khi IP đổi, link cũ không còn dùng được: gửi link mới cho người nghe. App mobile tự cập nhật các feed của máy nhà khi kết nối lại. Khi nâng cấp, chia sẻ tích hợp sẽ tắt; hãy bấm **Bật chia sẻ** lại và gửi link mới cho người nghe. Sau đó bạn có thể xoá tên miền phụ Duck DNS cũ. Sao lưu toàn bộ thư mục dữ liệu chứa khoá chứng chỉ, nên giữ bản sao riêng tư; sao lưu SQLite không chứa các khoá này.
 
 Tên miền riêng: dùng Caddy và đặt `PUBLIC_BASE_URL`; cấu hình này ưu tiên hơn chia sẻ tích hợp và relay. Xem [hướng dẫn HTTPS](deploy/direct-https.md).
 

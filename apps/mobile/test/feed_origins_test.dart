@@ -24,4 +24,15 @@ test('leaves unrelated duplicates alone', () {
   expect(r.urls, ['https://other.example/f', 'https://other.example/f']);
   expect(r.changed, 0);
 });
+test('matches normalized origins and preserves the raw suffix', () {
+  final r = rewriteFeedOrigins(
+    ['https://1.1.1.1:443/feed/%61.xml?x=%2f#part',
+     'https://1.1.1.1:444/feed/a.xml',
+     'https://MyPod.DuckDNS.org:443/feed/b.xml'],
+    ['https://1.1.1.1', 'https://mypod.duckdns.org'],
+    'https://9.9.9.9');
+  expect(r.urls, ['https://9.9.9.9/feed/%61.xml?x=%2f#part',
+    'https://1.1.1.1:444/feed/a.xml', 'https://9.9.9.9/feed/b.xml']);
+  expect(r.changed, 2);
+});
 }

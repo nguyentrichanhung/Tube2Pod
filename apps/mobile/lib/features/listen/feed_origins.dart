@@ -14,13 +14,15 @@
     final uri = Uri.tryParse(url);
     if (uri != null && uri.hasAuthority && uri.userInfo.isEmpty) {
       for (final origin in previous) {
-        if (origin != current && url.startsWith(origin)) {
-          final suffix = url.substring(origin.length);
-          if (suffix.isEmpty || '/?#'.contains(suffix[0])) {
-            rewritten = '$current$suffix';
-            changed++;
-            break;
-          }
+        final old = Uri.tryParse(origin);
+        if (origin != current && old != null && old.hasAuthority &&
+            old.userInfo.isEmpty && uri.scheme == old.scheme &&
+            uri.host == old.host && uri.port == old.port) {
+          final authorityEnd = url.indexOf(RegExp(r'[/?#]'), url.indexOf('//') + 2);
+          final suffix = authorityEnd == -1 ? '' : url.substring(authorityEnd);
+          rewritten = '$current$suffix';
+          changed++;
+          break;
         }
       }
     }

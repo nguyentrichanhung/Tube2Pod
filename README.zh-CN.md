@@ -96,7 +96,7 @@ Windows 和 macOS 安装程序均未进行发行者签名。 [手动安装与便
 3. 打开 **创建单集 / Tạo tập**，粘贴有权使用的 YouTube URL，选择节目，等待预览并选择音轨。
 4. 点击 **Tạo tập**，查看队列。状态变成 **就绪 / Sẵn sàng** 后打开单集试听。
 5. 打开节目的 **Feed RSS** 标签页，完成检查清单、启用 RSS 并发布就绪单集。启用 RSS 需要有效的公开地址，例如内置分享提供的地址。
-6. 将**完整 feed URL**复制到播客应用。如需提交到 Apple，请使用 [Apple Podcasts Connect](https://podcastsconnect.apple.com/)。
+6. 将**完整 feed URL**复制到播客应用，通过 URL 关注。IP feed 不用于提交到 Apple Podcasts 目录；Apple Podcasts 的播放兼容性尚未验证。
 
 手机与服务器连接同一 Wi-Fi 后，打开 **连接 / Kết nối → Tạo mã ghép cặp**，使用 Tube2Pod 手机应用扫码。每台设备生成新二维码；二维码有有效期且只能使用一次。可在同一页面撤销设备。参见[手机应用 README](apps/mobile/README.md)。
 
@@ -109,7 +109,7 @@ Windows 和 macOS 安装程序均未进行发行者签名。 [手动安装与便
 
 启用订阅源后，从 4G/5G 或其他外部网络测试订阅源、封面、MP3 播放和拖动进度。路由器不支持 NAT loopback 时，家庭 Wi-Fi 可能无法打开公网链接；本机测试不能证明公网可访问。CGNAT 或双重 NAT 可能阻止外部连接，请向运营商咨询公网 IPv4。IP 不匹配也可能由 VPN 引起，本身不会阻止申请证书。
 
-公网 IP 变化后旧链接失效，请向听众发送新链接。手机应用重新连接后会自动更新家庭订阅源。升级用户可以删除旧的 Duck DNS 子域名。完整数据目录备份包含证书私钥，请妥善保管；SQLite 备份不包含这些密钥。
+公网 IP 变化后旧链接失效，请向听众发送新链接。手机应用重新连接后会自动更新家庭订阅源。升级后内置分享会关闭；请再次点击 **Bật chia sẻ**，并将新链接发送给听众。之后可以删除旧的 Duck DNS 子域名。完整数据目录备份包含证书私钥，请妥善保管；SQLite 备份不包含这些密钥。
 
 自有域名可使用 Caddy 并设置 `PUBLIC_BASE_URL`，它优先于内置分享和 relay。参阅 [HTTPS 指南](deploy/direct-https.md)。
 
