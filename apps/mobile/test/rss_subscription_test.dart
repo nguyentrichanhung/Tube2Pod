@@ -27,7 +27,7 @@ class FixtureClient implements HttpClient {
   Future<HttpClientRequest> getUrl(Uri url) async {
     if (url.toString() == 'https://new.example/feed.xml') {
       await slowNewHome?.future;
-      return FixtureRequest(feed);
+      return FixtureRequest(feed.replaceFirst('Show thật', 'Show mới'));
     }
     if (url.toString() == oldUrl) {
       await slowFeed?.future;
@@ -70,9 +70,19 @@ class FailingRewriteStore extends InMemorySharedPreferencesStore {
         'flutter.subscribed_feed_urls': [oldUrl],
       });
   bool fail = true;
+  bool updateBeforeFailure = false;
+  List<String> durable = [oldUrl];
+  int writes = 0;
   @override
   Future<bool> setValue(String valueType, String key, Object value) async {
-    if (key == 'flutter.subscribed_feed_urls' && fail) return false;
+    if (key == 'flutter.subscribed_feed_urls') {
+      writes++;
+      if (fail) {
+        if (updateBeforeFailure) await super.setValue(valueType, key, value);
+        return false;
+      }
+      durable = List<String>.from(value as List);
+    }
     return super.setValue(valueType, key, value);
   }
 }
@@ -244,11 +254,19 @@ void main() {
       );
       slowNewFeed = Completer<void>();
       slowNewHome = Completer<void>();
-      slowFeed = Completer<void>();
       await HttpOverrides.runZoned(() async {
         await tester.pumpWidget(const Tube2PodApp());
         await tester.pumpAndSettle();
+        await tester.tap(find.text('Show').first);
+        await tester.pumpAndSettle();
+        expect(find.text('Show cũ'), findsOneWidget);
         final dynamic state = tester.state(find.byType(Home));
+        expect(
+          (state.subscriptionEpisodes as List).where(
+            (e) => e['show_id'] == oldUrl,
+          ),
+          isNotEmpty,
+        );
         final dynamic c = state.connection;
         c.status = ConnectionStatus.lan;
         c.serverId = 'home';
@@ -279,13 +297,25 @@ void main() {
           ),
           ['https://new.example/feed.xml', feedUrl],
         );
-        slowFeed!.complete();
         slowNewHome!.complete();
-        await tester.pump();
+        await tester.pumpAndSettle();
+        expect(find.text('Show cũ'), findsNothing);
+        expect(find.text('Show mới'), findsOneWidget);
+        expect(
+          (state.subscriptionEpisodes as List).where(
+            (e) => e['show_id'] == oldUrl,
+          ),
+          isEmpty,
+        );
+        expect(
+          (state.subscriptionEpisodes as List).where(
+            (e) => e['show_id'] == 'https://new.example/feed.xml',
+          ),
+          isNotEmpty,
+        );
         await refresh;
         await tester.pumpWidget(const SizedBox.shrink());
       }, createHttpClient: (_) => FixtureClient());
-      slowFeed = null;
       slowNewFeed = null;
       slowNewHome = null;
     },
@@ -348,6 +378,65 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     }, createHttpClient: (_) => FixtureClient());
   });
+
+  testWidgets(
+    'retry persists rewrite when failed write already updated readable memory',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final store = FailingRewriteStore()..updateBeforeFailure = true;
+      SharedPreferencesStorePlatform.instance = store;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
+        (_) async => null,
+      );
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('tube2pod/home_transport'),
+        (call) async {
+          if (call.method == 'request') {
+            return {
+              'status': 200,
+              'body': Uint8List.fromList(utf8.encode('[]')),
+            };
+          }
+          return null;
+        },
+      );
+      await HttpOverrides.runZoned(() async {
+        await tester.pumpWidget(const Tube2PodApp());
+        await tester.pumpAndSettle();
+        final dynamic state = tester.state(find.byType(Home));
+        final dynamic c = state.connection;
+        c.status = ConnectionStatus.lan;
+        c.serverId = 'home';
+        c.serverKey = 'AQ';
+        c.credential = 'secret';
+        c.currentUri = Uri.parse('https://home');
+        c.previousOrigins = ['https://old.example'];
+        c.publicOrigin = 'https://new.example';
+        await state.refresh();
+        await tester.pump();
+        expect(store.durable, [oldUrl]);
+        expect(
+          (await SharedPreferences.getInstance()).getStringList(
+            'subscribed_feed_urls',
+          ),
+          ['https://new.example/feed.xml'],
+        );
+        expect(
+          find.text('Địa chỉ máy nhà đã đổi; đã cập nhật 1 show'),
+          findsNothing,
+        );
+        store.fail = false;
+        await state.refresh();
+        await tester.pump();
+        expect(store.writes, 2);
+        expect(store.durable, ['https://new.example/feed.xml']);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, createHttpClient: (_) => FixtureClient());
+    },
+  );
 
   testWidgets('a stalled feed reports failure and does not save a URL', (
     tester,

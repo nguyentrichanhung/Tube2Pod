@@ -79,6 +79,7 @@ class _HomeState extends State<Home> {
   List<Map<String, dynamic>> subscriptions = [];
   List<Map<String, dynamic>> subscriptionEpisodes = [];
   int subscriptionVersion = 0;
+  int pendingRewriteCount = 0;
   List<Map<String, dynamic>> get visibleSubscriptions => subscriptions
       .where(
         (subscription) => !shows.any(
@@ -148,7 +149,8 @@ class _HomeState extends State<Home> {
         connection.previousOrigins,
         connection.publicOrigin,
       );
-      if (rewritten.changed > 0) {
+      if (rewritten.changed > 0) pendingRewriteCount = rewritten.changed;
+      if (pendingRewriteCount > 0) {
         try {
           if (!await prefs.setStringList(
             'subscribed_feed_urls',
@@ -157,9 +159,9 @@ class _HomeState extends State<Home> {
             throw StateError('Không lưu được địa chỉ feed mới');
           }
           subscriptionVersion++;
-          message(
-            'Địa chỉ máy nhà đã đổi; đã cập nhật ${rewritten.changed} show',
-          );
+          final changed = pendingRewriteCount;
+          pendingRewriteCount = 0;
+          message('Địa chỉ máy nhà đã đổi; đã cập nhật $changed show');
           unawaited(
             loadSubscriptions().catchError((Object error) {
               message(error);
@@ -262,6 +264,10 @@ class _HomeState extends State<Home> {
           subscriptionEpisodes = all;
         } else {
           final current = prefs.getStringList('subscribed_feed_urls') ?? [];
+          subscriptions.removeWhere((show) => !current.contains(show['id']));
+          subscriptionEpisodes.removeWhere(
+            (episode) => !current.contains(episode['show_id']),
+          );
           for (final show in found) {
             if (current.contains(show['id']) &&
                 !subscriptions.any((s) => s['id'] == show['id'])) {
