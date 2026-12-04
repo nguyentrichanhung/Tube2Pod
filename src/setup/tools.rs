@@ -185,12 +185,8 @@ async fn install_assets(
             ));
             let result = async {
                 if cached != Some((&item.url, &item.sha256)) {
-                    let mut response = client
-                        .get(&item.url)
-                        .send()
+                    let mut response = download(&client, &item.url)
                         .await
-                        .context("download tool")?
-                        .error_for_status()
                         .context("download tool")?;
                     let mut file = tokio::fs::File::create(&temporary)
                         .await
@@ -232,6 +228,35 @@ async fn install_assets(
     .await;
     let _ = tokio::fs::remove_file(&temporary).await;
     result
+}
+
+/// GETs `url`, retrying rate limits and transient server errors (mirrors answer 429 under load).
+async fn download(client: &reqwest::Client, url: &str) -> anyhow::Result<reqwest::Response> {
+    use reqwest::StatusCode;
+    const BACKOFF: [u64; 3] = [10, 30, 60];
+    for attempt in 0.. {
+        let response = client.get(url).send().await?;
+        let status = response.status();
+        let transient = matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+        );
+        if !transient || attempt == BACKOFF.len() {
+            return Ok(response.error_for_status()?);
+        }
+        let wait = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+            .unwrap_or(BACKOFF[attempt])
+            .min(120);
+        tracing::warn!(%url, %status, wait, "tool download busy, retrying");
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+    unreachable!()
 }
 
 fn extract(source: &Path, destination: &Path, asset: &Asset) -> anyhow::Result<()> {
@@ -403,6 +428,42 @@ mod tests {
         install_assets(dir.path(), &retry, |_| {}).await.unwrap();
         server.abort();
         install_assets(dir.path(), &retry, |_| {}).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_retries_rate_limits_then_gives_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for n in 0.. {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let read = stream.read(&mut buf).await.unwrap();
+                let ok = String::from_utf8_lossy(&buf[..read]).starts_with("GET /ok ") && n >= 2;
+                let head = if ok {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                } else {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                stream.write_all(head.as_bytes()).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::new();
+        // Two 429s, then success.
+        let body = download(&client, &format!("http://{addr}/ok"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "ok");
+        // A mirror that never recovers fails after the retries.
+        let error = download(&client, &format!("http://{addr}/never"))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("429"), "{error:#}");
+        server.abort();
     }
 
     #[cfg(unix)]
