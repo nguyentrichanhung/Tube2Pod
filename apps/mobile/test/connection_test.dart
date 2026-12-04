@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:mobile/features/connection/connection_controller.dart';
 import 'package:mobile/platform/home_transport.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class MemoryStorage extends FlutterSecureStorage {
   String? saved;
@@ -38,6 +39,8 @@ class FakeTransport extends HomeTransport {
   String returnedId = 'home';
   bool mismatch = false;
   String? adminUri;
+  String? publicOrigin;
+  List<String> previousOrigins = [];
   bool lanUnavailable = false;
   bool remoteMismatch = false;
   final paths = <String>[];
@@ -59,13 +62,39 @@ class FakeTransport extends HomeTransport {
         : {
             'server_id': returnedId,
             'admin_uri': adminUri,
-            'public_origin': null,
+            'public_origin': publicOrigin,
+            'previous_public_origins': previousOrigins,
           };
     return HomeResponse(200, Uint8List.fromList(utf8.encode(jsonEncode(body))));
   }
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+  test('reads and stores home origins on connection', () async {
+    final transport = FakeTransport()
+      ..publicOrigin = 'https://9.9.9.9'
+      ..previousOrigins = ['https://1.1.1.1'];
+    final controller = ConnectionController(
+      transport: transport,
+      storage: MemoryStorage(),
+    );
+    await controller.pair(
+      PairEnvelopeV1(
+        'home',
+        Uri.parse('https://192.168.1.5:1234'),
+        'AQ',
+        'ticket',
+      ),
+    );
+    expect(controller.previousOrigins, ['https://1.1.1.1']);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getStringList('home_feed_origins'), [
+      'https://9.9.9.9',
+      'https://1.1.1.1',
+    ]);
+  });
   test(
     'saves a verified remote address and uses it only when LAN is unavailable',
     () async {

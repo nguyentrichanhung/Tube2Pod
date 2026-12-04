@@ -10,6 +10,7 @@ import '../features/connection/connection_controller.dart';
 import '../platform/home_transport.dart';
 import '../features/admin/admin_screen.dart';
 import '../features/listen/listen_screen.dart';
+import '../features/listen/feed_origins.dart';
 import '../features/listen/public_feed.dart';
 import '../features/shows/shows_screen.dart';
 import '../features/connection/connection_screen.dart';
@@ -141,6 +142,20 @@ class _HomeState extends State<Home> {
       return;
     }
     try {
+      final prefs = await SharedPreferences.getInstance();
+      final rewritten = rewriteFeedOrigins(
+        prefs.getStringList('subscribed_feed_urls') ?? [],
+        connection.previousOrigins,
+        connection.publicOrigin,
+      );
+      if (rewritten.changed > 0) {
+        await prefs.setStringList('subscribed_feed_urls', rewritten.urls);
+        subscriptionVersion++;
+        await loadSubscriptions();
+        message(
+          'Địa chỉ máy nhà đã đổi; đã cập nhật ${rewritten.changed} show',
+        );
+      }
       final result = await connection.request('/v1/shows') as List;
       final all = <Map<String, dynamic>>[];
       for (final show in result) {
@@ -171,7 +186,6 @@ class _HomeState extends State<Home> {
             },
           )
           .toList();
-      final prefs = await SharedPreferences.getInstance();
       await prefs.setString('public_shows', jsonEncode(publicShows));
       if (mounted) {
         setState(() {
@@ -206,6 +220,7 @@ class _HomeState extends State<Home> {
     final version = subscriptionVersion;
     final prefs = await SharedPreferences.getInstance();
     final urls = prefs.getStringList('subscribed_feed_urls') ?? [];
+    final homeOrigins = prefs.getStringList('home_feed_origins') ?? [];
     final found = <Map<String, dynamic>>[];
     final all = <Map<String, dynamic>>[];
     for (final url in urls) {
@@ -218,7 +233,11 @@ class _HomeState extends State<Home> {
       try {
         all.addAll(await readFeed(url, show));
       } catch (_) {
-        show['title'] = 'Không tải được feed';
+        final uri = Uri.tryParse(url);
+        show['title'] =
+            uri != null && uri.hasAuthority && homeOrigins.contains(uri.origin)
+            ? 'Không tải được feed — kết nối lại với máy nhà để lấy địa chỉ mới'
+            : 'Không tải được feed';
       }
       found.add(show);
     }
