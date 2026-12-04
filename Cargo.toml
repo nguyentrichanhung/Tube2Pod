@@ -22,7 +22,7 @@ if-addrs = "0.15"
 igd-next = { version = "0.17", default-features = false, features = ["aio_tokio"] }
 mdns-sd = "0.22.0"
 mime_guess = "2"
-quick-xml = "0.37"
+quick-xml = { version = "0.37", features = ["serialize"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
