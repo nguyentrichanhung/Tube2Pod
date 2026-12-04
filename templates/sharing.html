@@ -54,6 +54,7 @@
   </section>
   {% endif %}
   {% else %}
+  {% if cleanup_failed %}<p role="alert">{{ mapping }}</p>{% endif %}
   <form method="post" action="/settings/sharing/enable" class="card settings-section">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <div class="stack">

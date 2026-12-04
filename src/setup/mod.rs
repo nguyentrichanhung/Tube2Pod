@@ -252,7 +252,11 @@ async fn stop_child(i: &mut Inner) -> anyhow::Result<()> {
     if let Some(mut child) = i.child.take() {
         // Close the child's control pipe, so it can stop its workers on every platform.
         drop(child.stdin.take());
-        match tokio::time::timeout(Duration::from_secs(12), child.wait()).await {
+        // Include HTTP drain, sharing cleanup, and time for the remaining workers and DB.
+        let wait = crate::HTTP_DRAIN
+            + crate::services::sharing::runtime::SHUTDOWN_BUDGET
+            + Duration::from_secs(3);
+        match tokio::time::timeout(wait, child.wait()).await {
             Ok(Ok(status)) if status.success() => {}
             Ok(_) => anyhow::bail!("Tube2Pod không dừng được an toàn."),
             Err(_) => {
@@ -262,6 +266,14 @@ async fn stop_child(i: &mut Inner) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+async fn stop_before_uninstall(
+    inner: &Mutex<Inner>,
+    helper: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    stop_child(&mut *inner.lock().await).await?;
+    helper.await
 }
 
 async fn uninstall(State(app): State<App>, h: HeaderMap) -> StatusCode {
@@ -287,14 +299,13 @@ async fn uninstall(State(app): State<App>, h: HeaderMap) -> StatusCode {
     tokio::spawn(async move {
         // Let the owner server deliver its final page before stopping it.
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let result: anyhow::Result<()> = async {
-            stop_child(&mut *app.inner.lock().await).await?;
-            let data = app.cfg.data_dir;
-            let file = app.file;
+        let data = app.cfg.data_dir;
+        let file = app.file;
+        let result = stop_before_uninstall(&app.inner, async move {
             tokio::task::spawn_blocking(move || spawn_helper(&data, &exe, file.as_deref(), false))
                 .await
                 .context("Không chạy được chương trình gỡ Tube2Pod.")?
-        }
+        })
         .await;
         if let Err(error) = result {
             tracing::error!(error = %error, "could not start uninstall");
@@ -471,6 +482,69 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn i4_launcher_waits_for_sharing_release_before_uninstall_helper() {
+        const CHILD: &str = "TUBE2POD_TEST_STALLED_SHARING_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            crate::services::sharing::runtime::tests::run_stalled_sharing_child(
+                PathBuf::from(dir).as_path(),
+            )
+            .await;
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "setup::tests::i4_launcher_waits_for_sharing_release_before_uninstall_helper",
+            ])
+            .env(CHILD, path)
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let marker = |name| async move {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while !path.join(name).exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        marker("router-pending").await;
+        let inner = Mutex::new(Inner {
+            status: "running".into(),
+            detail: String::new(),
+            child: Some(child),
+            owner: None,
+        });
+        let stop = stop_before_uninstall(&inner, async {
+            // Substitute a marker for the uninstall helper, which must not run before cleanup.
+            assert!(path.join("router-released").exists());
+            std::fs::write(path.join("helper"), "")?;
+            anyhow::Ok(())
+        });
+        tokio::pin!(stop);
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        marker("pipe-closed").await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(13)).await;
+        assert!(
+            futures_util::poll!(&mut stop).is_pending(),
+            "launcher killed the child before its cleanup budget"
+        );
+        assert!(!path.join("helper").exists());
+        tokio::time::resume();
+        std::fs::write(path.join("proceed"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(8), stop)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(path.join("helper").exists());
+    }
 
     #[tokio::test]
     async fn launcher_uninstall_requires_token() {

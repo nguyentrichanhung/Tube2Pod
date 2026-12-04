@@ -27,7 +27,10 @@ use state::AppState;
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Notify;
+
+pub(crate) const HTTP_DRAIN: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -108,10 +111,7 @@ async fn main() -> anyhow::Result<()> {
     let cleanup = cleanup::spawn(pool.clone(), cfg.clone());
 
     let identity = device::identity::Identity::load(&cfg.data_dir).await?;
-    let lan_addr: SocketAddr = get("BIND_LAN")
-        .unwrap_or_else(|| "0.0.0.0:8403".into())
-        .parse()
-        .context("invalid BIND_LAN")?;
+    let lan_addr = cfg.bind_lan;
     let _mdns = match device::lan::advertise(&identity.server_id, lan_addr.port()) {
         Ok(daemon) => Some(daemon),
         Err(error) => {
@@ -157,7 +157,7 @@ async fn main() -> anyhow::Result<()> {
     let owner_addr = owner_listener.local_addr()?;
     let owner_origin = url::Url::parse(&format!("http://localhost:{}", owner_addr.port()))?;
     let http = axum_server::Control::new();
-    tokio::spawn(shutdown_http(http.clone()));
+    tokio::spawn(shutdown_http(http.clone(), state.sharing.clone()));
     let handle = || axum_server::Handle::with_control(http.clone());
     println!("Owner: {owner_origin}");
     tracing::info!(%admin_addr, %public_addr, %owner_addr, "tube2pod listening");
@@ -215,14 +215,14 @@ fn parse_loopback_bind(name: &str, value: &str) -> anyhow::Result<SocketAddr> {
     Ok(addr)
 }
 
-async fn shutdown_http(http: axum_server::Control) {
+async fn shutdown_http(http: axum_server::Control, sharing: Arc<services::sharing::Runtime>) {
     let desktop = env::var_os("TUBE2POD_DESKTOP_SESSION").is_some();
     tokio::select! {
         _ = shutdown_signal() => {},
         _ = desktop_pipe_closed(), if desktop => {},
     }
-    // Leave time for workers and SQLite to close before the launcher gives up.
-    http.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
+    sharing.begin_shutdown();
+    http.graceful_shutdown(Some(HTTP_DRAIN));
 }
 
 async fn desktop_pipe_closed() {

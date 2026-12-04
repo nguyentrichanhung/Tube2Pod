@@ -10,6 +10,8 @@ Nếu router không hỗ trợ UPnP hoặc không tự mở được cổng, chu
 
 Bật feed và kiểm tra feed, ảnh bìa, phát và tua MP3 từ 4G/5G hoặc mạng ngoài nhà. Wi-Fi nhà có thể không mở được link công khai nếu router thiếu NAT loopback; localhost không chứng minh truy cập Internet. CGNAT hoặc hai lớp NAT có thể ngăn kết nối vào; hỏi nhà mạng về IPv4 công khai. Cảnh báo IP lệch có thể do VPN và không tự nó chặn xin chứng chỉ.
 
+Tube2Pod chỉ gọi dịch vụ `PUBLIC_IP_URL` khi bật, kiểm tra lại, hoặc khi kiểm tra tự động mà router không trả về IPv4 WAN công khai dùng được (ví dụ mạng có hai lớp NAT). Khi router trả về IPv4 WAN công khai, kiểm tra tự động không gọi dịch vụ này.
+
 Khi IP đổi, link cũ không còn dùng được: gửi link mới cho người nghe. App mobile tự cập nhật các feed của máy nhà khi kết nối lại. Khi nâng cấp từ chia sẻ bằng tên miền cũ, chia sẻ tích hợp sẽ tắt; hãy bấm **Bật chia sẻ** lại và gửi link mới cho người nghe. Link Duck DNS cũ sẽ không còn dùng được và bạn có thể xoá tên miền phụ cũ. Sao lưu toàn bộ thư mục dữ liệu chứa khoá chứng chỉ, nên giữ bản sao riêng tư; sao lưu SQLite không chứa các khoá này.
 
 **Tắt chia sẻ** đóng listener và gỡ mapping tự động, giữ chứng chỉ. **Xoá thông tin chia sẻ** còn xoá chứng chỉ và khoá tài khoản. Quy tắc chuyển tiếp tạo tay phải tự gỡ. Nếu `PUBLIC_BASE_URL` được đặt, nó ưu tiên hơn chia sẻ tích hợp và relay; bỏ cấu hình rồi khởi động lại để dùng chia sẻ tích hợp.
