@@ -14,6 +14,20 @@ test('drops duplicates created by the rewrite', () {
   expect(r.urls, ['https://9.9.9.9/feed/a.xml']);
   expect(r.changed, 1);
 });
+test('drops default-port rewrite collisions in either order', () {
+  const followed = 'https://9.9.9.9:443/feed/a.xml';
+  const old = 'https://1.1.1.1/feed/a.xml';
+  const destination = 'https://9.9.9.9/feed/a.xml';
+  const other = ['https://other.example:443/f', 'https://other.example/f'];
+  for (final (input, first) in [
+    ([followed, old], followed),
+    ([old, followed], destination),
+  ]) {
+    final r = rewriteFeedOrigins([...input, ...other], ['https://1.1.1.1'], 'https://9.9.9.9');
+    expect(r.urls, [first, ...other]);
+    expect(r.changed, 1);
+  }
+});
 test('does nothing without a current origin', () {
   final r = rewriteFeedOrigins(['https://1.1.1.1/f'], ['https://1.1.1.1'], null);
   expect(r.urls, ['https://1.1.1.1/f']);

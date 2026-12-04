@@ -41,6 +41,7 @@ use url::Url;
 pub use super::tls::retry_delay;
 
 const ENABLED: &str = "sharing_enabled";
+const IP_ACME_CACHE: &str = "sharing/ip-acme";
 const LEGACY_SUBDOMAIN: &str = "sharing_subdomain";
 const LEGACY_CLEANUP_PENDING: &str = "sharing_legacy_cleanup_pending";
 const PUBLIC_IP: &str = "sharing_public_ip";
@@ -111,6 +112,11 @@ struct Metadata {
 }
 
 impl Metadata {
+    fn public_origin(&self) -> Option<Url> {
+        let ip = self.status.address.filter(|_| self.status.enabled)?;
+        Url::parse(&format!("https://{ip}")).ok()
+    }
+
     fn manual_cooldown(&self) -> Duration {
         // Use the verification timestamp only as a fallback for older settings.
         let issued_at = self.issued_at.max(self.verified_at);
@@ -211,9 +217,12 @@ struct Https {
 
 impl Runtime {
     pub fn public_origin(&self) -> Option<Url> {
+        self.meta.read().unwrap().public_origin()
+    }
+
+    pub(crate) fn public_origin_with_history(&self) -> Option<(Url, Vec<String>)> {
         let meta = self.meta.read().unwrap();
-        let ip = meta.status.address.filter(|_| meta.status.enabled)?;
-        Url::parse(&format!("https://{ip}")).ok()
+        Some((meta.public_origin()?, meta.previous_origins.clone()))
     }
 
     pub fn previous_origins(&self) -> Vec<String> {
@@ -292,10 +301,10 @@ impl Runtime {
                 .await?;
         if let Some(subdomain) = subdomain {
             let from = format!("https://{subdomain}.duckdns.org");
-            let mut previous = read_metadata(&mut *tx).await?.previous_origins;
-            previous.retain(|origin| origin != &from);
-            previous.insert(0, from.clone());
-            previous.truncate(MAX_PREVIOUS);
+            let previous = distinct_origins(
+                std::iter::once(from.clone())
+                    .chain(read_metadata(&mut *tx).await?.previous_origins),
+            );
             let change = AddressChange {
                 from,
                 to: None,
@@ -654,7 +663,7 @@ impl Runtime {
         let recheck = Arc::new(tls::Recheck::new(start_after.max(now + cooldown)));
         let server = tls::serve_https_listener(
             ip,
-            state.cfg.data_dir.join("sharing/acme"),
+            state.cfg.data_dir.join(IP_ACME_CACHE),
             state.cfg.acme_directory.clone(),
             tls::Listener {
                 socket: listener,
@@ -1085,9 +1094,7 @@ async fn save_address(
     let mut tx = pool.begin().await?;
     settings::set_many_in_tx(&mut tx, &[(PUBLIC_IP, &ip.to_string())]).await?;
     if let Some(old) = old {
-        let previous: Vec<_> = std::iter::once(old)
-            .chain(previous.iter().take(MAX_PREVIOUS - 1).cloned())
-            .collect();
+        let previous = distinct_origins(std::iter::once(old).chain(previous.iter().cloned()));
         settings::set_many_in_tx(
             &mut tx,
             &[(
@@ -1119,6 +1126,19 @@ async fn save_address(
     tx.commit().await?;
     metadata.status.network = status.network.clone();
     Ok(metadata)
+}
+
+fn distinct_origins(origins: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut distinct = Vec::new();
+    for origin in origins {
+        if !distinct.contains(&origin) {
+            distinct.push(origin);
+            if distinct.len() == MAX_PREVIOUS {
+                break;
+            }
+        }
+    }
+    distinct
 }
 
 async fn read_metadata<'e>(db: impl Executor<'e, Database = Sqlite>) -> AppResult<Metadata> {
@@ -1156,7 +1176,8 @@ async fn read_metadata<'e>(db: impl Executor<'e, Database = Sqlite>) -> AppResul
             ..Status::default()
         },
         previous_origins: value(PREVIOUS_ORIGINS)
-            .and_then(|v| serde_json::from_str(v).ok())
+            .and_then(|v| serde_json::from_str::<Vec<String>>(v).ok())
+            .map(distinct_origins)
             .unwrap_or_default(),
         verified_at,
         issued_at: read(ISSUED),
@@ -1647,7 +1668,7 @@ pub(crate) mod tests {
         let (release, resume) = tokio::sync::oneshot::channel();
         let (entered, waiting) = tokio::sync::oneshot::channel();
         seed(state, &[(VERIFIED, "123"), (FAILURES, "2")]).await;
-        let cache = state.cfg.data_dir.join("sharing/acme");
+        let cache = state.cfg.data_dir.join(IP_ACME_CACHE);
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -1751,7 +1772,7 @@ pub(crate) mod tests {
                     .as_deref(),
                 Some("1.1.1.1")
             );
-            assert!(dir.path().join("sharing/acme/cached_cert").is_file());
+            assert!(dir.path().join(IP_ACME_CACHE).join("cached_cert").is_file());
         }
     }
 
@@ -2083,7 +2104,7 @@ pub(crate) mod tests {
         let ip = "127.0.0.1";
         settings::set(&state.pool, PUBLIC_IP, ip).await.unwrap();
         let pem = tls::tests::seed_cached_cert(
-            &dir.path().join("sharing/acme"),
+            &dir.path().join(IP_ACME_CACHE),
             &state.cfg.acme_directory,
             ip,
         )
@@ -2158,7 +2179,7 @@ pub(crate) mod tests {
         let (state, ca) = fixture_with_ca(dir.path()).await;
         seed(&state, &[(VERIFIED, "123")]).await;
         tls::tests::seed_cached_cert(
-            &dir.path().join("sharing/acme"),
+            &dir.path().join(IP_ACME_CACHE),
             &state.cfg.acme_directory,
             "1.1.1.1",
         )
@@ -2213,7 +2234,7 @@ pub(crate) mod tests {
         let (state, ca) = ca_setup(dir.path(), network.clone()).await;
         seed(&state, &[(VERIFIED, "123")]).await;
         tls::tests::seed_cached_cert(
-            &dir.path().join("sharing/acme"),
+            &dir.path().join(IP_ACME_CACHE),
             &state.cfg.acme_directory,
             "1.1.1.1",
         )
@@ -2252,7 +2273,7 @@ pub(crate) mod tests {
         seed(&state, &[]).await;
         let not_after = now_ts() + 86_400 * 30;
         tls::tests::seed_cached_cert(
-            &dir.path().join("sharing/acme"),
+            &dir.path().join(IP_ACME_CACHE),
             &state.cfg.acme_directory,
             "1.1.1.1",
         )
@@ -2796,6 +2817,34 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn previous_origins_keep_distinct_newest_entries_when_ips_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::test_pool().await;
+        seed_legacy(&pool, dir.path()).await;
+        Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
+        let mut metadata = read_metadata(&pool).await.unwrap();
+        for ip in [FIRST, SECOND].into_iter().cycle().take(15) {
+            metadata = save_address(&pool, &metadata.status, &metadata.previous_origins, ip)
+                .await
+                .unwrap();
+        }
+        let expected = [
+            "https://9.9.9.9",
+            "https://1.1.1.1",
+            "https://mypod.duckdns.org",
+        ];
+        assert_eq!(metadata.previous_origins, expected);
+        let saved: Vec<String> = serde_json::from_str(
+            &settings::get(&pool, PREVIOUS_ORIGINS)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved, expected);
+    }
+
+    #[tokio::test]
     async fn previous_origins_keep_ten_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path(), "127.0.0.1:0", None).await;
@@ -3241,6 +3290,10 @@ pub(crate) mod tests {
         std::fs::create_dir_all(cache.join("x")).unwrap();
         std::fs::write(&token, "test token").unwrap();
         std::fs::write(&unrelated, "keep me").unwrap();
+        let ip_cache = dir.path().join(IP_ACME_CACHE);
+        std::fs::create_dir_all(&ip_cache).unwrap();
+        let credentials = ip_cache.join("ip-account");
+        std::fs::write(&credentials, "existing IP account").unwrap();
 
         Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
         assert_eq!(
@@ -3267,6 +3320,10 @@ pub(crate) mod tests {
         assert_eq!(change.to, None);
         assert!(change.at > 0);
         assert!(!token.exists());
+        assert_eq!(
+            std::fs::read_to_string(&credentials).as_deref().ok(),
+            Some("existing IP account")
+        );
         assert!(!cache.exists());
         assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep me");
 
@@ -3285,7 +3342,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let cache = dir.path().join("sharing/acme");
+        let cache = dir.path().join(IP_ACME_CACHE);
         std::fs::create_dir_all(&cache).unwrap();
         let cert = cache.join("ip-cert");
         std::fs::write(&cert, "existing certificate").unwrap();
@@ -3364,6 +3421,10 @@ pub(crate) mod tests {
         let sharing = dir.path().join("sharing");
         let token = sharing.join("duckdns-token");
         let cache = sharing.join("acme");
+        let ip_cache = dir.path().join(IP_ACME_CACHE);
+        std::fs::create_dir_all(&ip_cache).unwrap();
+        let credentials = ip_cache.join("ip-account");
+        std::fs::write(&credentials, "existing IP account").unwrap();
         // A directory at the token path makes removal fail even with elevated permissions.
         std::fs::remove_file(&token).unwrap();
         std::fs::create_dir(&token).unwrap();
@@ -3394,11 +3455,15 @@ pub(crate) mod tests {
         assert!(!cache.exists());
         assert_eq!(notice_and_history().await, migrated);
 
-        std::fs::create_dir_all(&cache).unwrap();
-        let fresh = cache.join("new-ip-cert");
-        std::fs::write(&fresh, "keep me").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&credentials).as_deref().ok(),
+            Some("existing IP account")
+        );
         Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
-        assert!(fresh.is_file(), "retry deleted a new IP cache");
+        assert!(
+            credentials.is_file(),
+            "migration replay deleted IP credentials"
+        );
     }
 
     #[tokio::test]
@@ -3463,7 +3528,7 @@ pub(crate) mod tests {
         );
         state.sharing.shutdown().await;
 
-        let kept = sharing.join("acme/new-ip-cache");
+        let kept = dir.path().join(IP_ACME_CACHE).join("new-ip-cache");
         std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
         std::fs::write(&kept, "keep me").unwrap();
         let before = saved_settings(pool).await;

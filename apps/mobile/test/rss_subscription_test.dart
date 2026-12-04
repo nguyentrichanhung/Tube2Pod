@@ -115,6 +115,100 @@ class DelayedRewriteStore extends InMemorySharedPreferencesStore {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  for (final (kind, origin, expectedTitle) in [
+    (
+      'home',
+      'https://mypod.duckdns.org',
+      'Không tải được feed — kết nối lại với máy nhà để lấy địa chỉ mới',
+    ),
+    ('other', 'https://other.example', 'Không tải được feed'),
+  ]) {
+    testWidgets('shows the $kind failed-feed title', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'subscribed_feed_urls': ['$origin/feed.xml'],
+        'home_feed_origins': ['https://mypod.duckdns.org'],
+      });
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
+            (_) async => null,
+          );
+      await HttpOverrides.runZoned(() async {
+        await tester.pumpWidget(const Tube2PodApp());
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Show').first);
+        await tester.pumpAndSettle();
+        expect(find.text(expectedTitle), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, createHttpClient: (_) => FixtureClient());
+    });
+  }
+  testWidgets('keeps the legacy subscription on relay, then rewrites to IP', (
+    tester,
+  ) async {
+    const legacy = 'https://mypod.duckdns.org';
+    const relay = 'https://relay.example';
+    const ip = 'https://1.1.1.1';
+    const path = '/feed/show.xml?x=1';
+    SharedPreferences.setMockInitialValues({
+      'subscribed_feed_urls': ['$legacy$path'],
+    });
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
+      (_) async => null,
+    );
+    var publicOrigin = relay;
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('tube2pod/home_transport'),
+      (call) async {
+        if (call.method != 'request') return null;
+        final uri = Uri.parse(call.arguments['uri'] as String);
+        final payload = switch (uri.path) {
+          '/v1/pair' => {'server_id': 'home', 'credential': 'secret'},
+          '/v1/connection' => {
+            'server_id': 'home',
+            'public_origin': publicOrigin,
+            'previous_public_origins': publicOrigin == ip ? [legacy] : [],
+          },
+          '/v1/shows' => [],
+          _ => throw StateError('Unexpected request: $uri'),
+        };
+        return {
+          'status': 200,
+          'body': Uint8List.fromList(utf8.encode(jsonEncode(payload))),
+        };
+      },
+    );
+    await HttpOverrides.runZoned(() async {
+      await tester.pumpWidget(const Tube2PodApp());
+      await tester.pumpAndSettle();
+      final dynamic state = tester.state(find.byType(Home));
+      final connection = state.connection as ConnectionController;
+      final envelope = PairEnvelopeV1(
+        'home',
+        Uri.parse('https://home'),
+        'AQ',
+        'ticket',
+      );
+      final prefs = await SharedPreferences.getInstance();
+      Future<void> connectAndRefresh() async {
+        // Pair runs the same /v1/connection check as reconnect, without mDNS.
+        await connection.pair(envelope);
+        await (state.refresh() as Future<void>);
+        await tester.pumpAndSettle();
+      }
+
+      await connectAndRefresh();
+      expect(prefs.getStringList('subscribed_feed_urls'), ['$legacy$path']);
+      publicOrigin = ip;
+      await connectAndRefresh();
+      expect(prefs.getStringList('subscribed_feed_urls'), ['$ip$path']);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, createHttpClient: (_) => FixtureClient());
+  });
+
   testWidgets(
     'unpaired user adds HTTPS RSS, plays enclosure and restores subscription',
     (tester) async {
