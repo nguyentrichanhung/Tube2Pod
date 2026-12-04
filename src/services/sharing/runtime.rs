@@ -2926,7 +2926,8 @@ pub(crate) mod tests {
     }
 
     async fn wait_for_address(state: &AppState, ip: Ipv4Addr) {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        // Generous ceiling: slow CI runners (macOS Intel) took over 3 s to readdress.
+        tokio::time::timeout(Duration::from_secs(30), async {
             while state.sharing.status().address != Some(ip) {
                 tokio::task::yield_now().await;
             }
