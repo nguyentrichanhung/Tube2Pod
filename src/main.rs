@@ -161,6 +161,11 @@ async fn main() -> anyhow::Result<()> {
     let handle = || axum_server::Handle::with_control(http.clone());
     println!("Owner: {owner_origin}");
     tracing::info!(%admin_addr, %public_addr, %owner_addr, "tube2pod listening");
+    if let Err(error) =
+        services::sharing::Runtime::migrate_legacy(&state.pool, &state.cfg.data_dir).await
+    {
+        tracing::warn!(%error, "Không nâng cấp được cấu hình chia sẻ Duck DNS.");
+    }
     if let Err(error) = state.sharing.start_if_enabled(state.clone()).await {
         tracing::warn!(%error, "Không khởi động được chia sẻ ra Internet.");
     }

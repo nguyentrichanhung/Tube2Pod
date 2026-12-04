@@ -38,6 +38,7 @@ use url::Url;
 pub use super::tls::retry_delay;
 
 const ENABLED: &str = "sharing_enabled";
+const LEGACY_SUBDOMAIN: &str = "sharing_subdomain";
 const PUBLIC_IP: &str = "sharing_public_ip";
 const PREVIOUS_ORIGINS: &str = "sharing_previous_origins";
 const ADDRESS_CHANGE: &str = "sharing_address_change";
@@ -240,6 +241,61 @@ impl Runtime {
         tokio::spawn(run(self.clone(), workers)).await
     }
 
+    pub async fn migrate_legacy(pool: &SqlitePool, data_dir: &Path) -> AppResult<()> {
+        let mut tx = pool.begin().await?;
+        let subdomain: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = ?1")
+                .bind(LEGACY_SUBDOMAIN)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(subdomain) = subdomain else {
+            return Ok(());
+        };
+
+        let from = format!("https://{subdomain}.duckdns.org");
+        let mut previous = read_metadata(&mut *tx).await?.previous_origins;
+        previous.retain(|origin| origin != &from);
+        previous.insert(0, from.clone());
+        previous.truncate(MAX_PREVIOUS);
+        let change = AddressChange {
+            from,
+            to: None,
+            at: now_ts(),
+        };
+        settings::set_many_in_tx(
+            &mut tx,
+            &[
+                (ENABLED, "0"),
+                (PREVIOUS_ORIGINS, &serde_json::to_string(&previous)?),
+                (ADDRESS_CHANGE, &serde_json::to_string(&change)?),
+            ],
+        )
+        .await?;
+        sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)")
+            .bind(LEGACY_SUBDOMAIN)
+            .bind(VERIFIED)
+            .bind(ISSUED)
+            .bind(EXPIRY)
+            .bind(FAILURES)
+            .bind(RETRY_AT)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let sharing = data_dir.join("sharing");
+        for result in [
+            tokio::fs::remove_file(sharing.join("duckdns-token")).await,
+            tokio::fs::remove_dir_all(sharing.join("acme")).await,
+        ] {
+            if let Err(error) = result {
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(error.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn start_if_enabled(self: &Arc<Self>, state: AppState) -> AppResult<()> {
         self.transition(|runtime, mut workers| async move {
             runtime
@@ -263,7 +319,7 @@ impl Runtime {
         if !metadata.status.enabled
             || state.cfg.public_base_url.is_some()
             // Do not resume a Duck DNS installation before migration/consent.
-            || settings::get(&state.pool, "sharing_subdomain").await?.is_some()
+            || settings::get(&state.pool, LEGACY_SUBDOMAIN).await?.is_some()
         {
             if !check_now {
                 metadata.status.enabled = false;
@@ -2703,6 +2759,159 @@ pub(crate) mod tests {
         );
         assert_eq!(state.sharing.previous_origins(), [legacy]);
         state.sharing.shutdown().await;
+    }
+
+    async fn saved_settings(pool: &SqlitePool) -> Vec<(String, String, i64)> {
+        sqlx::query_as("SELECT key, value, updated_at FROM settings ORDER BY key")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn legacy_duckdns_settings_migrate_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::test_pool().await;
+        settings::set_many(
+            &pool,
+            &[
+                (ENABLED, "1"),
+                ("sharing_subdomain", "mypod"),
+                (VERIFIED, "123"),
+                (FAILURES, "3"),
+                (ISSUED, "123"),
+                (EXPIRY, "321"),
+                (RETRY_AT, "456"),
+            ],
+        )
+        .await
+        .unwrap();
+        let token = dir.path().join("sharing/duckdns-token");
+        let cache = dir.path().join("sharing/acme");
+        let unrelated = dir.path().join("sharing/keep");
+        std::fs::create_dir_all(cache.join("x")).unwrap();
+        std::fs::write(&token, "test token").unwrap();
+        std::fs::write(&unrelated, "keep me").unwrap();
+
+        Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
+        assert_eq!(
+            settings::get(&pool, ENABLED).await.unwrap().as_deref(),
+            Some("0")
+        );
+        for key in [
+            "sharing_subdomain",
+            VERIFIED,
+            ISSUED,
+            EXPIRY,
+            FAILURES,
+            RETRY_AT,
+        ] {
+            assert!(
+                settings::get(&pool, key).await.unwrap().is_none(),
+                "{key} survived migration"
+            );
+        }
+        let metadata = read_metadata(&pool).await.unwrap();
+        assert_eq!(metadata.previous_origins, ["https://mypod.duckdns.org"]);
+        let change = metadata.status.change.unwrap();
+        assert_eq!(change.from, "https://mypod.duckdns.org");
+        assert_eq!(change.to, None);
+        assert!(change.at > 0);
+        assert!(!token.exists());
+        assert!(!cache.exists());
+        assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep me");
+
+        let migrated = saved_settings(&pool).await;
+        Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
+        assert_eq!(saved_settings(&pool).await, migrated);
+    }
+
+    #[tokio::test]
+    async fn migration_without_legacy_settings_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::test_pool().await;
+        settings::set_many(
+            &pool,
+            &[(ENABLED, "1"), (PUBLIC_IP, "1.1.1.1"), (VERIFIED, "123")],
+        )
+        .await
+        .unwrap();
+        let cache = dir.path().join("sharing/acme");
+        std::fs::create_dir_all(&cache).unwrap();
+        let cert = cache.join("ip-cert");
+        std::fs::write(&cert, "existing certificate").unwrap();
+        let before = saved_settings(&pool).await;
+
+        Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
+        assert_eq!(saved_settings(&pool).await, before);
+        assert_eq!(
+            std::fs::read_to_string(&cert).unwrap(),
+            "existing certificate"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_ip_after_migration_fills_the_pending_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = fake([FIRST]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        settings::set_many(
+            &state.pool,
+            &[(ENABLED, "1"), ("sharing_subdomain", "mypod")],
+        )
+        .await
+        .unwrap();
+        Runtime::migrate_legacy(&state.pool, dir.path())
+            .await
+            .unwrap();
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        assert!(!state.sharing.status().enabled);
+        assert!(network.echo_flags().is_empty());
+        let pending = state.sharing.status().change.unwrap();
+        assert_eq!(pending.to, None);
+
+        state.sharing.enable(state.clone()).await.unwrap();
+        assert_eq!(
+            state.sharing.status().change,
+            Some(AddressChange {
+                to: Some("https://1.1.1.1".into()),
+                ..pending
+            })
+        );
+        assert_eq!(
+            state.sharing.previous_origins(),
+            ["https://mypod.duckdns.org"]
+        );
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn migration_keeps_legacy_files_if_the_settings_transaction_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::test_pool().await;
+        settings::set_many(
+            &pool,
+            &[
+                (ENABLED, "1"),
+                ("sharing_subdomain", "mypod"),
+                (VERIFIED, "123"),
+            ],
+        )
+        .await
+        .unwrap();
+        let sharing = dir.path().join("sharing");
+        std::fs::create_dir_all(sharing.join("acme/x")).unwrap();
+        std::fs::write(sharing.join("duckdns-token"), "test token").unwrap();
+        sqlx::raw_sql("CREATE TRIGGER reject_address_change BEFORE INSERT ON settings
+            WHEN NEW.key = 'sharing_address_change' BEGIN SELECT RAISE(ABORT, 'reject migration'); END;")
+            .execute(&pool).await.unwrap();
+        let before = saved_settings(&pool).await;
+
+        let result = Runtime::migrate_legacy(&pool, dir.path()).await;
+        assert!(result.unwrap_err().to_string().contains("reject migration"));
+        assert_eq!(saved_settings(&pool).await, before);
+        assert!(sharing.join("duckdns-token").is_file());
+        assert!(sharing.join("acme/x").is_dir());
     }
 
     #[tokio::test]
