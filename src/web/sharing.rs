@@ -99,6 +99,7 @@ struct SharingTemplate {
     port_in_use: bool,
     network: String,
     mapping: String,
+    cleanup_failed: bool,
     nat: Option<String>,
     manual: bool,
     change: Option<ChangeNotice>,
@@ -144,6 +145,8 @@ fn mapping_message(mapping: &Mapping, port: u16) -> (String, bool) {
     let (message, manual) = match mapping {
         Mapping::ListenerUnavailable => ("Không thể chuyển tiếp tới cổng chia sẻ HTTPS đang dùng cấu hình này.".into(), false),
         Mapping::Unknown => ("Đang chờ kiểm tra router.".into(), false),
+        Mapping::Existing => ("Router đã có quy tắc cổng 443 trỏ tới cổng chia sẻ; Tube2Pod không thay đổi quy tắc đó.".into(), false),
+        Mapping::CleanupFailed => ("Không xác nhận được trạng thái hoặc việc dọn quy tắc cổng 443. Hãy kiểm tra các quy tắc chuyển tiếp trên router.".into(), false),
         Mapping::Mapped => ("Đã tự mở cổng 443 trên router.".into(), false),
         Mapping::Direct => (format!("Máy có IP công khai trực tiếp. Mở cổng 443 trên tường lửa của máy và chuyển về cổng {port}."), false),
         Mapping::NoGateway => ("Router không hỗ trợ hoặc đang tắt UPnP. Hãy mở cổng bằng tay theo hướng dẫn bên dưới.".into(), true),
@@ -216,6 +219,7 @@ fn render(state: &AppState, token: CsrfToken, notice: Option<String>) -> AppResu
             port_in_use: status.port_in_use,
             network,
             mapping,
+            cleanup_failed: status.network.mapping == Mapping::CleanupFailed,
             nat,
             manual,
             change: status.change.as_ref().map(change_notice),
@@ -527,6 +531,8 @@ mod tests {
         };
         let cases = [
             (Mapping::Mapped, NatState::Public, "Đã tự mở cổng 443 trên router.", false),
+            (Mapping::Existing, NatState::Public, "Router đã có quy tắc cổng 443 trỏ tới cổng chia sẻ; Tube2Pod không thay đổi quy tắc đó.", false),
+            (Mapping::CleanupFailed, NatState::Unknown, "Không xác nhận được trạng thái hoặc việc dọn quy tắc cổng 443. Hãy kiểm tra các quy tắc chuyển tiếp trên router.", false),
             (Mapping::Direct, NatState::Public, "Máy có IP công khai trực tiếp. Mở cổng 443 trên tường lửa của máy và chuyển về cổng 0.", false),
             (Mapping::NoGateway, NatState::Cgnat, "Router không hỗ trợ hoặc đang tắt UPnP. Hãy mở cổng bằng tay theo hướng dẫn bên dưới.", true),
             (Mapping::PermanentOnly, NatState::PrivateWan, "Router chỉ cho mở cổng vĩnh viễn nên Tube2Pod không tự mở. Hãy mở cổng bằng tay theo hướng dẫn bên dưới.", true),

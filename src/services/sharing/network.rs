@@ -12,7 +12,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::Instant};
 use url::Url;
 
 pub const LEASE_SECS: u32 = 3600;
@@ -30,6 +30,8 @@ pub enum Mapping {
     Conflict,
     Failed(String),
     ListenerUnavailable,
+    Existing,
+    CleanupFailed,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -51,14 +53,14 @@ pub trait Network: Send + Sync {
             Mapping::ListenerUnavailable
         }
     }
-    async fn release(&self);
+    async fn release(&self) -> bool;
 }
 
 pub struct Igd {
     echo_url: Url,
     local_port: u16,
     client: reqwest::Client,
-    attempt: Mutex<Option<MappingAttempt>>,
+    attempts: Mutex<Vec<MappingAttempt>>,
 }
 
 impl Igd {
@@ -70,7 +72,7 @@ impl Igd {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("HTTP client"),
-            attempt: Mutex::new(None),
+            attempts: Mutex::default(),
         }
     }
 
@@ -89,39 +91,79 @@ impl Igd {
 
     async fn map_port(
         &self,
-        attempt: &mut Option<MappingAttempt>,
+        attempts: &mut Vec<MappingAttempt>,
         gateway: Gateway<Tokio>,
         ip: Ipv4Addr,
     ) -> Mapping {
         let target = SocketAddr::new(ip.into(), self.local_port);
-        if let Some(previous) = attempt.as_ref() {
-            if previous.gateway != gateway || previous.target != target {
-                let removed = previous.remove_if_owned().await;
-                if previous.gateway == gateway {
-                    if let Err(error) = removed {
-                        return error;
-                    }
-                }
-                *attempt = None;
-            }
+        let cleaned = cleanup_attempts(attempts, Some((&gateway, target))).await;
+        if attempts.iter().any(|attempt| {
+            attempt.gateway == gateway
+                && (attempt.target != target || attempt.unexpected_lease.is_some())
+        }) {
+            return Mapping::CleanupFailed;
         }
+        let mapping = self.write_lease(attempts, gateway, target).await;
+        if cleaned {
+            mapping
+        } else {
+            Mapping::CleanupFailed
+        }
+    }
 
-        let refresh = match read_port(&gateway).await {
-            Ok(Some(entry)) if attempt.is_some() && owns_entry(&entry, target) => true,
-            Ok(Some(entry)) => {
-                *attempt = None;
-                return if entry.enabled && entry.target() == target {
-                    Mapping::Mapped
-                } else {
-                    Mapping::Conflict
-                };
-            }
-            Ok(None) => false,
+    async fn write_lease(
+        &self,
+        attempts: &mut Vec<MappingAttempt>,
+        gateway: Gateway<Tokio>,
+        target: SocketAddr,
+    ) -> Mapping {
+        let lookup_at = Instant::now();
+        let entry = match read_port(&gateway).await {
+            Ok(entry) => entry,
             Err(error) => return error,
         };
+        let previous = attempts
+            .iter()
+            .position(|attempt| attempt.gateway == gateway)
+            .map(|index| attempts.swap_remove(index));
+        let previous = match entry {
+            Some(entry) => match previous {
+                Some(mut attempt) if attempt.live() && owns_entry(&entry, target) => {
+                    attempt.expires_at =
+                        attempt.expires_at.min(lease_expiry(lookup_at, entry.lease));
+                    if !attempt.live() {
+                        return Mapping::Existing;
+                    }
+                    Some(attempt)
+                }
+                Some(attempt) if attempt.live() && entry.names_target(target) => {
+                    attempts.push(attempt);
+                    return Mapping::CleanupFailed;
+                }
+                _ if entry.enabled && entry.target() == target => return Mapping::Existing,
+                _ => return Mapping::Conflict,
+            },
+            None => None,
+        };
+        // igd-next only serializes advertised arguments. Omitting the lease may default to permanent.
+        if !gateway
+            .control_schema
+            .get("AddPortMapping")
+            .is_some_and(|args| args.iter().any(|arg| arg == "NewLeaseDuration"))
+        {
+            attempts.extend(previous);
+            return Mapping::PermanentOnly;
+        }
 
-        // The router can apply an add even if the response is lost or discovery is cancelled.
-        let gateway = &attempt.insert(MappingAttempt { gateway, target }).gateway;
+        let expires_at = lease_expiry(Instant::now(), LEASE_SECS);
+        // Record before sending: the router can apply the add even if the future is dropped.
+        // An uncertain renewal is not proof that the previous lease's expiry moved.
+        attempts.push(MappingAttempt {
+            gateway: gateway.clone(),
+            target,
+            expires_at: previous.as_ref().map_or(expires_at, |old| old.expires_at),
+            unexpected_lease: None,
+        });
         match gateway_request(gateway.add_port(
             PortMappingProtocol::TCP,
             EXTERNAL_PORT,
@@ -131,16 +173,51 @@ impl Igd {
         ))
         .await
         {
-            Ok(Ok(())) => Mapping::Mapped,
+            Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 let uncertain = matches!(error, AddPortError::RequestError(ref cause)
                     if !matches!(cause, RequestError::ErrorCode(..) | RequestError::UnsupportedAction(_)));
-                if !refresh && !uncertain {
-                    *attempt = None;
+                if !uncertain && previous.is_none() {
+                    attempts.pop();
                 }
-                classify_add_error(&error)
+                return classify_add_error(&error);
             }
-            Err(_) => Mapping::Failed("UPnP request timed out".into()),
+            Err(_) => return Mapping::Failed("UPnP request timed out".into()),
+        }
+
+        let lookup_at = Instant::now();
+        let attempt = attempts
+            .last_mut()
+            .expect("the attempted write was recorded");
+        attempt.expires_at = expires_at;
+        match read_port(&gateway).await {
+            Ok(Some(entry)) if entry.names_target(target) => {
+                if (1..=LEASE_SECS).contains(&entry.lease) {
+                    attempt.expires_at = expires_at.min(lease_expiry(lookup_at, entry.lease));
+                    if entry.enabled && attempt.live() {
+                        Mapping::Mapped
+                    } else {
+                        Mapping::Failed("UPnP mapping not active".into())
+                    }
+                } else {
+                    // A successful Add immediately followed the lookup of an empty slot or owned lease.
+                    attempt.unexpected_lease = Some(entry.lease);
+                    if !remove_port(&gateway).await {
+                        return Mapping::CleanupFailed;
+                    }
+                    attempts.pop();
+                    if entry.lease == 0 {
+                        Mapping::PermanentOnly
+                    } else {
+                        Mapping::Failed("UPnP granted an invalid lease duration".into())
+                    }
+                }
+            }
+            Ok(Some(_)) | Ok(None) => {
+                attempts.pop();
+                Mapping::Failed("UPnP lease could not be verified".into())
+            }
+            Err(_) => Mapping::CleanupFailed,
         }
     }
 }
@@ -148,27 +225,68 @@ impl Igd {
 struct MappingAttempt {
     gateway: Gateway<Tokio>,
     target: SocketAddr,
+    expires_at: Instant,
+    unexpected_lease: Option<u32>,
 }
 
 impl MappingAttempt {
-    async fn remove_if_owned(&self) -> Result<(), Mapping> {
-        if read_port(&self.gateway)
-            .await?
-            .is_some_and(|entry| owns_entry(&entry, self.target))
-        {
-            // IGD deletes by key, not conditionally on the entry just read.
-            match gateway_request(
-                self.gateway
-                    .remove_port(PortMappingProtocol::TCP, EXTERNAL_PORT),
-            )
-            .await
-            {
-                Ok(Ok(())) | Ok(Err(RemovePortError::NoSuchPortMapping)) => {}
-                _ => return Err(Mapping::Failed("UPnP mapping removal failed".into())),
-            }
-        }
-        Ok(())
+    fn live(&self) -> bool {
+        self.expires_at > Instant::now()
     }
+
+    // True when no known live lease remains, false when cleanup should be retried.
+    async fn reconcile(&self) -> bool {
+        if !self.live() {
+            return true;
+        }
+        let entry = read_port(&self.gateway).await;
+        if !self.live() {
+            return true;
+        }
+        match entry {
+            Ok(Some(entry)) if entry.names_target(self.target) => {
+                if owns_entry(&entry, self.target) || self.unexpected_lease == Some(entry.lease) {
+                    remove_port(&self.gateway).await
+                } else {
+                    // An unattributed permanent or unexpectedly long entry is not safe to delete.
+                    false
+                }
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+}
+
+fn lease_expiry(since: Instant, seconds: u32) -> Instant {
+    since + Duration::from_secs(u64::from(seconds))
+}
+
+async fn cleanup_attempts(
+    attempts: &mut Vec<MappingAttempt>,
+    keep: Option<(&Gateway<Tokio>, SocketAddr)>,
+) -> bool {
+    attempts.retain(MappingAttempt::live);
+    let results = futures_util::future::join_all(attempts.iter().map(|attempt| async move {
+        if keep == Some((&attempt.gateway, attempt.target)) && attempt.unexpected_lease.is_none() {
+            None
+        } else {
+            Some(attempt.reconcile().await)
+        }
+    }))
+    .await;
+    let cleaned = results.iter().all(|result| *result != Some(false));
+    let mut results = results.into_iter();
+    attempts.retain(|attempt| results.next().unwrap() != Some(true) && attempt.live());
+    cleaned
+}
+
+async fn remove_port(gateway: &Gateway<Tokio>) -> bool {
+    // IGD deletes by key, not conditionally on the entry just read.
+    matches!(
+        gateway_request(gateway.remove_port(PortMappingProtocol::TCP, EXTERNAL_PORT)).await,
+        Ok(Ok(())) | Ok(Err(RemovePortError::NoSuchPortMapping))
+    )
 }
 
 #[derive(Deserialize)]
@@ -186,13 +304,17 @@ struct PortEntry {
 }
 
 impl PortEntry {
+    fn names_target(&self, target: SocketAddr) -> bool {
+        self.description == DESCRIPTION && self.target() == target
+    }
+
     fn target(&self) -> SocketAddr {
         SocketAddr::new(self.client.into(), self.port)
     }
 }
 
 fn owns_entry(entry: &PortEntry, target: SocketAddr) -> bool {
-    entry.description == DESCRIPTION && entry.target() == target && entry.lease > 0
+    entry.names_target(target) && (1..=LEASE_SECS).contains(&entry.lease)
 }
 
 #[derive(Deserialize)]
@@ -352,23 +474,22 @@ impl Network for Igd {
         if compatible {
             if let (Some(gateway), Some(ip)) = (&discovery.gateway, discovery.lan) {
                 return self
-                    .map_port(&mut *self.attempt.lock().await, gateway.clone(), ip)
+                    .map_port(&mut *self.attempts.lock().await, gateway.clone(), ip)
                     .await;
             }
         }
-        self.release().await;
-        if compatible {
+        let cleaned = self.release().await;
+        if !cleaned {
+            Mapping::CleanupFailed
+        } else if compatible {
             discovery.mapping.clone()
         } else {
             Mapping::ListenerUnavailable
         }
     }
 
-    async fn release(&self) {
-        let mut attempt = self.attempt.lock().await;
-        if let Some(attempt) = attempt.take() {
-            let _ = attempt.remove_if_owned().await;
-        }
+    async fn release(&self) -> bool {
+        cleanup_attempts(&mut *self.attempts.lock().await, None).await
     }
 }
 
@@ -425,8 +546,9 @@ impl Network for FakeNetwork {
         state.flags.push(check_echo);
         result
     }
-    async fn release(&self) {
+    async fn release(&self) -> bool {
         self.state.lock().unwrap().releases += 1;
+        true
     }
 }
 
@@ -480,6 +602,23 @@ pub(super) mod tests {
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
         tokio::task::JoinHandle<()>,
     ) {
+        let (gateway, rule, adds, _, server) =
+            mock_gateway_with_lease(initial, stall_add, port, LEASE_SECS).await;
+        (gateway, rule, adds, server)
+    }
+
+    async fn mock_gateway_with_lease(
+        initial: RouterRule,
+        stall_add: bool,
+        port: u16,
+        granted_lease: u32,
+    ) -> (
+        Gateway<Tokio>,
+        RouterState,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use axum::{
             http::{HeaderMap, StatusCode},
             routing::post,
@@ -489,12 +628,18 @@ pub(super) mod tests {
         let state: RouterState = Default::default();
         *state.lock().unwrap() = initial;
         let rule = state.clone();
+        let online = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let connected = online.clone();
         let adds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = adds.clone();
         let app = Router::new().route("/", post(move |headers: HeaderMap, body: String| {
             let rule = rule.clone();
             let count = count.clone();
+            let connected = connected.clone();
             async move {
+                if !connected.load(std::sync::atomic::Ordering::SeqCst) {
+                    return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+                }
                 assert!(body.contains("<NewExternalPort>443</NewExternalPort>"));
                 assert!(body.contains("<NewProtocol>TCP</NewProtocol>"));
                 let action = headers["soapaction"].to_str().unwrap().trim_matches('"');
@@ -504,7 +649,7 @@ pub(super) mod tests {
                             "<u:GetSpecificPortMappingEntryResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">\
                              <NewInternalPort>{port}</NewInternalPort><NewInternalClient>{ip}</NewInternalClient>\
                              <NewEnabled>1</NewEnabled><NewPortMappingDescription>{description}</NewPortMappingDescription>\
-                             <NewLeaseDuration>3600</NewLeaseDuration></u:GetSpecificPortMappingEntryResponse>"
+                             <NewLeaseDuration>{granted_lease}</NewLeaseDuration></u:GetSpecificPortMappingEntryResponse>"
                         )),
                         None => (StatusCode::INTERNAL_SERVER_ERROR, "<s:Fault><detail><UPnPError>\
                             <errorCode>714</errorCode><errorDescription>NoSuchEntryInArray</errorDescription>\
@@ -583,7 +728,7 @@ pub(super) mod tests {
             provider: Tokio,
         };
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (gateway, state, adds, server)
+        (gateway, state, adds, online, server)
     }
 
     pub(crate) struct GatewayNetwork {
@@ -605,8 +750,8 @@ pub(super) mod tests {
         async fn maintain(&self, discovery: &Discovery, bound: Option<SocketAddr>) -> Mapping {
             self.igd.maintain(discovery, bound).await
         }
-        async fn release(&self) {
-            self.igd.release().await;
+        async fn release(&self) -> bool {
+            self.igd.release().await
         }
     }
 
@@ -665,18 +810,136 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn i5_expired_attempt_never_reclaims_identical_replacement() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (gateway, rule, adds, server) = mock_gateway_at(None, false, 8443).await;
+        let network = Igd::new("http://127.0.0.1:9".parse().unwrap(), 8443);
+        let discovery = Discovery {
+            lan: Some(FIRST_LAN),
+            gateway: Some(gateway),
+            ..Default::default()
+        };
+        let bound = Some("0.0.0.0:8443".parse().unwrap());
+        assert_eq!(network.maintain(&discovery, bound).await, Mapping::Mapped);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3601)).await;
+        tokio::time::resume();
+        // The original expired. Put an indistinguishable, administrator-created rule in its place.
+        *rule.lock().unwrap() = Some((FIRST_LAN, "Tube2Pod"));
+        let mapping = network.maintain(&discovery, bound).await;
+        assert_eq!(
+            adds.load(SeqCst),
+            1,
+            "an expired attempt is not proof of ownership"
+        );
+        assert_ne!(
+            mapping,
+            Mapping::Mapped,
+            "an existing rule is not automatically opened"
+        );
+        network.release().await;
+        assert_eq!(*rule.lock().unwrap(), Some((FIRST_LAN, "Tube2Pod")));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn i5_never_adds_when_gateway_does_not_advertise_lease_argument() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (mut gateway, _, adds, server) = mock_gateway_at(None, false, 8443).await;
+        gateway
+            .control_schema
+            .get_mut("AddPortMapping")
+            .unwrap()
+            .retain(|arg| arg != "NewLeaseDuration");
+        let network = Igd::new("http://127.0.0.1:9".parse().unwrap(), 8443);
+        let discovery = Discovery {
+            lan: Some(FIRST_LAN),
+            gateway: Some(gateway),
+            ..Default::default()
+        };
+        let _ = network
+            .maintain(&discovery, Some("0.0.0.0:8443".parse().unwrap()))
+            .await;
+        assert_eq!(adds.load(SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn i5_reconciles_permanent_result_of_just_completed_add() {
+        let (gateway, rule, _, _, server) = mock_gateway_with_lease(None, false, 8443, 0).await;
+        let network = Igd::new("http://127.0.0.1:9".parse().unwrap(), 8443);
+        let discovery = Discovery {
+            lan: Some(FIRST_LAN),
+            gateway: Some(gateway),
+            ..Default::default()
+        };
+        let mapping = network
+            .maintain(&discovery, Some("0.0.0.0:8443".parse().unwrap()))
+            .await;
+        assert_ne!(
+            mapping,
+            Mapping::Mapped,
+            "a permanent rule is not a finite lease"
+        );
+        assert_eq!(
+            *rule.lock().unwrap(),
+            None,
+            "the unintended permanent rule must be reconciled"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn i5_release_retries_a_recovered_old_gateway() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (old, old_rule, _, online, old_server) =
+            mock_gateway_with_lease(None, false, 8443, LEASE_SECS).await;
+        let (new, new_rule, new_server) = mock_gateway(None, false).await;
+        let network = Igd::new("http://127.0.0.1:9".parse().unwrap(), 8443);
+        let discover = |gateway| Discovery {
+            lan: Some(FIRST_LAN),
+            gateway: Some(gateway),
+            ..Default::default()
+        };
+        let bound = Some("0.0.0.0:8443".parse().unwrap());
+        assert_eq!(
+            network.maintain(&discover(old), bound).await,
+            Mapping::Mapped
+        );
+        online.store(false, SeqCst);
+        let second = network.maintain(&discover(new), bound).await;
+        assert_eq!(*old_rule.lock().unwrap(), Some((FIRST_LAN, "Tube2Pod")));
+        assert_eq!(*new_rule.lock().unwrap(), Some((FIRST_LAN, "Tube2Pod")));
+        online.store(true, SeqCst);
+        network.release().await;
+        assert_eq!(
+            *old_rule.lock().unwrap(),
+            None,
+            "unexpired failed cleanup must remain eligible"
+        );
+        assert_eq!(*new_rule.lock().unwrap(), None);
+        assert_ne!(
+            second,
+            Mapping::Mapped,
+            "report old cleanup failure, not just the new lease"
+        );
+        old_server.abort();
+        new_server.abort();
+    }
+
+    #[tokio::test]
     async fn release_preserves_manual_and_replacement_rules() {
         let (gateway, rule, server) = mock_gateway(Some((FIRST_LAN, "Manual")), false).await;
         let network = Igd::new(Url::parse("http://127.0.0.1:9").unwrap(), 8443);
         assert_eq!(
             network
                 .map_port(
-                    &mut *network.attempt.lock().await,
+                    &mut *network.attempts.lock().await,
                     gateway.clone(),
                     FIRST_LAN
                 )
                 .await,
-            Mapping::Mapped
+            Mapping::Existing
         );
         network.release().await;
         assert_eq!(*rule.lock().unwrap(), Some((FIRST_LAN, "Manual")));
@@ -685,12 +948,12 @@ pub(super) mod tests {
         assert_eq!(
             network
                 .map_port(
-                    &mut *network.attempt.lock().await,
+                    &mut *network.attempts.lock().await,
                     gateway.clone(),
                     FIRST_LAN
                 )
                 .await,
-            Mapping::Mapped
+            Mapping::Existing
         );
         network.release().await;
         assert_eq!(*rule.lock().unwrap(), Some((FIRST_LAN, "Tube2Pod")));
@@ -698,7 +961,7 @@ pub(super) mod tests {
         *rule.lock().unwrap() = None;
         assert_eq!(
             network
-                .map_port(&mut *network.attempt.lock().await, gateway, FIRST_LAN)
+                .map_port(&mut *network.attempts.lock().await, gateway, FIRST_LAN)
                 .await,
             Mapping::Mapped
         );
@@ -715,7 +978,7 @@ pub(super) mod tests {
         assert_eq!(
             network
                 .map_port(
-                    &mut *network.attempt.lock().await,
+                    &mut *network.attempts.lock().await,
                     gateway.clone(),
                     FIRST_LAN
                 )
@@ -725,7 +988,7 @@ pub(super) mod tests {
         assert_eq!(
             network
                 .map_port(
-                    &mut *network.attempt.lock().await,
+                    &mut *network.attempts.lock().await,
                     gateway.clone(),
                     SECOND_LAN
                 )
@@ -737,7 +1000,7 @@ pub(super) mod tests {
         *rule.lock().unwrap() = Some((SECOND_LAN, "Manual"));
         assert_eq!(
             network
-                .map_port(&mut *network.attempt.lock().await, gateway, FIRST_LAN)
+                .map_port(&mut *network.attempts.lock().await, gateway, FIRST_LAN)
                 .await,
             Mapping::Conflict
         );
@@ -751,7 +1014,7 @@ pub(super) mod tests {
         let network = Igd::new(Url::parse("http://127.0.0.1:9").unwrap(), 8443);
         assert_eq!(
             network
-                .map_port(&mut *network.attempt.lock().await, gateway, FIRST_LAN)
+                .map_port(&mut *network.attempts.lock().await, gateway, FIRST_LAN)
                 .await,
             Mapping::Failed("UPnP request timed out".into())
         );

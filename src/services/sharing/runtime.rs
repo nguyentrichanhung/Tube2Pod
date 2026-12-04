@@ -691,8 +691,11 @@ impl Runtime {
                 let mut bound = generation.bound.lock().await;
                 *bound = None;
                 runtime.listener_failed();
-                runtime.release_mapping().await;
-                runtime.meta.write().unwrap().status.network.mapping = Mapping::ListenerUnavailable;
+                let cleaned = runtime.release_mapping().await;
+                if cleaned {
+                    runtime.meta.write().unwrap().status.network.mapping =
+                        Mapping::ListenerUnavailable;
+                }
             }
         });
         Https {
@@ -924,7 +927,16 @@ impl Runtime {
         let data_dir = data_dir.to_owned();
         self.transition(|runtime, mut workers| async move {
             runtime.disable_locked(&pool, &mut workers).await?;
-            *runtime.meta.write().unwrap() = Metadata::default();
+            {
+                let mut meta = runtime.meta.write().unwrap();
+                let mapping = if meta.status.network.mapping == Mapping::CleanupFailed {
+                    Mapping::CleanupFailed
+                } else {
+                    Mapping::Unknown
+                };
+                *meta = Metadata::default();
+                meta.status.network.mapping = mapping;
+            }
             store::forget(&data_dir)?;
             sqlx::query(
                 "DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -967,15 +979,21 @@ impl Runtime {
         }
     }
 
-    async fn release_mapping(&self) {
-        if let Some(network) = self.network.get() {
-            if tokio::time::timeout(ROUTER_CLEANUP, network.release())
+    async fn release_mapping(&self) -> bool {
+        let cleaned = match self.network.get() {
+            Some(network) => tokio::time::timeout(ROUTER_CLEANUP, network.release())
                 .await
-                .is_err()
-            {
-                tracing::warn!("Hết thời gian dọn chuyển tiếp cổng 443; hãy kiểm tra router.");
-            }
+                .unwrap_or(false),
+            None => true,
+        };
+        let mut meta = self.meta.write().unwrap();
+        if !cleaned {
+            tracing::warn!("Không dọn được quy tắc chuyển tiếp cổng 443; hãy kiểm tra router.");
+            meta.status.network.mapping = Mapping::CleanupFailed;
+        } else if meta.status.network.mapping == Mapping::CleanupFailed {
+            meta.status.network.mapping = Mapping::Unknown;
         }
+        cleaned
     }
 
     async fn update_network(&self, refresh: &NetworkRefresh, discovery: Discovery) {
@@ -1247,8 +1265,8 @@ pub(crate) mod tests {
             self.inner.discover(check_echo).await
         }
 
-        async fn release(&self) {
-            self.inner.release().await;
+        async fn release(&self) -> bool {
+            self.inner.release().await
         }
     }
 
