@@ -206,12 +206,19 @@ impl Runtime {
         self.meta.read().unwrap().previous_origins.clone()
     }
 
-    pub async fn dismiss_change(&self, pool: &SqlitePool) -> AppResult<()> {
+    pub async fn dismiss_change(
+        &self,
+        pool: &SqlitePool,
+        expected: AddressChange,
+    ) -> AppResult<()> {
         let workers = self.workers.clone().lock_owned().await;
         let meta = self.meta.clone();
         let pool = pool.clone();
         tokio::spawn(async move {
             let _workers = workers;
+            if meta.read().unwrap().status.change.as_ref() != Some(&expected) {
+                return Ok(());
+            }
             sqlx::query("DELETE FROM settings WHERE key = ?1")
                 .bind(ADDRESS_CHANGE)
                 .execute(&pool)
@@ -2711,7 +2718,11 @@ pub(crate) mod tests {
         state.sharing.enable(state.clone()).await.unwrap();
         change_address(&state, SECOND).await.unwrap();
         assert!(state.sharing.status().change.is_some());
-        state.sharing.dismiss_change(&state.pool).await.unwrap();
+        state
+            .sharing
+            .dismiss_change(&state.pool, state.sharing.status().change.unwrap())
+            .await
+            .unwrap();
         assert!(settings::get(&state.pool, ADDRESS_CHANGE)
             .await
             .unwrap()
