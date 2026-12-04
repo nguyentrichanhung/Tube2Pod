@@ -19,7 +19,7 @@ use axum::{
 };
 use axum_server::Handle;
 use serde::{Deserialize, Serialize};
-use sqlx::{Executor, Sqlite, SqlitePool};
+use sqlx::{Executor, Sqlite, SqlitePool, Transaction};
 use std::{
     future::Future,
     io,
@@ -52,6 +52,8 @@ const ISSUED: &str = "sharing_cert_issued_at";
 const EXPIRY: &str = "sharing_cert_not_after";
 const FAILURES: &str = "sharing_cert_failures";
 const RETRY_AT: &str = "sharing_retry_at";
+const ACME_SCOPE: &str = "sharing_acme_scope";
+const ACME_SCHEDULE_PREFIX: &str = "sharing_acme_schedule_";
 const CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const CONFIRM_INTERVAL: Duration = Duration::from_secs(60);
 // Leave time for one in-flight request to finish, then reconcile even a lost Add response.
@@ -392,7 +394,7 @@ impl Runtime {
             }
             return Ok(());
         }
-        *workers = self.activate(state, metadata, check_now, check_now).await;
+        *workers = self.activate(state, metadata, check_now, check_now).await?;
         Ok(())
     }
 
@@ -411,7 +413,7 @@ impl Runtime {
             }
             // Same-IP events queued by the retiring worker remain authoritative.
             let metadata = read_metadata(&state.pool).await?;
-            *workers = runtime.activate(&state, metadata, true, false).await;
+            *workers = runtime.activate(&state, metadata, true, false).await?;
             Ok(())
         })
         .await
@@ -424,7 +426,13 @@ impl Runtime {
         mut metadata: Metadata,
         check_echo: bool,
         check_now: bool,
-    ) -> Option<Workers> {
+    ) -> AppResult<Option<Workers>> {
+        if let Some(ip) = metadata.status.address {
+            let mut tx = state.pool.begin().await?;
+            select_acme_scope(&mut tx, Some(ip), ip, &state.cfg.acme_directory).await?;
+            metadata = read_metadata(&mut *tx).await?;
+            tx.commit().await?;
+        }
         let network = self.network.get_or_init(|| {
             Arc::new(Igd::new(
                 state.cfg.public_ip_url.clone(),
@@ -433,7 +441,7 @@ impl Runtime {
         });
         let discovery = tokio::select! {
             biased;
-            _ = self.shutdown_requested() => return None,
+            _ = self.shutdown_requested() => return Ok(None),
             discovery = network.discover(check_echo) => discovery,
         };
         let ip = discovery.ip;
@@ -444,6 +452,7 @@ impl Runtime {
                 &metadata.status,
                 &metadata.previous_origins,
                 ip,
+                &state.cfg.acme_directory,
             )
             .await
             {
@@ -456,10 +465,10 @@ impl Runtime {
         let address = metadata.status.address;
         *self.meta.write().unwrap() = metadata;
         *self.accept_certificates.lock().await = true;
-        Some(
+        Ok(Some(
             self.start(state, address, ip, check_now, None, Some(discovery))
                 .await,
-        )
+        ))
     }
 
     async fn start(
@@ -594,7 +603,14 @@ impl Runtime {
         if !status.enabled || status.address == Some(ip) {
             return Ok(());
         }
-        let mut metadata = save_address(&state.pool, &status, &self.previous_origins(), ip).await?;
+        let mut metadata = save_address(
+            &state.pool,
+            &status,
+            &self.previous_origins(),
+            ip,
+            &state.cfg.acme_directory,
+        )
+        .await?;
         *accepting = false;
         drop(publication);
         drop(accepting);
@@ -948,7 +964,8 @@ impl Runtime {
             }
             store::forget(&data_dir)?;
             sqlx::query(
-                "DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 OR key GLOB ?13",
             )
             .bind(ENABLED)
             .bind(LEGACY_SUBDOMAIN)
@@ -961,6 +978,8 @@ impl Runtime {
             .bind(FAILURES)
             .bind(RETRY_AT)
             .bind(ISSUED)
+            .bind(ACME_SCOPE)
+            .bind(format!("{ACME_SCHEDULE_PREFIX}*"))
             .execute(&pool)
             .await?;
             Ok(())
@@ -1076,6 +1095,7 @@ async fn save_address(
     status: &Status,
     previous: &[String],
     ip: Ipv4Addr,
+    directory: &Url,
 ) -> AppResult<Metadata> {
     let origin = format!("https://{ip}");
     let old = status.address.map(|ip| format!("https://{ip}"));
@@ -1114,18 +1134,68 @@ async fn save_address(
         )
         .await?;
     }
-    sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5)")
-        .bind(VERIFIED)
-        .bind(EXPIRY)
-        .bind(ISSUED)
-        .bind(FAILURES)
-        .bind(RETRY_AT)
-        .execute(&mut *tx)
-        .await?;
+    select_acme_scope(&mut tx, status.address, ip, directory).await?;
     let mut metadata = read_metadata(&mut *tx).await?;
     tx.commit().await?;
     metadata.status.network = status.network.clone();
     Ok(metadata)
+}
+
+async fn select_acme_scope(
+    tx: &mut Transaction<'_, Sqlite>,
+    previous_ip: Option<Ipv4Addr>,
+    ip: Ipv4Addr,
+    directory: &Url,
+) -> AppResult<()> {
+    let id = |ip: Ipv4Addr| tls::cache_id(&[ip.to_string()], directory.as_str());
+    let next = id(ip);
+    let saved: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?1")
+        .bind(ACME_SCOPE)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if saved.as_ref() == Some(&next) {
+        return Ok(());
+    }
+    // Attribute older unscoped IP settings to their saved IP and the configured directory.
+    let previous = saved.or_else(|| previous_ip.map(id));
+    if previous.as_ref() != Some(&next) {
+        // Move only the order schedule; verification belongs to the current address display.
+        if let Some(previous) = previous {
+            sqlx::query(
+                "INSERT INTO settings (key, value, updated_at)
+                 SELECT ?1, value, updated_at FROM settings WHERE key = ?2
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                 WHERE CAST(excluded.value AS INTEGER) > CAST(settings.value AS INTEGER)",
+            )
+            .bind(ISSUED)
+            .bind(VERIFIED)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query("UPDATE settings SET key = ?1 || key WHERE key IN (?2, ?3, ?4, ?5)")
+                .bind(format!("{ACME_SCHEDULE_PREFIX}{previous}/"))
+                .bind(ISSUED)
+                .bind(EXPIRY)
+                .bind(FAILURES)
+                .bind(RETRY_AT)
+                .execute(&mut **tx)
+                .await?;
+        }
+        sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5)")
+            .bind(VERIFIED)
+            .bind(ISSUED)
+            .bind(EXPIRY)
+            .bind(FAILURES)
+            .bind(RETRY_AT)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(
+            "UPDATE settings SET key = substr(key, length(?1) + 1) WHERE key GLOB (?1 || '*')",
+        )
+        .bind(format!("{ACME_SCHEDULE_PREFIX}{next}/"))
+        .execute(&mut **tx)
+        .await?;
+    }
+    settings::set_many_in_tx(tx, &[(ACME_SCOPE, &next)]).await
 }
 
 fn distinct_origins(origins: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -2158,6 +2228,149 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn i3_returning_to_cached_ip_keeps_issuance_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, ca) = fixture_with_ca(dir.path()).await;
+        let issued = now_ts() - 3600;
+        seed(
+            &state,
+            &[
+                (VERIFIED, &issued.to_string()),
+                (ISSUED, &issued.to_string()),
+                (EXPIRY, &(issued + 160 * 3600).to_string()),
+            ],
+        )
+        .await;
+        tls::tests::seed_cached_cert(
+            &dir.path().join(IP_ACME_CACHE),
+            &state.cfg.acme_directory,
+            &FIRST.to_string(),
+        )
+        .await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        change_address(&state, SECOND).await.unwrap();
+        let _second_order = tokio::time::timeout(Duration::from_secs(2), ca.accept())
+            .await
+            .expect("a new IP must not inherit A's cooldown")
+            .unwrap();
+        change_address(&state, FIRST).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.sharing.status().renew_at == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("A's cache should be restored");
+        assert!(matches!(state.sharing.status().cert, CertState::Pending));
+        let wait = state.sharing.recheck(state.clone()).await;
+        let early_order = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
+        state.sharing.shutdown().await;
+        let wait = wait.expect_err("manual Recheck bypassed A's original issuance cooldown");
+        assert!(wait.abs_diff(remaining(issued + 86_400)) < Duration::from_secs(2));
+        assert!(early_order.is_err(), "ordered again before A's cooldown");
+    }
+
+    #[tokio::test]
+    async fn i3_returning_to_failed_ip_keeps_its_retry_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, ca) = fixture_with_ca(dir.path()).await;
+        seed(&state, &[(FAILURES, "1")]).await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        // Drop A's directory connection to produce a real second failure.
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), ca.accept())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let deadline = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let CertState::Failed { retry_at, .. } = state.sharing.status().cert {
+                    break retry_at;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!((1790..=1800).contains(&remaining(deadline).as_secs()));
+        change_address(&state, SECOND).await.unwrap();
+        let _second_order = tokio::time::timeout(Duration::from_secs(2), ca.accept())
+            .await
+            .expect("a new IP must not inherit A's backoff")
+            .unwrap();
+        change_address(&state, FIRST).await.unwrap();
+
+        let early_order = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
+        let wait = state.sharing.recheck(state.clone()).await;
+        assert!(
+            early_order.is_err(),
+            "scheduled order bypassed A's original backoff"
+        );
+        let wait = wait.expect_err("manual Recheck bypassed A's original backoff");
+        assert!(wait.abs_diff(remaining(deadline)) < Duration::from_secs(2));
+        // Approach, then pass the original deadline without issuing Recheck again.
+        tokio::time::pause();
+        tokio::time::advance(wait - Duration::from_secs(5)).await;
+        tokio::time::resume();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), ca.accept())
+                .await
+                .is_err()
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(7)).await;
+        tokio::time::resume();
+        let retry = tokio::time::timeout(Duration::from_secs(2), ca.accept()).await;
+        state.sharing.shutdown().await;
+        assert!(
+            retry.is_ok(),
+            "scheduled retry did not run at A's original deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn i3_same_ip_on_another_acme_directory_has_its_own_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, ca) = fixture_with_ca(dir.path()).await;
+        let deadline = now_ts() + 1800;
+        seed(
+            &state,
+            &[(FAILURES, "2"), (RETRY_AT, &deadline.to_string())],
+        )
+        .await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        state.sharing.shutdown().await;
+
+        let mut other = state.clone();
+        other.sharing = Default::default();
+        other.sharing.set_network(fake([FIRST]));
+        Arc::make_mut(&mut other.cfg)
+            .acme_directory
+            .set_path("/other-directory");
+        other.sharing.start_if_enabled(other.clone()).await.unwrap();
+        let order = tokio::time::timeout(Duration::from_secs(2), ca.accept()).await;
+        other.sharing.shutdown().await;
+        assert!(
+            order.is_ok(),
+            "the new directory inherited the old directory's backoff"
+        );
+
+        let mut original = state;
+        original.sharing = Default::default();
+        original.sharing.set_network(fake([FIRST]));
+        original
+            .sharing
+            .start_if_enabled(original.clone())
+            .await
+            .unwrap();
+        let wait = original.sharing.recheck(original.clone()).await;
+        original.sharing.shutdown().await;
+        let wait = wait.expect_err("switching directories lost the original backoff");
+        assert!(wait.abs_diff(remaining(deadline)) < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
     async fn recheck_respects_saved_backoff_without_workers() {
         let dir = tempfile::tempdir().unwrap();
         let (state, ca) = fixture_with_ca(dir.path()).await;
@@ -2823,10 +3036,17 @@ pub(crate) mod tests {
         seed_legacy(&pool, dir.path()).await;
         Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
         let mut metadata = read_metadata(&pool).await.unwrap();
+        let directory = Url::parse("file:///directory").unwrap();
         for ip in [FIRST, SECOND].into_iter().cycle().take(15) {
-            metadata = save_address(&pool, &metadata.status, &metadata.previous_origins, ip)
-                .await
-                .unwrap();
+            metadata = save_address(
+                &pool,
+                &metadata.status,
+                &metadata.previous_origins,
+                ip,
+                &directory,
+            )
+            .await
+            .unwrap();
         }
         let expected = [
             "https://9.9.9.9",

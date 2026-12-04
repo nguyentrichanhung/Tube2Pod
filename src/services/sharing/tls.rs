@@ -420,16 +420,8 @@ impl AtomicCache {
     }
 
     fn entry(&self, kind: &str, names: &[String], directory: &str) -> PathBuf {
-        let mut hash = Sha256::new();
-        for name in names {
-            hash.update(name.as_bytes());
-            hash.update([0]);
-        }
-        hash.update(directory.as_bytes());
-        self.path.join(format!(
-            "cached_{kind}_{}",
-            URL_SAFE_NO_PAD.encode(hash.finalize())
-        ))
+        self.path
+            .join(format!("cached_{kind}_{}", cache_id(names, directory)))
     }
 
     async fn read(path: PathBuf) -> io::Result<Option<Vec<u8>>> {
@@ -460,6 +452,16 @@ impl AtomicCache {
         })
         .await?
     }
+}
+
+pub(super) fn cache_id(names: &[String], directory: &str) -> String {
+    let mut hash = Sha256::new();
+    for name in names {
+        hash.update(name.as_bytes());
+        hash.update([0]);
+    }
+    hash.update(directory.as_bytes());
+    URL_SAFE_NO_PAD.encode(hash.finalize())
 }
 
 type ParsedCertificate = (Arc<CertifiedKey>, (i64, i64));
