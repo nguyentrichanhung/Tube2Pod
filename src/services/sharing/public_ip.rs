@@ -24,7 +24,7 @@ pub fn is_public(ip: Ipv4Addr) -> bool {
     !(ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
-        || ip.is_unspecified()
+        || a == 0
         || ip.is_broadcast()
         || ip.is_multicast()
         || ip.is_documentation()
@@ -49,12 +49,8 @@ pub fn choose(wan: Option<Ipv4Addr>, echo: Option<Ipv4Addr>) -> (Option<Ipv4Addr
     }
 }
 
-pub async fn echo(_client: &reqwest::Client, url: &Url) -> Option<Ipv4Addr> {
-    // Redirect policy is fixed per client; do not trust the supplied client's policy.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
+/// The caller must supply a client configured with `redirect::Policy::none()`.
+pub async fn echo(client: &reqwest::Client, url: &Url) -> Option<Ipv4Addr> {
     let mut response = client
         .get(url.clone())
         .timeout(Duration::from_secs(5))
@@ -94,6 +90,7 @@ mod tests {
             "127.0.0.1",
             "169.254.1.1",
             "0.0.0.0",
+            "0.1.2.3",
             "255.255.255.255",
             "224.0.0.1",
             "240.0.0.1",
@@ -149,6 +146,7 @@ mod tests {
         );
         assert_eq!(choose(None, Some(p("10.1.1.1"))), (None, NatState::Unknown));
         assert_eq!(choose(None, None), (None, NatState::Unknown));
+        assert_eq!(choose(None, Some(p("0.1.2.3"))), (None, NatState::Unknown));
         assert_eq!(
             choose(Some(p("1.1.1.1")), Some(p("10.1.1.1"))),
             (Some(p("1.1.1.1")), NatState::Public)
@@ -161,7 +159,14 @@ mod tests {
             .route("/ok", get(|| async { " 9.9.9.9\n" }))
             .route("/bad", get(|| async { "hello" }))
             .route("/v6", get(|| async { "2001:db8::1" }))
-            .route("/big", get(|| async { "9".repeat(100) }))
+            .route(
+                "/max",
+                get(|| async { format!("9.9.9.9{}", " ".repeat(57)) }),
+            )
+            .route(
+                "/big",
+                get(|| async { format!("9.9.9.9{}", " ".repeat(58)) }),
+            )
             .route("/redirect", get(|| async { Redirect::temporary("/ok") }))
             .route(
                 "/error",
@@ -170,17 +175,29 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("echo.invalid", addr)
+            .build()
+            .unwrap();
         for (path, expected) in [
             ("ok", Some("9.9.9.9".parse().unwrap())),
             ("bad", None),
             ("v6", None),
+            ("max", Some("9.9.9.9".parse().unwrap())),
             ("big", None),
             ("redirect", None),
             ("error", None),
         ] {
             assert_eq!(
-                echo(&client, &format!("http://{addr}/{path}").parse().unwrap()).await,
+                echo(
+                    &client,
+                    &format!("http://echo.invalid:{}/{path}", addr.port())
+                        .parse()
+                        .unwrap()
+                )
+                .await,
                 expected,
                 "{path}"
             );
