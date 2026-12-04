@@ -19,6 +19,7 @@ futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 imageproc = { version = "0.25", default-features = false }
 if-addrs = "0.15"
+instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls"] }
 mdns-sd = "0.22.0"
 mime_guess = "2"
 quick-xml = "0.37"
