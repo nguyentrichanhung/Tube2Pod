@@ -733,6 +733,7 @@ pub(super) mod tests {
         params: rcgen::CertificateParams,
     ) -> String {
         let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -993,7 +994,7 @@ pub(super) mod tests {
                     recheck: recheck.clone(),
                     cache_write_pause: None,
                 },
-                super::super::runtime::sharing_router(state.clone(), ip.to_string()),
+                super::super::runtime::sharing_router(state.clone(), ip),
                 tx,
             ));
             let event = timeout(limit, async {
