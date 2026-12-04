@@ -31,7 +31,7 @@
 
 ## Review Focus
 
-1. **IP "nhảy" giữa hai giá trị** (WAN và echo lệch nhau, hoặc nhà mạng đổi liên tục). Kỳ vọng: không đặt chứng chỉ liên tục. Mỗi chu kỳ chọn IP theo một quy tắc cố định, và đổi địa chỉ tối đa một lần mỗi chu kỳ 300 giây. Test được gắn vào Task 5.
+1. **IP "nhảy" giữa hai giá trị** (WAN và echo lệch nhau, hoặc nhà mạng đổi liên tục). Kỳ vọng: không đặt chứng chỉ liên tục. Chỉ đổi địa chỉ khi hai lần đọc liên tiếp cùng ra IP mới. Chứng chỉ được cache theo IP nên khi IP quay về giá trị cũ thì dùng lại. Test được gắn vào Task 4 và Task 5.
 2. **Máy đổi IP LAN (DHCP).** Kỳ vọng: chu kỳ kế tiếp map lại về IP LAN mới. Test được gắn vào Task 2 (`lan` được tính lại ở mỗi lần `discover`).
 3. **Request mang `Host` là IP cũ, hoặc `IP:8443`, sau khi IP đổi.** Kỳ vọng: trả 404, không phục vụ. Test được gắn vào Task 5.
 4. **Trình phát gửi SNI là chuỗi IP** (sai RFC nhưng có gặp). Kỳ vọng: vẫn nhận chứng chỉ đã cấp. Test được gắn vào Task 4.
@@ -51,6 +51,12 @@
   - Chạy Caddy với `https://<IP> { tls /etc/letsencrypt/live/<IP>/fullchain.pem /etc/letsencrypt/live/<IP>/privkey.pem; reverse_proxy 127.0.0.1:8401 }`.
   - Bật feed của một show có ít nhất một tập MP3.
 - [ ] **Bước 3: Kiểm tra.** Trên iPhone, tắt Wi-Fi, dùng 4G. Trong Apple Podcasts → Thư viện → "Theo dõi chương trình bằng URL", dán link feed. **Đạt** khi show hiện ra, phát được và tua được một tập.
+- [ ] **Bước 3b: Thử TLS-ALPN-01 cho IP.** Certbot chỉ dùng HTTP-01, nhưng Tube2Pod sẽ dùng TLS-ALPN-01.
+  - Gỡ chuyển tiếp cổng 80, để Caddy (≥ 2.10) tự xin chứng chỉ:
+    `https://<IP> { tls { issuer acme { dir https://acme-staging-v02.api.letsencrypt.org/directory profile shortlived disable_http_challenge } } reverse_proxy 127.0.0.1:8401 }`
+  - Đạt khi Caddy log báo đã cấp chứng chỉ.
+  - Nếu Let's Encrypt từ chối TLS-ALPN-01 cho IP: **dừng kế hoạch** và báo lại.
+  - Nếu Caddy không hỗ trợ cấu hình này (lỗi cú pháp, hoặc tự dùng CA nội bộ): ghi lại "chưa kiểm chứng được" và để bước Staging của Task 10 quyết định.
 - [ ] **Bước 4: Ghi kết quả và quyết định.**
   - Ghi ngày giờ, phiên bản iOS và kết quả (che IP và token feed nếu chụp ảnh).
   - **Không đạt → dừng toàn bộ kế hoạch** và báo lại để chọn hướng khác.
@@ -153,8 +159,8 @@ async fn echo_reads_a_trimmed_ipv4_body_only() {
   `release()`: chỉ gỡ mapping mà chính tiến trình đã tạo (`remove_port(TCP, 443)`), bỏ qua lỗi, xoá gateway đã nhớ.
 
   Trước khi viết, đối chiếu tên API thực trên docs.rs `igd-next` 0.17 (`aio::tokio::search_gateway`, `Gateway::{get_external_ip, add_port, remove_port}`, các biến thể của `AddPortError`).
-- [ ] **Bước 4: Chạy lại lệnh bước 2.** Kỳ vọng: PASS. Sau đó chạy `cargo build --locked`. Kỳ vọng: OK.
-- [ ] **Bước 5: Commit** `feat(sharing): map router port with UPnP behind a Network trait`.
+- [ ] **Bước 4: Chạy lại lệnh bước 2.** Lần đầu chạy **không** có `--locked` để cập nhật `Cargo.lock`, rồi chạy lại có `--locked`. Kỳ vọng: PASS.
+- [ ] **Bước 5: Commit** kèm `Cargo.lock`: `feat(sharing): map router port with UPnP behind a Network trait`.
 
 ---
 
@@ -181,7 +187,12 @@ async fn echo_reads_a_trimmed_ipv4_body_only() {
   - `challenge_slot_matches_exact_sni_only`.
 - [ ] **Bước 2: Chạy** `cargo test --locked --bin tube2pod sharing::acme`. Kỳ vọng: FAIL.
 - [ ] **Bước 3: Cài đặt.**
-  - Trước khi viết, đối chiếu API thực trên docs.rs `instant-acme` 0.8.6 (`Account::builder`, `NewAccount`, `NewOrder::new(&[Identifier::Ip(..)]).profile("shortlived")`, `Order::authorizations`, `ChallengeType::TlsAlpn01`, `KeyAuthorization::digest`, `set_ready`, `poll_ready`, `finalize_csr`, `poll_certificate`, và builder có root CA tuỳ chỉnh để chạy test Pebble).
+  - Đã đối chiếu trên docs.rs `instant-acme` 0.8.6:
+    - `Identifier::Ip(IpAddr)` và `NewOrder::profile`
+    - `Account::builder()`, `Account::builder_with_root(..)` (cho Pebble), `AccountBuilder::create(..)` / `from_credentials(..)`
+    - `Order::authorizations()`, `poll_ready(&RetryPolicy)`, `finalize_csr(..)`, `poll_certificate(&RetryPolicy)`
+
+    Không bật feature `rcgen` của instant-acme (nó cần rcgen 0.14, dự án đang ghim 0.13.2); tự tạo CSR. Tên chính xác của challenge và key authorization (`ChallengeType::TlsAlpn01`, `key_authorization().digest()`, `set_ready`) kiểm tra lại trên trang `ChallengeHandle`.
   - `challenge_key` dùng `rcgen` 0.13: `SanType::IpAddress`, `CustomExtension::new_acme_identifier`, khoá ECDSA P-256, `rustls::crypto::ring::sign::any_supported_type`.
   - `order` làm lần lượt:
     1. Với mỗi authorization đang pending, đặt challenge vào `slot` với SNI `reverse_name(ip)`, rồi gọi `set_ready`.
@@ -189,8 +200,8 @@ async fn echo_reads_a_trimmed_ipv4_body_only() {
     3. Tạo CSR bằng `rcgen`, chỉ có SAN IP. Finalize và lấy chuỗi chứng chỉ.
 
     Mọi lỗi đều đi qua `classify`. Order chuyển sang invalid thì trả `Unreachable`.
-- [ ] **Bước 4: Chạy lại lệnh bước 2.** Kỳ vọng: PASS.
-- [ ] **Bước 5: Commit** `feat(sharing): order IP certificates with instant-acme`.
+- [ ] **Bước 4: Chạy lại lệnh bước 2.** Lần đầu chạy không có `--locked` để cập nhật `Cargo.lock`, rồi chạy lại có `--locked`. Kỳ vọng: PASS.
+- [ ] **Bước 5: Commit** kèm `Cargo.lock`: `feat(sharing): order IP certificates with instant-acme`.
 
 ---
 
@@ -217,6 +228,8 @@ async fn echo_reads_a_trimmed_ipv4_body_only() {
     - `(None, true)` → `Reject`
   - Chuyển các test hiện có sang định danh IP `127.0.0.1`, giữ nguyên khẳng định: `rejects_public_acme_cache_before_listening`, `cache_replaces_entries_without_overwriting_the_old_files`, `failed_orders_keep_retrying_at_the_six_hour_cap`, `recheck_before_cache_restore_wakes_renewal`, `recheck_remaining_reports_wait_without_waking`, `seed_cached_cert` (sinh chứng chỉ tự ký có SAN IP).
   - `acme_issues_certificate_with_pebble` (`#[ignore]`): đổi `PEBBLE_DOMAIN` thành `PEBBLE_IP`, khẳng định chứng chỉ có SAN IP.
+  - `expired_cached_certificate_orders_at_once`: cache có chứng chỉ đã hết hạn, `failures = 0`. Khởi động thì gửi `Restored`, rồi đặt hàng ngay (với CA `file://` thì nhận `Failed`), không chờ `renew_at`.
+  - `cached_certificate_for_ip_is_reused_after_returning_to_it`: cache có chứng chỉ còn hạn cho `127.0.0.1`. Khởi động với IP đó thì gửi `Restored` và không đặt hàng. Đây là trường hợp IP đổi A → B → A: không xin lại chứng chỉ, nên không chạm giới hạn 5 chứng chỉ mỗi tuần.
 - [ ] **Bước 2: Chạy** `cargo test --locked --bin tube2pod sharing::tls`. Kỳ vọng: FAIL (biên dịch lỗi do chữ ký mới).
 - [ ] **Bước 3: Cài đặt.**
   - Resolver `IpResolver { ip, challenge: ChallengeSlot, deployed: RwLock<Option<Arc<CertifiedKey>>>, challenge_seen: AtomicBool }`. Resolver gọi `pick`, và đặt `challenge_seen` khi trả chứng chỉ challenge.
@@ -228,7 +241,7 @@ async fn echo_reads_a_trimmed_ipv4_body_only() {
     5. Lỗi → `Failed`, rồi chạy backoff với `recheck.backoff` như bản cũ.
   - `AtomicCache` bỏ các impl `AccountCache`/`CertCache`, nhưng giữ `entry`, `read`, `write`, quyền thư mục 0700 và cơ chế `write_pause` dùng trong test.
   - Bỏ `order_failure` (đã được thay bằng `acme::classify`).
-- [ ] **Bước 4: Chạy lại lệnh bước 2.** Kỳ vọng: PASS. Sau đó chạy `cargo tree -i rustls-acme`. Kỳ vọng: "did not match any packages".
+- [ ] **Bước 4: Chạy lại lệnh bước 2** (lần đầu không có `--locked` để `Cargo.lock` bỏ `rustls-acme`). Kỳ vọng: PASS. Sau đó chạy `cargo tree -i rustls-acme`. Kỳ vọng: "did not match any packages".
 - [ ] **Bước 5: Commit** `refactor(sharing): serve IP certificates without rustls-acme`.
 
 ---
@@ -262,7 +275,8 @@ async fn echo_reads_a_trimmed_ipv4_body_only() {
     - Các khoá verified/expiry/issued/failures/retry_at đã bị xoá
     - `public_origin` là IP mới
   - `previous_origins_keep_ten_newest_first`: 12 lần đổi → 10 mục, mục đầu là IP vừa bị thay.
-  - `flapping_ip_readdresses_at_most_once_per_cycle` (Review Focus 1): script luân phiên `1.1.1.1`/`9.9.9.9`. Qua 3 chu kỳ, số lần đổi địa chỉ ≤ 3, và không có hai lần đổi trong cùng một chu kỳ.
+  - `flapping_ip_never_readdresses` (Review Focus 1): script luân phiên `1.1.1.1`/`9.9.9.9`/`1.1.1.1`/… Qua 4 chu kỳ, địa chỉ vẫn là `1.1.1.1` và `change` vẫn `None`. Chỉ đổi khi **hai lần đọc liên tiếp** cùng ra IP mới. Riêng lần đầu chưa có địa chỉ thì nhận ngay.
+  - `ip_change_needs_two_consecutive_readings`: script `1.1.1.1`, `9.9.9.9`, `9.9.9.9` → đổi địa chỉ sau chu kỳ thứ ba, không đổi sau chu kỳ thứ hai.
   - `sharing_router_accepts_only_current_ip_host` (Review Focus 3): router của `1.1.1.1` → `Host: 1.1.1.1` 200, `1.1.1.1:443` 200, `1.1.1.1:8443` 404, `9.9.9.9` 404, `/settings` 404.
   - `disable_forget_and_shutdown_release_the_mapping`: mỗi thao tác làm `releases()` tăng 1.
   - `dismiss_change_clears_the_notice`: settings và `status().change` đều rỗng; khởi động lại vẫn rỗng.
@@ -270,7 +284,9 @@ async fn echo_reads_a_trimmed_ipv4_body_only() {
 - [ ] **Bước 2: Chạy** `cargo test --locked --bin tube2pod -- sharing::runtime state::`. Kỳ vọng: FAIL.
 - [ ] **Bước 3: Cài đặt.**
   - Worker mạng thay worker DNS và giữ cơ chế `DnsRefresh` (đổi tên thành `NetworkRefresh`). Lần chạy đầu sau `Enable` hoặc sau `Resume { check_now: true }` gọi `discover(true)`; các chu kỳ sau gọi `discover(false)`.
-  - Mỗi chu kỳ: cập nhật `status.network` (với `checked_at = now_ts()`). Nếu `ip` khác `status.address` thì `tokio::spawn(runtime.readdress(state, ip))` và không chờ kết quả.
+  - Làm một commit riêng trước: chỉ đổi tên và đổi kiểu cơ học trong test cũ (subdomain → IP, Duck DNS giả → `FakeNetwork`), sau đó mới đổi hành vi. Nhờ vậy, khẳng định nào bị nới lỏng sẽ lộ ra trong diff.
+  - Mỗi chu kỳ: cập nhật `status.network` (với `checked_at = now_ts()`). Nếu `ip` khác `status.address` và bằng IP đọc được ở chu kỳ trước (worker giữ `pending: Option<Ipv4Addr>`), hoặc `status.address` còn `None`, thì `tokio::spawn(runtime.readdress(state, ip))` và không chờ kết quả. `choose` chỉ trả IP công khai, nên IP riêng hay CGNAT không bao giờ gây đổi địa chỉ.
+  - Không xoá cache chứng chỉ khi đổi địa chỉ. Cache được khoá theo IP, nên khi quay về IP cũ mà chứng chỉ còn hạn thì dùng lại.
   - `readdress` chạy trong `transition`:
     1. Bỏ qua nếu chia sẻ đã tắt, hoặc địa chỉ đã bằng `ip`.
     2. Trong một transaction: ghi `sharing_public_ip`; nếu có địa chỉ cũ thì đẩy origin cũ vào đầu danh sách (cắt còn 10) và ghi `AddressChange` mới. Nếu `change` đang có `to == None` (do migration) thì chỉ điền `to`.
