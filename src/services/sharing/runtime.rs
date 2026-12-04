@@ -488,8 +488,9 @@ impl Runtime {
                     address != Some(*ip) && (address.is_none() || previous == Some(*ip))
                 });
                 let decision = refresh.publish(covered, candidate).await;
-                // Recheck owns the transition and handles the decision for its own poll.
-                if candidate.is_some() && !manual {
+                // Recheck may also consume this decision while it owns the transition lock.
+                // If it timed out, the worker still hands off to the guarded transition.
+                if candidate.is_some() {
                     let runtime = runtime.clone();
                     let app = app.clone();
                     let generation = refresh.clone();
@@ -2704,6 +2705,57 @@ pub(crate) mod tests {
         assert_eq!(decision.candidate, Some(SECOND));
         wait_for_address(&state, SECOND).await;
         state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn i8_late_manual_confirmation_is_committed_once_unless_disable_wins() {
+        for disable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let network = GatedNetwork::new(fake([FIRST, SECOND, SECOND]), 3);
+            let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+            state.sharing.enable(state.clone()).await.unwrap();
+            assert_eq!(next_check(&state).await, None);
+            let app = state.clone();
+            let recheck = tokio::spawn(async move { app.sharing.recheck(app.clone()).await });
+            network.wait_until_entered().await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(41)).await;
+            tokio::time::resume();
+            let _ = tokio::time::timeout(Duration::from_secs(2), recheck)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(state.sharing.status().address, Some(FIRST));
+            if disable {
+                let app = state.clone();
+                let stop = tokio::spawn(async move { app.sharing.disable(&app.pool).await });
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while state.sharing.status().enabled {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                network.resume.notify_one();
+                stop.await.unwrap().unwrap();
+                assert!(!state.sharing.status().enabled);
+                assert_eq!(state.sharing.status().address, Some(FIRST));
+                assert!(state.sharing.status().change.is_none());
+                assert!(state.sharing.workers.lock().await.is_none());
+            } else {
+                network.resume.notify_one();
+                wait_for_address(&state, SECOND).await;
+                assert_eq!(state.sharing.previous_origins(), ["https://1.1.1.1"]);
+                assert_eq!(
+                    settings::get(&state.pool, PUBLIC_IP)
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some("9.9.9.9")
+                );
+            }
+            state.sharing.shutdown().await;
+        }
     }
 
     #[tokio::test]
