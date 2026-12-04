@@ -26,14 +26,15 @@
         }
       }
     }
+    final key = Uri.tryParse(rewritten)?.toString() ?? rewritten;
     if (rewritten != url) {
-      if (seen.add(rewritten)) {
+      if (seen.add(key)) {
         result.add(rewritten);
-        rewrittenUrls.add(rewritten);
+        rewrittenUrls.add(key);
       }
-    } else if (!rewrittenUrls.contains(rewritten)) {
+    } else if (!rewrittenUrls.contains(key)) {
       result.add(rewritten);
-      seen.add(rewritten);
+      seen.add(key);
     }
   }
   return (urls: result, changed: changed);
