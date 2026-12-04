@@ -606,6 +606,7 @@ mod tests {
         .render()
         .unwrap();
         assert!(page.contains("Quy tắc mở cổng do Tube2Pod tự tạo sẽ được gỡ khi dừng Tube2Pod hoặc tự hết hạn sau 1 giờ. Nếu bạn đã tự chuyển tiếp cổng 443 trên router, hãy tự gỡ quy tắc đó."));
+        assert!(!page.contains(concat!("Duck", " DNS")));
         state.sharing.shutdown().await;
     }
 
@@ -637,6 +638,7 @@ mod tests {
         assert!(page.contains("0 show"));
         assert!(page.contains("0 tập"));
         assert!(page.contains("3.1 KB"));
+        assert!(!page.contains(concat!("Duck", " DNS")));
         assert!(page.contains("Điện thoại đã ghép nối sẽ mất kết nối."));
         assert!(page.contains("cổng 443"));
         assert!(page.contains("Quy tắc mở cổng do Tube2Pod tự tạo sẽ được gỡ khi dừng Tube2Pod hoặc tự hết hạn sau 1 giờ."));
