@@ -464,7 +464,7 @@ Tài liệu cần nêu đủ các ý sau:
   - Nếu staging từ chối TLS-ALPN-01 cho IP: **dừng lại và báo**. Phương án thay thế là HTTP-01, cần cổng 80; phương án này đã bị loại ở bản thiết kế.
 - [ ] **Production.** Bỏ `ACME_DIRECTORY` và bấm **Kiểm tra lại**. Đạt khi trang hiện "Đã xác minh từ Internet lúc …".
 - [ ] **Từ 4G/5G (tắt Wi-Fi):** mở feed và ảnh bìa, phát và tua MP3. Thêm feed vào Apple Podcasts và Pocket Casts (hoặc Overcast), rồi phát một tập trên mỗi app.
-- [ ] **Đổi IP:** khởi động lại kết nối WAN của router, hoặc nhờ nhà mạng cấp IP mới. Trong ≤ 5 phút, hai trang hiện thông báo đổi IP và chứng chỉ mới được cấp. App mobile, khi kết nối lại máy nhà, báo đã cập nhật show, và feed phát được ở link mới.
+- [ ] **Đổi IP:** khởi động lại kết nối WAN của router, hoặc nhờ nhà mạng cấp IP mới. Trong khoảng 6 phút (5 phút một lần kiểm tra, cộng 60 giây để xác nhận IP mới), hai trang hiện thông báo đổi IP và việc xin chứng chỉ mới bắt đầu. Thời gian Let's Encrypt cấp chứng chỉ không tính vào giới hạn này. Ghi lại cả hai thời điểm. App mobile, khi kết nối lại máy nhà, báo đã cập nhật show, và feed phát được ở link mới.
 - [ ] **UPnP tắt:** tắt UPnP trên router rồi bấm Kiểm tra lại. Trang hiện câu `NoGateway` và hướng dẫn mở cổng bằng tay.
 - [ ] **Tắt chia sẻ:** bấm Tắt. Mapping "Tube2Pod" biến mất khỏi bảng UPnP của router.
 - [ ] **Nâng cấp:** cài bản cũ, bật Duck DNS, rồi nâng cấp lên bản này. Chia sẻ ở trạng thái tắt, có thông báo địa chỉ cũ. Bấm Bật thì nhận link IP.
