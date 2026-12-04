@@ -32,8 +32,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, Mutex, Notify, OwnedMutexGuard},
-    task::{JoinError, JoinHandle},
+    sync::{mpsc, watch, Mutex, Notify, OwnedMutexGuard},
+    task::JoinHandle,
     time::Instant,
 };
 use url::Url;
@@ -53,6 +53,10 @@ const FAILURES: &str = "sharing_cert_failures";
 const RETRY_AT: &str = "sharing_retry_at";
 const CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const CONFIRM_INTERVAL: Duration = Duration::from_secs(60);
+// Leave time for one in-flight request to finish, then reconcile even a lost Add response.
+const ROUTER_DRAIN: Duration = Duration::from_secs(3);
+const ROUTER_CLEANUP: Duration = Duration::from_secs(7);
+pub(crate) const SHUTDOWN_BUDGET: Duration = Duration::from_secs(16);
 const MAX_PREVIOUS: usize = 10;
 
 #[derive(Clone, Default)]
@@ -126,6 +130,7 @@ pub struct Runtime {
     // Serialize certificate writes with reconfiguration and reject retired IP events.
     accept_certificates: Mutex<bool>,
     network: OnceLock<Arc<dyn Network>>,
+    shutting_down: watch::Sender<bool>,
     #[cfg(test)]
     cache_write_pause: std::sync::Mutex<Option<Arc<tls::tests::CacheWritePause>>>,
 }
@@ -220,7 +225,7 @@ impl Runtime {
         pool: &SqlitePool,
         expected: AddressChange,
     ) -> AppResult<()> {
-        let workers = self.workers.clone().lock_owned().await;
+        let workers = self.lock_transition().await?;
         let meta = self.meta.clone();
         let pool = pool.clone();
         tokio::spawn(async move {
@@ -251,11 +256,31 @@ impl Runtime {
     async fn transition<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
         self: &Arc<Self>,
         run: impl FnOnce(Arc<Self>, OwnedMutexGuard<Option<Workers>>) -> F,
-    ) -> Result<T, JoinError> {
+    ) -> anyhow::Result<T> {
         // Acquire in caller order. After acceptance, the detached task owns the
         // lock through retirement and commit, even if its caller disconnects.
-        let workers = self.workers.clone().lock_owned().await;
-        tokio::spawn(run(self.clone(), workers)).await
+        let workers = self.lock_transition().await?;
+        Ok(tokio::spawn(run(self.clone(), workers)).await?)
+    }
+
+    async fn lock_transition(&self) -> anyhow::Result<OwnedMutexGuard<Option<Workers>>> {
+        tokio::select! {
+            biased;
+            _ = self.shutdown_requested() => anyhow::bail!("Tube2Pod đang dừng."),
+            workers = self.workers.clone().lock_owned() => Ok(workers),
+        }
+    }
+
+    pub(crate) fn begin_shutdown(&self) {
+        self.shutting_down.send_replace(true);
+    }
+
+    async fn shutdown_requested(&self) {
+        let _ = self
+            .shutting_down
+            .subscribe()
+            .wait_for(|requested| *requested)
+            .await;
     }
 
     pub async fn migrate_legacy(pool: &SqlitePool, data_dir: &Path) -> AppResult<()> {
@@ -358,7 +383,7 @@ impl Runtime {
             }
             return Ok(());
         }
-        *workers = Some(self.activate(state, metadata, check_now, check_now).await);
+        *workers = self.activate(state, metadata, check_now, check_now).await;
         Ok(())
     }
 
@@ -377,7 +402,7 @@ impl Runtime {
             }
             // Same-IP events queued by the retiring worker remain authoritative.
             let metadata = read_metadata(&state.pool).await?;
-            *workers = Some(runtime.activate(&state, metadata, true, false).await);
+            *workers = runtime.activate(&state, metadata, true, false).await;
             Ok(())
         })
         .await
@@ -390,14 +415,18 @@ impl Runtime {
         mut metadata: Metadata,
         check_echo: bool,
         check_now: bool,
-    ) -> Workers {
+    ) -> Option<Workers> {
         let network = self.network.get_or_init(|| {
             Arc::new(Igd::new(
                 state.cfg.public_ip_url.clone(),
                 state.cfg.bind_sharing.port(),
             ))
         });
-        let discovery = network.discover(check_echo).await;
+        let discovery = tokio::select! {
+            biased;
+            _ = self.shutdown_requested() => return None,
+            discovery = network.discover(check_echo) => discovery,
+        };
         let ip = discovery.ip;
         metadata.status.network = network_state(&discovery, Mapping::Unknown);
         if let Some(ip) = ip.filter(|_| metadata.status.address.is_none()) {
@@ -418,8 +447,10 @@ impl Runtime {
         let address = metadata.status.address;
         *self.meta.write().unwrap() = metadata;
         *self.accept_certificates.lock().await = true;
-        self.start(state, address, ip, check_now, None, Some(discovery))
-            .await
+        Some(
+            self.start(state, address, ip, check_now, None, Some(discovery))
+                .await,
+        )
     }
 
     async fn start(
@@ -473,6 +504,7 @@ impl Runtime {
                 tokio::select! {
                     biased;
                     _ = refresh.stop.notified() => break,
+                    _ = runtime.shutdown_requested() => break,
                     _ = refresh.wake.notified() => {
                         if refresh.begin() == last { continue; }
                     },
@@ -798,7 +830,11 @@ impl Runtime {
                 }
             }
             // Finish network discovery before asking ACME to validate.
-            let refreshed = refresh.refresh().await;
+            let refreshed = tokio::select! {
+                biased;
+                _ = self.shutdown_requested() => return Ok(()),
+                refreshed = refresh.refresh() => refreshed,
+            };
             if let Some(decision) = refreshed.filter(|decision| decision.candidate.is_some()) {
                 if let Some((ip, listener)) = restart.take() {
                     workers.as_mut().unwrap().https =
@@ -914,28 +950,46 @@ impl Runtime {
 
     /// Stop work for process shutdown without changing the user's preference.
     pub async fn shutdown(self: &Arc<Self>) {
-        if let Err(error) = self
-            .transition(|runtime, mut workers| async move {
-                runtime.meta.write().unwrap().status.enabled = false;
-                runtime.stop_workers(&mut workers, false).await;
-            })
-            .await
-        {
-            tracing::error!(%error, "Không dừng được chia sẻ ra Internet.");
+        self.begin_shutdown();
+        let runtime = self.clone();
+        // Like other accepted transitions, finish retirement if the caller is cancelled.
+        let cleanup = tokio::spawn(async move {
+            let mut workers = runtime.workers.lock().await;
+            runtime.meta.write().unwrap().status.enabled = false;
+            runtime.stop_workers(&mut workers, false).await;
+        });
+        match tokio::time::timeout(SHUTDOWN_BUDGET, cleanup).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(%error, "Không dừng được chia sẻ ra Internet."),
+            Err(_) => {
+                tracing::warn!("Hết thời gian dừng chia sẻ ra Internet; hãy kiểm tra router.")
+            }
         }
     }
 
     async fn release_mapping(&self) {
         if let Some(network) = self.network.get() {
-            network.release().await;
+            if tokio::time::timeout(ROUTER_CLEANUP, network.release())
+                .await
+                .is_err()
+            {
+                tracing::warn!("Hết thời gian dọn chuyển tiếp cổng 443; hãy kiểm tra router.");
+            }
         }
     }
 
     async fn update_network(&self, refresh: &NetworkRefresh, discovery: Discovery) {
         let bound = refresh.bound.lock().await;
         let network = self.network.get().expect("network initialized");
-        if !refresh.retiring.load(Ordering::Acquire) {
-            let mapping = network.maintain(&discovery, *bound).await;
+        if !refresh.retiring.load(Ordering::Acquire) && !*self.shutting_down.borrow() {
+            let maintain = network.maintain(&discovery, *bound);
+            tokio::pin!(maintain);
+            let mapping = tokio::select! {
+                biased;
+                _ = self.shutdown_requested() => tokio::time::timeout(ROUTER_DRAIN, &mut maintain)
+                    .await.unwrap_or(Mapping::ListenerUnavailable),
+                mapping = &mut maintain => mapping,
+            };
             self.meta.write().unwrap().status.network = network_state(&discovery, mapping);
         }
         *refresh.latest_probe.write().unwrap() = Some(discovery);
@@ -953,7 +1007,16 @@ impl Runtime {
                 .store(true, Ordering::Release);
             workers.recheck_network.stop.notify_one();
             // Keep our exact TCP socket reserved until reconciled, or hand it to the next IP.
-            let _ = workers.network.await;
+            tokio::select! {
+                biased;
+                _ = &mut workers.network => {},
+                _ = self.shutdown_requested() => {
+                    if tokio::time::timeout(ROUTER_DRAIN, &mut workers.network).await.is_err() {
+                        workers.network.abort();
+                        let _ = workers.network.await;
+                    }
+                }
+            }
             if !keep_socket {
                 self.release_mapping().await;
                 workers.socket = None;
@@ -1682,6 +1745,72 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn cancelled_forget_removes_settings_and_cache() {
         check_cancelled_stop(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn i4_shutdown_releases_before_a_stalled_recheck_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = GatedNetwork::new(fake([FIRST]), 2);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        state.sharing.enable(state.clone()).await.unwrap();
+        let refresh = active_refresh(&state).await;
+        let app = state.clone();
+        let recheck = tokio::spawn(async move { app.sharing.recheck(app.clone()).await });
+        network.wait_until_entered().await;
+        let app = state.clone();
+        let stop = tokio::spawn(async move { app.sharing.shutdown().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !refresh.retiring.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown waited on Recheck rather than retiring workers");
+        // The router never replies. Advance its drain deadline without advancing filesystem I/O.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), stop)
+            .await
+            .expect("shutdown did not reconcile the stalled router")
+            .unwrap();
+        assert_eq!(
+            network.inner.releases(),
+            1,
+            "router reconciliation precedes shutdown return"
+        );
+        assert!(
+            state.sharing.enable(state.clone()).await.is_err(),
+            "shutdown must reject new transitions"
+        );
+        assert!(state.sharing.workers.lock().await.is_none());
+        assert_eq!(
+            settings::get(&state.pool, ENABLED)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        let _ = recheck.await.unwrap();
+    }
+
+    pub(crate) async fn run_stalled_sharing_child(dir: &Path) {
+        let network = GatedNetwork::new(fake([FIRST]), 2);
+        let state = setup(dir, "127.0.0.1:0", None, network.clone()).await;
+        state.sharing.enable(state.clone()).await.unwrap();
+        let app = state.clone();
+        let recheck = tokio::spawn(async move { app.sharing.recheck(app.clone()).await });
+        network.wait_until_entered().await;
+        std::fs::write(dir.join("router-pending"), "").unwrap();
+        crate::desktop_pipe_closed().await;
+        std::fs::write(dir.join("pipe-closed"), "").unwrap();
+        while !dir.join("proceed").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        state.sharing.shutdown().await;
+        assert_eq!(network.inner.releases(), 1);
+        std::fs::write(dir.join("router-released"), "").unwrap();
+        let _ = recheck.await.unwrap();
     }
 
     #[tokio::test]
