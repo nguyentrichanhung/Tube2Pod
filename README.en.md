@@ -17,11 +17,11 @@ Direct home publishing requires no Tailscale or relay server.
 - Manage shows, episodes, queues, artwork and a separate RSS feed for each show.
 - Preview audio, publish episodes and filter the library; light, dark and system themes.
 - Pair the mobile app on your LAN using a one-use QR code; administration stays at home.
-- Publish over built-in HTTPS: Tube2Pod updates Duck DNS and renews certificates. You do not need Caddy for a Duck DNS hostname.
+- Share podcasts over built-in HTTPS using public IPv4, without Caddy.
 
 ```text
 YouTube → yt-dlp → ffmpeg → MP3 + SQLite on your home machine
-Listener → Duck DNS hostname over HTTPS → router (TCP 443) → Tube2Pod :8443
+Listener → public IP over HTTPS → router (TCP 443) → Tube2Pod :8443
 Owner    → http://localhost:8402 → management website
 ```
 
@@ -75,7 +75,6 @@ The desktop installer downloads media tools; manual installation below is only f
 | Standalone `yt-dlp` | Previewing/downloading audio | [Official releases](https://github.com/yt-dlp/yt-dlp#release-files) |
 | `ffmpeg` and `ffprobe` | Converting and inspecting MP3 | [FFmpeg Downloads](https://ffmpeg.org/download.html) |
 | Public IP and permission to configure the router | Built-in sharing from home | Forward TCP 443 to Tube2Pod |
-| Duck DNS account | Hostname for built-in sharing | [Duck DNS](https://www.duckdns.org/) |
 
 Use `yt-dlp_linux` for Linux x64, `yt-dlp_macos` for macOS and `yt-dlp.exe` for Windows. A `pip install --user` entrypoint can lose its Python module because Tube2Pod gives yt-dlp a separate HOME/cache; prefer standalone binaries. Allow enough disk space for audio and keep the machine running while listeners connect. Rust is unnecessary when using a suitable prebuilt package.
 
@@ -97,20 +96,22 @@ The Windows and macOS installers are unsigned. [Manual installation and portable
 3. Open **Create episode / Tạo tập**, paste an authorized YouTube URL, select the show, wait for the preview and choose an audio track.
 4. Click **Tạo tập** and watch the queue. When **Ready / Sẵn sàng**, open the episode to preview it.
 5. Open the show's **Feed RSS** tab, complete its checklist, enable RSS and publish ready episodes. Enabling RSS requires a valid public origin, such as the address from built-in sharing.
-6. Copy the **complete feed URL** into your podcast app. For Apple submission, use [Apple Podcasts Connect](https://podcastsconnect.apple.com/).
+6. Copy the **complete feed URL** to follow it by URL in a podcast app. IP feeds are not for submission to the Apple Podcasts directory; playback in Apple Podcasts has not yet been verified.
 
 To pair a phone on the same Wi-Fi, open **Connection / Kết nối → Tạo mã ghép cặp** and scan with Tube2Pod's mobile app. Generate a new QR per device; codes expire and are single-use. Revoke devices on the same page. See the [mobile app README](apps/mobile/README.md).
 
 <a id="https"></a>
-## Home HTTPS and a free hostname
+## Home HTTPS sharing by IP
 
-1. On the Tube2Pod machine, open **Cài đặt → Chia sẻ ra Internet** (Settings → Share on the Internet). Create a hostname at [Duck DNS](https://www.duckdns.org/), enter the name before `.duckdns.org` and your token, then select **Bật** (Enable). Keep the token private.
-2. On the router, forward **external TCP 443 → the Tube2Pod machine's LAN address on port 8443**, as shown on the sharing page. Reserve the machine's LAN address on the router and allow Tube2Pod through the firewall. **Do not forward ports 8400–8403 to the Internet.**
-3. Select **Kiểm tra lại** (Check again); if asked to wait, use the time shown on the page. Tube2Pod updates Duck DNS and issues and renews HTTPS certificates automatically. Enable the show's RSS feed and copy the complete feed URL. Test the feed, artwork and MP3 playback on 4G/5G or another outside network; localhost does not prove Internet access.
+On the Tube2Pod machine open **Cài đặt → Chia sẻ ra Internet**, then select **Bật chia sẻ**. The consent says: “Tube2Pod sẽ mở cổng 443 trên router và công khai feed, file MP3 và ảnh bìa qua IP nhà bạn”. Tube2Pod uses UPnP to open TCP 443 with a one-hour lease, renewed while running, and obtains and renews an HTTPS certificate.
 
-If your ISP uses **CGNAT**, forwarding a port on your home router usually is not enough. Ask your ISP about a public IP. Tube2Pod does not yet include an Internet tunnel.
+If UPnP is unavailable or cannot open the port, manually forward TCP `443 → <LAN IP>:8443` (use the configured `BIND_SHARING` port if different). Allow traffic through the firewall; never forward ports 8400–8403 to the Internet. Select **Kiểm tra lại** after configuring. If the machine has a direct public IP, open port 443 in its firewall and forward it to the sharing port.
 
-Already using a custom domain? Keep Caddy and set `PUBLIC_BASE_URL` to your HTTPS origin. It takes priority over built-in sharing and relay, and disables the built-in listener. See the [detailed HTTPS guide (Vietnamese)](deploy/direct-https.md).
+Enable the feed and test feed, artwork, playback and seeking over 4G/5G or another outside network. Home Wi-Fi may fail to open the public link if the router lacks NAT loopback; localhost does not prove Internet access. CGNAT or double NAT can prevent incoming connections: ask your ISP for public IPv4. An IP mismatch can be caused by a VPN and does not itself block certificate issuance.
+
+When the IP changes, the old link stops working: send listeners the new link. The mobile app updates home feeds when it reconnects. When upgrading from legacy hostname-based sharing, built-in sharing is disabled; select **Bật chia sẻ** again and send listeners the new link. Your old Duck DNS link will stop working, and you may delete your old subdomain. A full data-directory backup contains certificate keys, so keep it private; SQLite backups do not contain these keys.
+
+For a custom domain, use Caddy and set `PUBLIC_BASE_URL`; it takes priority over built-in sharing and relay. See the [HTTPS guide](deploy/direct-https.md).
 
 <a id="operations"></a>
 ## Operations, backup and upgrades
@@ -152,7 +153,7 @@ Cleanup runs at startup and every 24 hours:
 
 - Unreferenced/superseded audio: 7 days by default (`retention_old_audio_days`); every episode's current audio is retained. Versioned files linked to an episode use its `updated_at`; orphan files use mtime.
 - Temporary directories for `failed/cancelled/ready/published` episodes and orphan UUIDs: 24 hours by default (`retention_tmp_hours`), based on mtime. Queued/running episodes, `tmp/yt-dlp` and non-UUID directories are skipped. Both retention settings have a minimum of one day/hour respectively.
-- Canonical transcripts are not removed by retention. Automatic SQLite backups under `backups/` contain neither audio nor the Duck DNS token. Keep full-data backups private: they can include the token and certificate keys.
+- Canonical transcripts are not removed by retention. SQLite backups in `backups/` contain neither audio nor certificate keys; keep full-data backups private.
 
 Rotating an RSS token invalidates the old URL immediately. Changing hostnames may break subscriptions; redirect only while you still control the old endpoint. Existing relay installations retain their [deployment guide](deploy/relay.md).
 
