@@ -1,6 +1,7 @@
 use std::{
     net::{IpAddr, Ipv4Addr},
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use instant_acme::{
@@ -11,9 +12,13 @@ use rcgen::{CertificateParams, CustomExtension, DistinguishedName, KeyPair, SanT
 use rustls::{
     crypto::ring::sign::any_supported_type, pki_types::PrivatePkcs8KeyDer, sign::CertifiedKey,
 };
+use tokio::time::timeout;
 use url::Url;
 
 use super::tls::CertFailure;
+
+// RetryPolicy only bounds polling delays, not network requests.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(super) fn reverse_name(ip: Ipv4Addr) -> String {
     let [a, b, c, d] = ip.octets();
@@ -72,6 +77,16 @@ impl ChallengeSlot {
 
 // The listener worker runs one order at a time per challenge slot.
 pub(super) async fn order(
+    account: &Account,
+    ip: Ipv4Addr,
+    slot: &ChallengeSlot,
+) -> Result<String, CertFailure> {
+    timeout(ATTEMPT_TIMEOUT, order_once(account, ip, slot))
+        .await
+        .map_err(|_| classify(&Error::Timeout(None)))?
+}
+
+async fn order_once(
     account: &Account,
     ip: Ipv4Addr,
     slot: &ChallengeSlot,
@@ -137,30 +152,37 @@ pub(super) async fn account(
     saved: Option<&[u8]>,
     #[cfg(test)] root: Option<&std::path::Path>,
 ) -> anyhow::Result<(Account, Option<Vec<u8>>)> {
-    #[cfg(test)]
-    let builder = match root {
-        Some(root) => Account::builder_with_root(root)?,
-        None => Account::builder()?,
-    };
-    #[cfg(not(test))]
-    let builder = Account::builder()?;
+    timeout(ATTEMPT_TIMEOUT, async {
+        let builder = || {
+            #[cfg(test)]
+            if let Some(root) = root {
+                return Account::builder_with_root(root);
+            }
+            Account::builder()
+        };
 
-    // The caller scopes cached credentials to the directory; they carry its URL.
-    if let Some(credentials) = saved.and_then(|bytes| serde_json::from_slice(bytes).ok()) {
-        return Ok((builder.from_credentials(credentials).await?, None));
-    }
-    let (account, credentials) = builder
-        .create(
-            &NewAccount {
-                contact: &[],
-                terms_of_service_agreed: true,
-                only_return_existing: false,
-            },
-            directory.to_string(),
-            None,
-        )
-        .await?;
-    Ok((account, Some(serde_json::to_vec(&credentials)?)))
+        // The caller scopes cached credentials to the directory; they carry its URL.
+        if let Some(credentials) = saved.and_then(|bytes| serde_json::from_slice(bytes).ok()) {
+            match builder()?.from_credentials(credentials).await {
+                Ok(account) => return Ok((account, None)),
+                Err(Error::KeyRejected) => {} // Local cache corruption, not a CA failure.
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let (account, credentials) = builder()?
+            .create(
+                &NewAccount {
+                    contact: &[],
+                    terms_of_service_agreed: true,
+                    only_return_existing: false,
+                },
+                directory.to_string(),
+                None,
+            )
+            .await?;
+        Ok((account, Some(serde_json::to_vec(&credentials)?)))
+    })
+    .await?
 }
 
 #[cfg(test)]
@@ -175,6 +197,169 @@ mod tests {
 
     const IP: Ipv4Addr = Ipv4Addr::new(1, 2, 3, 4);
     const SNI: &str = "4.3.2.1.in-addr.arpa";
+
+    // Loopback CA with just enough endpoints to restore/create an account and start validation.
+    async fn test_ca() -> (url::Url, tempfile::NamedTempFile, Arc<tokio::sync::Notify>) {
+        use axum::{http::Uri, response::IntoResponse, Json, Router};
+        use serde_json::json;
+
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let base = url::Url::parse(&format!("https://{}/", socket.local_addr().unwrap())).unwrap();
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let root = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(root.path(), cert.pem()).unwrap();
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
+            cert.pem().into_bytes(),
+            key_pair.serialize_pem().into_bytes(),
+        )
+        .await
+        .unwrap();
+        let server = axum_server::from_tcp_rustls(socket, tls).unwrap();
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        let app = Router::new().fallback({
+            let base = base.clone();
+            let stalled = stalled.clone();
+            move |uri: Uri| {
+                let url = |path: &str| base.join(path).unwrap().to_string();
+                let account_id = url("account/1");
+                let order_id = url("order/1");
+                let stalled = stalled.clone();
+                let body = match uri.path() {
+                    "/directory" => json!({
+                        "newNonce": url("nonce"), "newAccount": url("new-account"),
+                        "newOrder": url("new-order"), "meta": { "profiles": { "shortlived": "IP" } }
+                    }),
+                    "/new-order" => json!({
+                        "status": "pending", "authorizations": [url("auth")],
+                        "finalize": url("finalize")
+                    }),
+                    "/auth" => json!({
+                        "status": "pending", "identifier": { "type": "ip", "value": IP.to_string() },
+                        "challenges": [{ "type": "tls-alpn-01", "status": "pending",
+                            "token": "test-token", "url": url("challenge") }]
+                    }),
+                    _ => json!({}),
+                };
+                async move {
+                    match uri.path() {
+                        "/challenge" | "/stalled-directory" => {
+                            stalled.notify_one();
+                            std::future::pending().await
+                        }
+                        "/new-account" => ([("location", account_id)], Json(body)).into_response(),
+                        "/new-order" => (
+                            [("location", order_id), ("replay-nonce", "test-nonce".into())],
+                            Json(body),
+                        )
+                            .into_response(),
+                        _ => ([("replay-nonce", "test-nonce")], Json(body)).into_response(),
+                    }
+                }
+            }
+        });
+        tokio::spawn(server.serve(app.into_make_service()));
+        (base, root, stalled)
+    }
+
+    #[tokio::test]
+    async fn malformed_cached_key_creates_new_account() {
+        let (base, root, _) = test_ca().await;
+        let directory = base.join("directory").unwrap();
+        let saved = serde_json::json!({
+            "id": base.join("account/old").unwrap().as_str(),
+            "key_pkcs8": "AAAA",
+            "directory": directory.as_str()
+        });
+        let saved = serde_json::to_vec(&saved).unwrap();
+        let (_, replacement) = super::account(&directory, Some(&saved), Some(root.path()))
+            .await
+            .unwrap();
+        let replacement = replacement.expect("malformed cached key must be replaced");
+        let (_, updated) = super::account(&directory, Some(&replacement), Some(root.path()))
+            .await
+            .unwrap();
+        assert!(updated.is_none(), "replacement credentials must restore");
+    }
+
+    #[tokio::test]
+    async fn failed_directory_fetch_does_not_replace_valid_credentials() {
+        let (base, root, _) = test_ca().await;
+        let directory = base.join("directory").unwrap();
+        let (_, saved) = super::account(&directory, None, Some(root.path()))
+            .await
+            .unwrap();
+        let mut saved: serde_json::Value = serde_json::from_slice(&saved.unwrap()).unwrap();
+        saved["directory"] = base.join("bad-directory").unwrap().as_str().into();
+        let saved = serde_json::to_vec(&saved).unwrap();
+        let error = super::account(&directory, Some(&saved), Some(root.path()))
+            .await
+            .err()
+            .expect("directory error must be propagated");
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::Json(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stalled_order_times_out_and_clears_published_challenge() {
+        use std::time::Duration;
+        use tokio::time::{advance, pause, timeout};
+
+        let (base, root, stalled) = test_ca().await;
+        let (account, _) =
+            super::account(&base.join("directory").unwrap(), None, Some(root.path()))
+                .await
+                .unwrap();
+        let slot = Arc::new(ChallengeSlot::default());
+        let worker_slot = slot.clone();
+        let worker = tokio::spawn(async move { super::order(&account, IP, &worker_slot).await });
+        timeout(Duration::from_secs(5), stalled.notified())
+            .await
+            .unwrap();
+        assert!(slot.get(SNI).is_some());
+
+        pause();
+        advance(Duration::from_secs(120)).await;
+        let result = timeout(Duration::from_secs(1), worker)
+            .await
+            .expect("stalled order must return before the watchdog")
+            .unwrap();
+        assert!(matches!(result, Err(CertFailure::Other(_))));
+        assert!(slot.get(SNI).is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_account_attempt_times_out() {
+        use std::time::Duration;
+        use tokio::time::{advance, pause, timeout};
+
+        let (base, root, stalled) = test_ca().await;
+        let worker = tokio::spawn(async move {
+            super::account(
+                &base.join("stalled-directory").unwrap(),
+                None,
+                Some(root.path()),
+            )
+            .await
+        });
+        timeout(Duration::from_secs(5), stalled.notified())
+            .await
+            .unwrap();
+
+        pause();
+        advance(Duration::from_secs(120)).await;
+        let result = timeout(Duration::from_secs(1), worker)
+            .await
+            .expect("stalled account attempt must return before the watchdog")
+            .unwrap();
+        let error = result.err().expect("stalled account attempt must fail");
+        assert!(error
+            .downcast_ref::<tokio::time::error::Elapsed>()
+            .is_some());
+    }
 
     #[test]
     fn reverse_name_follows_rfc8738() {
