@@ -28,7 +28,7 @@ Thiết kế này **thay thế** cách đó.
 1. Bật chia sẻ chỉ bằng một nút, không có ô nhập nào.
 2. Khi router hỗ trợ UPnP và mạng có IPv4 công khai, link feed hoạt động từ Internet mà người dùng không phải cấu hình gì thêm.
 3. Tự gia hạn chứng chỉ 6 ngày mà không cần người dùng làm gì.
-4. Khi IP công khai đổi: trong khoảng 5 phút, app phát hiện, xin chứng chỉ cho IP mới, và báo rõ link mới ở trang Chia sẻ lẫn trang Feed RSS của từng show.
+4. Khi IP công khai đổi: app phát hiện trong khoảng 5 phút, kiểm tra lại sau 60 giây rồi bắt đầu xin chứng chỉ nếu hai lần đọc khớp nhau (tối đa khoảng 6 phút cộng thời gian kiểm tra mạng). Mốc này tính tới lúc bắt đầu xin, không tính thời gian CA cấp chứng chỉ. Link mới được báo ở trang Chia sẻ lẫn trang Feed RSS của từng show.
 5. App mobile tự cập nhật link feed của máy nhà sang IP mới khi kết nối lại server, và báo cho người dùng biết (§6.3).
 6. Khi không tự làm được, nói rõ lý do bằng ngôn ngữ thường và cách xử lý tay. Các trường hợp: router tắt UPnP, mạng bị CGNAT hoặc hai lớp NAT, cổng 443 bên ngoài đã bị chiếm.
 
@@ -95,7 +95,7 @@ Thiết kế này **thay thế** cách đó.
   - Phát hiện CGNAT/hai lớp NAT: IP WAN thuộc dải riêng hoặc `100.64.0.0/10`, hoặc lệch với IP echo.
   - Kết quả CGNAT/lệch IP **chỉ là cảnh báo**, không chặn chia sẻ hay xin chứng chỉ. Lý do: VPN hoặc Tailscale exit node có thể làm IP echo lệch dù mạng vẫn ổn. Kết quả xin chứng chỉ (Unreachable) mới là kết luận cuối.
   - Nếu IP WAN là IP công khai thì xin chứng chỉ cho IP đó. Nếu không, dùng IP echo.
-  - Chu kỳ kiểm tra giữ như `DNS_INTERVAL` hiện tại (5 phút). Nút "Kiểm tra lại" kích hoạt kiểm tra ngay.
+  - Chu kỳ kiểm tra định kỳ là 5 phút. Khi thấy IP mới, kiểm tra lại sau 60 giây để xác nhận bằng một lần đọc độc lập. Nút "Kiểm tra lại" kích hoạt kiểm tra ngay.
 - **`services/sharing/tls.rs` (viết lại phần ACME):**
   - Dùng `instant-acme`: tài khoản, `NewOrder` với `Identifier::Ip` và profile `shortlived`, challenge TLS-ALPN-01. Chứng chỉ challenge tạo bằng `rcgen`, SNI dạng `in-addr.arpa`.
   - Finalize bằng CSR từ `rcgen`.

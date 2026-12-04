@@ -52,6 +52,7 @@ const EXPIRY: &str = "sharing_cert_not_after";
 const FAILURES: &str = "sharing_cert_failures";
 const RETRY_AT: &str = "sharing_retry_at";
 const CHECK_INTERVAL: Duration = Duration::from_secs(300);
+const CONFIRM_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_PREVIOUS: usize = 10;
 
 #[derive(Clone, Default)]
@@ -460,7 +461,12 @@ impl Runtime {
         let runtime = self.clone();
         let app = state.clone();
         let network = self.network.get().expect("network initialized").clone();
-        let mut next_check = Instant::now() + CHECK_INTERVAL;
+        let mut next_check = Instant::now()
+            + if pending.is_some() && address.is_some() && pending != address {
+                CONFIRM_INTERVAL
+            } else {
+                CHECK_INTERVAL
+            };
         tokio::spawn(async move {
             let mut last = 0;
             loop {
@@ -495,7 +501,13 @@ impl Runtime {
                     });
                 }
                 last = covered;
-                next_check = Instant::now() + CHECK_INTERVAL;
+                let needs_confirmation = ip.is_some() && ip != address && candidate.is_none();
+                next_check = Instant::now()
+                    + if needs_confirmation {
+                        CONFIRM_INTERVAL
+                    } else {
+                        CHECK_INTERVAL
+                    };
             }
         })
     }
@@ -2664,6 +2676,33 @@ pub(crate) mod tests {
             assert_eq!(state.sharing.status().address, Some(FIRST));
             assert_eq!(state.sharing.status().change, None);
         }
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn i1_change_just_after_routine_poll_is_confirmed_in_one_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = fake([FIRST, FIRST, SECOND, SECOND]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network).await;
+        state.sharing.enable(state.clone()).await.unwrap();
+        assert_eq!(next_check(&state).await, None); // Change occurs just after this poll.
+        assert_eq!(next_check(&state).await, None); // First independent new reading.
+        assert_eq!(state.sharing.status().address, Some(FIRST));
+        let refresh = active_refresh(&state).await;
+        let mut finished = refresh.finished.subscribe();
+        let first = finished.borrow().sequence;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        let decision = tokio::time::timeout(
+            Duration::from_secs(2),
+            finished.wait_for(|d| d.sequence > first),
+        )
+        .await
+        .expect("confirmation should run 60 s after the first changed reading")
+        .unwrap();
+        assert_eq!(decision.candidate, Some(SECOND));
+        wait_for_address(&state, SECOND).await;
         state.sharing.shutdown().await;
     }
 
