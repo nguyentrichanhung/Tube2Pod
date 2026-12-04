@@ -149,12 +149,26 @@ class _HomeState extends State<Home> {
         connection.publicOrigin,
       );
       if (rewritten.changed > 0) {
-        await prefs.setStringList('subscribed_feed_urls', rewritten.urls);
-        subscriptionVersion++;
-        await loadSubscriptions();
-        message(
-          'Địa chỉ máy nhà đã đổi; đã cập nhật ${rewritten.changed} show',
-        );
+        try {
+          if (!await prefs.setStringList(
+            'subscribed_feed_urls',
+            rewritten.urls,
+          )) {
+            throw StateError('Không lưu được địa chỉ feed mới');
+          }
+          subscriptionVersion++;
+          message(
+            'Địa chỉ máy nhà đã đổi; đã cập nhật ${rewritten.changed} show',
+          );
+          unawaited(
+            loadSubscriptions().catchError((Object error) {
+              message(error);
+            }),
+          );
+        } catch (error) {
+          await prefs.reload();
+          message(error);
+        }
       }
       final result = await connection.request('/v1/shows') as List;
       final all = <Map<String, dynamic>>[];
@@ -282,7 +296,11 @@ class _HomeState extends State<Home> {
       'public_feed_url': url,
     };
     final items = await readFeed(url, show);
-    await prefs.setStringList('subscribed_feed_urls', [...urls, url]);
+    final current = prefs.getStringList('subscribed_feed_urls') ?? [];
+    if (current.contains(url)) {
+      throw const FormatException('Show đã được thêm');
+    }
+    await prefs.setStringList('subscribed_feed_urls', [...current, url]);
     subscriptionVersion++;
     if (mounted) {
       setState(() {

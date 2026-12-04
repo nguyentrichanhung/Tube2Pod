@@ -149,10 +149,19 @@ class ConnectionController extends ChangeNotifier {
         (data['previous_public_origins'] as List?)?.cast<String>().toList() ??
         const [];
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList('home_feed_origins', [
-      if (publicOrigin != null) publicOrigin!,
-      ...previousOrigins,
-    ]);
+    try {
+      if (!await prefs.setStringList('home_feed_origins', [
+        ?publicOrigin,
+        ...previousOrigins,
+      ])) {
+        throw StateError('Không lưu được địa chỉ máy nhà');
+      }
+    } catch (_) {
+      status = ConnectionStatus.disconnected;
+      notifyListeners();
+      await prefs.reload();
+      rethrow;
+    }
     await _save();
     status = remote ? ConnectionStatus.remote : ConnectionStatus.lan;
     notifyListeners();
