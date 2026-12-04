@@ -9,6 +9,7 @@ pub struct Config {
     pub bind_sharing: SocketAddr,
     pub acme_directory: Url,
     pub duckdns_update_url: Url,
+    pub public_ip_url: Url,
     pub bind_owner: String,
     pub public_base_url: Option<Url>,
     pub data_dir: PathBuf,
@@ -51,6 +52,10 @@ impl Config {
                 .and_then(|addr| {
                     // The router guide must name the real port, so the OS may not pick one.
                     anyhow::ensure!(addr.port() != 0, "BIND_SHARING needs a fixed port");
+                    anyhow::ensure!(
+                        !(8400..=8403).contains(&addr.port()),
+                        "BIND_SHARING uses a reserved port"
+                    );
                     Ok(addr)
                 })?,
             acme_directory: Url::parse(
@@ -65,6 +70,16 @@ impl Config {
                 &value("DUCKDNS_UPDATE_URL", Some("https://www.duckdns.org/update")).unwrap(),
             )
             .context("invalid DUCKDNS_UPDATE_URL")?,
+            public_ip_url: {
+                let url =
+                    Url::parse(&value("PUBLIC_IP_URL", Some("https://api.ipify.org")).unwrap())
+                        .context("invalid PUBLIC_IP_URL")?;
+                anyhow::ensure!(
+                    matches!(url.scheme(), "http" | "https"),
+                    "PUBLIC_IP_URL must use http or https"
+                );
+                url
+            },
             public_base_url,
             data_dir: PathBuf::from(value("DATA_DIR", Some("./data")).unwrap()),
             desktop_session: value("TUBE2POD_DESKTOP_SESSION", None).map(PathBuf::from),
@@ -82,6 +97,33 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_ip_url_defaults_and_validates_scheme() {
+        assert_eq!(
+            Config::from_lookup(env(&[]))
+                .unwrap()
+                .public_ip_url
+                .as_str(),
+            "https://api.ipify.org/"
+        );
+        assert!(Config::from_lookup(env(&[("PUBLIC_IP_URL", "ftp://x")])).is_err());
+        assert_eq!(
+            Config::from_lookup(env(&[("PUBLIC_IP_URL", "http://localhost:1234")]))
+                .unwrap()
+                .public_ip_url
+                .as_str(),
+            "http://localhost:1234/"
+        );
+    }
+
+    #[test]
+    fn sharing_bind_rejects_reserved_ports() {
+        for port in 8400..=8403 {
+            let addr = format!("0.0.0.0:{port}");
+            assert!(Config::from_lookup(env(&[("BIND_SHARING", &addr)])).is_err());
+        }
+    }
 
     #[test]
     fn sharing_bind_needs_a_fixed_port() {

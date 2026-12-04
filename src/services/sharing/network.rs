@@ -1,0 +1,708 @@
+use super::public_ip::{choose, echo, is_public, NatState};
+use async_trait::async_trait;
+use igd_next::{
+    aio::{
+        tokio::{search_gateway, Tokio},
+        Gateway, Provider,
+    },
+    AddPortError, PortMappingProtocol, RemovePortError, RequestError, SearchOptions,
+};
+use serde::Deserialize;
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    time::Duration,
+};
+use tokio::sync::Mutex;
+use url::Url;
+
+pub const LEASE_SECS: u32 = 3600;
+const EXTERNAL_PORT: u16 = 443;
+const DESCRIPTION: &str = "Tube2Pod";
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Mapping {
+    #[default]
+    Unknown,
+    Mapped,
+    Direct,
+    NoGateway,
+    PermanentOnly,
+    Conflict,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Discovery {
+    pub ip: Option<Ipv4Addr>,
+    pub lan: Option<Ipv4Addr>,
+    pub mapping: Mapping,
+    pub nat: NatState,
+}
+
+#[async_trait]
+pub trait Network: Send + Sync {
+    async fn discover(&self, check_echo: bool) -> Discovery;
+    async fn release(&self);
+}
+
+pub struct Igd {
+    echo_url: Url,
+    local_port: u16,
+    client: reqwest::Client,
+    attempt: Mutex<Option<MappingAttempt>>,
+}
+
+impl Igd {
+    pub fn new(echo_url: Url, local_port: u16) -> Self {
+        Self {
+            echo_url,
+            local_port,
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("HTTP client"),
+            attempt: Mutex::new(None),
+        }
+    }
+
+    async fn map_port(
+        &self,
+        attempt: &mut Option<MappingAttempt>,
+        gateway: Gateway<Tokio>,
+        ip: Ipv4Addr,
+    ) -> Mapping {
+        let target = SocketAddr::new(ip.into(), self.local_port);
+        if let Some(previous) = attempt.as_ref() {
+            if previous.gateway != gateway || previous.target != target {
+                let removed = previous.remove_if_owned().await;
+                if previous.gateway == gateway {
+                    if let Err(error) = removed {
+                        return error;
+                    }
+                }
+                *attempt = None;
+            }
+        }
+
+        let refresh = match read_port(&gateway).await {
+            Ok(Some(entry)) if attempt.is_some() && owns_entry(&entry, target) => true,
+            Ok(Some(entry)) => {
+                *attempt = None;
+                return if entry.enabled && entry.target() == target {
+                    Mapping::Mapped
+                } else {
+                    Mapping::Conflict
+                };
+            }
+            Ok(None) => false,
+            Err(error) => return error,
+        };
+
+        // The router can apply an add even if the response is lost or discovery is cancelled.
+        let gateway = &attempt.insert(MappingAttempt { gateway, target }).gateway;
+        match gateway_request(gateway.add_port(
+            PortMappingProtocol::TCP,
+            EXTERNAL_PORT,
+            target,
+            LEASE_SECS,
+            DESCRIPTION,
+        ))
+        .await
+        {
+            Ok(Ok(())) => Mapping::Mapped,
+            Ok(Err(error)) => {
+                let uncertain = matches!(error, AddPortError::RequestError(ref cause)
+                    if !matches!(cause, RequestError::ErrorCode(..) | RequestError::UnsupportedAction(_)));
+                if !refresh && !uncertain {
+                    *attempt = None;
+                }
+                classify_add_error(&error)
+            }
+            Err(_) => Mapping::Failed("UPnP request timed out".into()),
+        }
+    }
+}
+
+struct MappingAttempt {
+    gateway: Gateway<Tokio>,
+    target: SocketAddr,
+}
+
+impl MappingAttempt {
+    async fn remove_if_owned(&self) -> Result<(), Mapping> {
+        if read_port(&self.gateway)
+            .await?
+            .is_some_and(|entry| owns_entry(&entry, self.target))
+        {
+            // IGD deletes by key, not conditionally on the entry just read.
+            match gateway_request(
+                self.gateway
+                    .remove_port(PortMappingProtocol::TCP, EXTERNAL_PORT),
+            )
+            .await
+            {
+                Ok(Ok(())) | Ok(Err(RemovePortError::NoSuchPortMapping)) => {}
+                _ => return Err(Mapping::Failed("UPnP mapping removal failed".into())),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct PortEntry {
+    #[serde(rename = "NewInternalClient")]
+    client: Ipv4Addr,
+    #[serde(rename = "NewInternalPort")]
+    port: u16,
+    #[serde(rename = "NewPortMappingDescription")]
+    description: String,
+    #[serde(rename = "NewEnabled")]
+    enabled: bool,
+    #[serde(rename = "NewLeaseDuration")]
+    lease: u32,
+}
+
+impl PortEntry {
+    fn target(&self) -> SocketAddr {
+        SocketAddr::new(self.client.into(), self.port)
+    }
+}
+
+fn owns_entry(entry: &PortEntry, target: SocketAddr) -> bool {
+    entry.description == DESCRIPTION && entry.target() == target && entry.lease > 0
+}
+
+#[derive(Deserialize)]
+struct MappingEnvelope {
+    #[serde(rename = "Body")]
+    body: MappingBody,
+}
+
+#[derive(Deserialize)]
+struct MappingBody {
+    #[serde(rename = "$value")]
+    reply: MappingReply,
+}
+
+#[derive(Deserialize)]
+enum MappingReply {
+    GetSpecificPortMappingEntryResponse(PortEntry),
+    Fault { detail: MappingFault },
+}
+
+#[derive(Deserialize)]
+struct MappingFault {
+    #[serde(rename = "UPnPError")]
+    error: MappingErrorCode,
+}
+
+#[derive(Deserialize)]
+struct MappingErrorCode {
+    #[serde(rename = "errorCode")]
+    code: u16,
+}
+
+async fn read_port(gateway: &Gateway<Tokio>) -> Result<Option<PortEntry>, Mapping> {
+    // igd-next 0.17 only exposes indexed enumeration, which can omit entries.
+    const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
+    let body = format!(
+        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+<u:GetSpecificPortMappingEntry xmlns:u="{SERVICE}">
+<NewRemoteHost></NewRemoteHost><NewExternalPort>{EXTERNAL_PORT}</NewExternalPort><NewProtocol>TCP</NewProtocol>
+</u:GetSpecificPortMappingEntry></s:Body></s:Envelope>"#,
+    );
+    let failed = || Mapping::Failed("UPnP mapping lookup failed".into());
+    let response = gateway_request(Tokio::send_async(
+        &gateway.to_string(),
+        &format!(r#""{SERVICE}#GetSpecificPortMappingEntry""#),
+        &body,
+    ))
+    .await
+    .map_err(|_| failed())?
+    .map_err(|_| failed())?;
+    let envelope: MappingEnvelope = quick_xml::de::from_str(&response).map_err(|_| failed())?;
+    match envelope.body.reply {
+        MappingReply::GetSpecificPortMappingEntryResponse(entry) => Ok(Some(entry)),
+        MappingReply::Fault { detail } if detail.error.code == 714 => Ok(None),
+        _ => Err(failed()),
+    }
+}
+
+async fn gateway_request<F: std::future::Future>(
+    request: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    tokio::time::timeout(Duration::from_secs(3), request).await
+}
+
+fn direct_ip(addrs: impl IntoIterator<Item = Ipv4Addr>) -> Option<Ipv4Addr> {
+    addrs.into_iter().find(|ip| is_public(*ip))
+}
+
+fn classify_add_error(error: &AddPortError) -> Mapping {
+    match error {
+        AddPortError::PortInUse => Mapping::Conflict,
+        AddPortError::OnlyPermanentLeasesSupported => Mapping::PermanentOnly,
+        AddPortError::RequestError(_) => Mapping::Failed("UPnP request failed".into()),
+        _ => Mapping::Failed(error.to_string()),
+    }
+}
+
+#[async_trait]
+impl Network for Igd {
+    async fn discover(&self, check_echo: bool) -> Discovery {
+        if (8400..=8403).contains(&self.local_port) {
+            return Discovery {
+                mapping: Mapping::Failed("Reserved sharing port".into()),
+                ..Default::default()
+            };
+        }
+        let mut owned = self.attempt.lock().await;
+        let direct = direct_ip(
+            if_addrs::get_if_addrs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|interface| match interface.ip() {
+                    IpAddr::V4(ip) => Some(ip),
+                    _ => None,
+                }),
+        );
+        let mut lan = crate::device::lan::address().ok().and_then(|ip| match ip {
+            IpAddr::V4(ip) => Some(ip),
+            _ => None,
+        });
+        let (wan, mapping) = if let Some(ip) = direct {
+            (Some(ip), Mapping::Direct)
+        } else {
+            let options = SearchOptions {
+                timeout: Some(Duration::from_secs(3)),
+                ..Default::default()
+            };
+            match search_gateway(options).await {
+                Err(_) => (None, Mapping::NoGateway),
+                Ok(gateway) => {
+                    let wan = gateway_request(gateway.get_external_ip())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|ip| match ip {
+                            IpAddr::V4(ip) => Some(ip),
+                            _ => None,
+                        });
+                    let route_lan = UdpSocket::bind("0.0.0.0:0")
+                        .and_then(|socket| {
+                            socket.connect(gateway.addr)?;
+                            socket.local_addr()
+                        })
+                        .ok()
+                        .and_then(|addr| match addr.ip() {
+                            IpAddr::V4(ip) => Some(ip),
+                            _ => None,
+                        });
+                    lan = route_lan.or(lan);
+                    let mapping = if let Some(ip) = route_lan {
+                        self.map_port(&mut owned, gateway, ip).await
+                    } else {
+                        Mapping::Failed("Cannot determine gateway LAN address".into())
+                    };
+                    (wan, mapping)
+                }
+            }
+        };
+        let seen = if check_echo || wan.is_none() {
+            echo(&self.client, &self.echo_url).await
+        } else {
+            None
+        };
+        let (ip, nat) = choose(wan, seen);
+        Discovery {
+            ip,
+            lan,
+            mapping,
+            nat,
+        }
+    }
+
+    async fn release(&self) {
+        let mut attempt = self.attempt.lock().await;
+        if let Some(attempt) = attempt.take() {
+            let _ = attempt.remove_if_owned().await;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct FakeNetwork {
+    state: std::sync::Mutex<FakeState>,
+    gate: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
+}
+
+#[cfg(test)]
+struct FakeState {
+    script: Vec<Discovery>,
+    flags: Vec<bool>,
+    releases: usize,
+}
+
+#[cfg(test)]
+impl FakeNetwork {
+    pub fn new(script: Vec<Discovery>) -> std::sync::Arc<Self> {
+        assert!(!script.is_empty());
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(FakeState {
+                script,
+                flags: vec![],
+                releases: 0,
+            }),
+            gate: std::sync::Mutex::new(None),
+        })
+    }
+    pub fn echo_flags(&self) -> Vec<bool> {
+        self.state.lock().unwrap().flags.clone()
+    }
+    pub fn releases(&self) -> usize {
+        self.state.lock().unwrap().releases
+    }
+    pub fn gate(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        *self.gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+}
+
+#[cfg(test)]
+#[async_trait]
+impl Network for FakeNetwork {
+    async fn discover(&self, check_echo: bool) -> Discovery {
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        let mut state = self.state.lock().unwrap();
+        let index = state.flags.len().min(state.script.len() - 1);
+        let result = state.script[index].clone();
+        state.flags.push(check_echo);
+        result
+    }
+    async fn release(&self) {
+        self.state.lock().unwrap().releases += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    const FIRST_LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 5);
+    const SECOND_LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 6);
+
+    #[test]
+    fn ownership_requires_description_and_exact_finite_target() {
+        let target = SocketAddr::new(FIRST_LAN.into(), 8443);
+        for (client, port, description, lease, expected) in [
+            (FIRST_LAN, 8443, "Tube2Pod", 3600, true),
+            (SECOND_LAN, 8443, "Tube2Pod", 3600, false),
+            (FIRST_LAN, 8444, "Tube2Pod", 3600, false),
+            (FIRST_LAN, 8443, "Manual", 3600, false),
+            (FIRST_LAN, 8443, "Tube2Pod", 0, false),
+        ] {
+            let entry = PortEntry {
+                client,
+                port,
+                description: description.into(),
+                enabled: true,
+                lease,
+            };
+            assert_eq!(owns_entry(&entry, target), expected);
+        }
+    }
+
+    type RouterRule = Option<(Ipv4Addr, &'static str)>;
+    type RouterState = std::sync::Arc<std::sync::Mutex<RouterRule>>;
+
+    async fn mock_gateway(
+        initial: RouterRule,
+        stall_add: bool,
+    ) -> (Gateway<Tokio>, RouterState, tokio::task::JoinHandle<()>) {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            routing::post,
+            Router,
+        };
+
+        let state: RouterState = Default::default();
+        *state.lock().unwrap() = initial;
+        let rule = state.clone();
+        let app = Router::new().route("/", post(move |headers: HeaderMap, body: String| {
+            let rule = rule.clone();
+            async move {
+                assert!(body.contains("<NewExternalPort>443</NewExternalPort>"));
+                assert!(body.contains("<NewProtocol>TCP</NewProtocol>"));
+                let action = headers["soapaction"].to_str().unwrap().trim_matches('"');
+                let (status, response) = match action.split_once('#').unwrap().1 {
+                    "GetSpecificPortMappingEntry" => match *rule.lock().unwrap() {
+                        Some((ip, description)) => (StatusCode::OK, format!(
+                            "<u:GetSpecificPortMappingEntryResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">\
+                             <NewInternalPort>8443</NewInternalPort><NewInternalClient>{ip}</NewInternalClient>\
+                             <NewEnabled>1</NewEnabled><NewPortMappingDescription>{description}</NewPortMappingDescription>\
+                             <NewLeaseDuration>3600</NewLeaseDuration></u:GetSpecificPortMappingEntryResponse>"
+                        )),
+                        None => (StatusCode::INTERNAL_SERVER_ERROR, "<s:Fault><detail><UPnPError>\
+                            <errorCode>714</errorCode><errorDescription>NoSuchEntryInArray</errorDescription>\
+                            </UPnPError></detail></s:Fault>".into()),
+                    },
+                    "AddPortMapping" => {
+                        assert!(body.contains("<NewLeaseDuration>3600</NewLeaseDuration>"));
+                        assert!(body.contains("<NewPortMappingDescription>Tube2Pod</NewPortMappingDescription>"));
+                        let ip = body.split_once("<NewInternalClient>").unwrap().1
+                            .split_once('<').unwrap().0.parse::<Ipv4Addr>().unwrap();
+                        let conflict = {
+                            let mut entry = rule.lock().unwrap();
+                            // Same-target adds can overwrite a manual rule; target changes cannot.
+                            if entry.is_some_and(|(previous, _)| previous != ip) {
+                                true
+                            } else {
+                                *entry = Some((ip, "Tube2Pod"));
+                                false
+                            }
+                        };
+                        if conflict {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "<s:Fault><detail><UPnPError>\
+                                <errorCode>718</errorCode><errorDescription>ConflictInMappingEntry</errorDescription>\
+                                </UPnPError></detail></s:Fault>".into())
+                        } else {
+                            if stall_add {
+                                std::future::pending::<()>().await;
+                            }
+                            (StatusCode::OK, "<AddPortMappingResponse/>".into())
+                        }
+                    }
+                    "DeletePortMapping" => {
+                        *rule.lock().unwrap() = None;
+                        (StatusCode::OK, "<DeletePortMappingResponse/>".into())
+                    }
+                    _ => panic!("unexpected SOAP action: {action}"),
+                };
+                (status, format!("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>{response}</s:Body></s:Envelope>"))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = Gateway {
+            addr: listener.local_addr().unwrap(),
+            root_url: String::new(),
+            control_url: "/".into(),
+            control_schema_url: String::new(),
+            control_schema: [
+                (
+                    "AddPortMapping",
+                    &[
+                        "NewRemoteHost",
+                        "NewExternalPort",
+                        "NewProtocol",
+                        "NewInternalPort",
+                        "NewInternalClient",
+                        "NewEnabled",
+                        "NewPortMappingDescription",
+                        "NewLeaseDuration",
+                    ][..],
+                ),
+                (
+                    "DeletePortMapping",
+                    &["NewRemoteHost", "NewExternalPort", "NewProtocol"][..],
+                ),
+            ]
+            .into_iter()
+            .map(|(action, args)| {
+                (
+                    action.into(),
+                    args.iter().map(|arg| (*arg).into()).collect(),
+                )
+            })
+            .collect(),
+            provider: Tokio,
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (gateway, state, server)
+    }
+
+    #[tokio::test]
+    async fn release_preserves_manual_and_replacement_rules() {
+        let (gateway, rule, server) = mock_gateway(Some((FIRST_LAN, "Manual")), false).await;
+        let network = Igd::new(Url::parse("http://127.0.0.1:9").unwrap(), 8443);
+        assert_eq!(
+            network
+                .map_port(
+                    &mut *network.attempt.lock().await,
+                    gateway.clone(),
+                    FIRST_LAN
+                )
+                .await,
+            Mapping::Mapped
+        );
+        network.release().await;
+        assert_eq!(*rule.lock().unwrap(), Some((FIRST_LAN, "Manual")));
+
+        *rule.lock().unwrap() = Some((FIRST_LAN, "Tube2Pod"));
+        assert_eq!(
+            network
+                .map_port(
+                    &mut *network.attempt.lock().await,
+                    gateway.clone(),
+                    FIRST_LAN
+                )
+                .await,
+            Mapping::Mapped
+        );
+        network.release().await;
+        assert_eq!(*rule.lock().unwrap(), Some((FIRST_LAN, "Tube2Pod")));
+
+        *rule.lock().unwrap() = None;
+        assert_eq!(
+            network
+                .map_port(&mut *network.attempt.lock().await, gateway, FIRST_LAN)
+                .await,
+            Mapping::Mapped
+        );
+        *rule.lock().unwrap() = Some((SECOND_LAN, "Tube2Pod"));
+        network.release().await;
+        assert_eq!(*rule.lock().unwrap(), Some((SECOND_LAN, "Tube2Pod")));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dhcp_change_replaces_only_the_previous_owned_target() {
+        let (gateway, rule, server) = mock_gateway(None, false).await;
+        let network = Igd::new(Url::parse("http://127.0.0.1:9").unwrap(), 8443);
+        assert_eq!(
+            network
+                .map_port(
+                    &mut *network.attempt.lock().await,
+                    gateway.clone(),
+                    FIRST_LAN
+                )
+                .await,
+            Mapping::Mapped
+        );
+        assert_eq!(
+            network
+                .map_port(
+                    &mut *network.attempt.lock().await,
+                    gateway.clone(),
+                    SECOND_LAN
+                )
+                .await,
+            Mapping::Mapped
+        );
+        assert_eq!(*rule.lock().unwrap(), Some((SECOND_LAN, "Tube2Pod")));
+
+        *rule.lock().unwrap() = Some((SECOND_LAN, "Manual"));
+        assert_eq!(
+            network
+                .map_port(&mut *network.attempt.lock().await, gateway, FIRST_LAN)
+                .await,
+            Mapping::Conflict
+        );
+        assert_eq!(*rule.lock().unwrap(), Some((SECOND_LAN, "Manual")));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn release_reconciles_an_applied_add_that_timed_out() {
+        let (gateway, rule, server) = mock_gateway(None, true).await;
+        let network = Igd::new(Url::parse("http://127.0.0.1:9").unwrap(), 8443);
+        assert_eq!(
+            network
+                .map_port(&mut *network.attempt.lock().await, gateway, FIRST_LAN)
+                .await,
+            Mapping::Failed("UPnP request timed out".into())
+        );
+        assert_eq!(*rule.lock().unwrap(), Some((FIRST_LAN, "Tube2Pod")));
+        network.release().await;
+        assert_eq!(*rule.lock().unwrap(), None);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_request_is_bounded_when_server_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = Gateway {
+            addr: listener.local_addr().unwrap(),
+            root_url: String::new(),
+            control_url: "/".into(),
+            control_schema_url: String::new(),
+            control_schema: Default::default(),
+            provider: Tokio,
+        };
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        assert!(gateway_request(gateway.get_external_ip()).await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reserved_ports_never_contact_router() {
+        for port in 8400..=8403 {
+            let network = Igd::new(Url::parse("http://127.0.0.1:9").unwrap(), port);
+            assert!(matches!(
+                network.discover(false).await.mapping,
+                Mapping::Failed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn direct_ip_picks_first_public_interface_address() {
+        let p = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        assert_eq!(
+            direct_ip([p("192.168.1.5"), p("1.1.1.1")]),
+            Some(p("1.1.1.1"))
+        );
+        assert_eq!(direct_ip([p("10.0.0.2"), p("100.64.0.1")]), None);
+    }
+
+    #[test]
+    fn add_errors_map_to_user_states() {
+        use igd_next::AddPortError;
+        assert_eq!(
+            classify_add_error(&AddPortError::PortInUse),
+            Mapping::Conflict
+        );
+        assert_eq!(
+            classify_add_error(&AddPortError::OnlyPermanentLeasesSupported),
+            Mapping::PermanentOnly
+        );
+        let Mapping::Failed(message) = classify_add_error(&AddPortError::ActionNotAuthorized)
+        else {
+            panic!("expected failure")
+        };
+        assert!(!message.contains("http"));
+        let Mapping::Failed(message) = classify_add_error(&AddPortError::RequestError(
+            igd_next::RequestError::InvalidResponse("http://router.local/private".into()),
+        )) else {
+            panic!("expected failure")
+        };
+        assert_eq!(message, "UPnP request failed");
+    }
+
+    #[tokio::test]
+    async fn fake_network_replays_script_and_counts() {
+        let first = Discovery {
+            mapping: Mapping::Direct,
+            ..Default::default()
+        };
+        let second = Discovery {
+            mapping: Mapping::Mapped,
+            ..Default::default()
+        };
+        let network = FakeNetwork::new(vec![first.clone(), second.clone()]);
+        assert_eq!(network.discover(true).await, first);
+        assert_eq!(network.discover(false).await, second);
+        assert_eq!(network.discover(false).await, second);
+        assert_eq!(network.echo_flags(), vec![true, false, false]);
+        network.release().await;
+        assert_eq!(network.releases(), 1);
+    }
+}
