@@ -54,7 +54,7 @@ pub(super) fn classify(error: &Error) -> CertFailure {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct ChallengeSlot(RwLock<Option<(String, Arc<CertifiedKey>)>>);
 
 impl ChallengeSlot {
@@ -66,12 +66,15 @@ impl ChallengeSlot {
         *self.0.write().unwrap() = None;
     }
 
-    pub(super) fn get(&self, sni: &str) -> Option<Arc<CertifiedKey>> {
-        self.0
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|(name, key)| (name == sni).then(|| key.clone()))
+    pub(super) fn get(&self, sni: &str, on_match: impl FnOnce()) -> Option<Arc<CertifiedKey>> {
+        let active = self.0.read().unwrap();
+        let (name, key) = active.as_ref()?;
+        if name != sni {
+            return None;
+        }
+        // Record the observation before clear() can finish the attempt.
+        on_match();
+        Some(key.clone())
     }
 }
 
@@ -186,7 +189,7 @@ pub(super) async fn account(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{net::Ipv4Addr, sync::Arc};
 
     use instant_acme::{Error, Problem};
@@ -199,7 +202,8 @@ mod tests {
     const SNI: &str = "4.3.2.1.in-addr.arpa";
 
     // Loopback CA with just enough endpoints to restore/create an account and start validation.
-    async fn test_ca() -> (url::Url, tempfile::NamedTempFile, Arc<tokio::sync::Notify>) {
+    pub(in crate::services::sharing) async fn test_ca(
+    ) -> (url::Url, tempfile::NamedTempFile, Arc<tokio::sync::Notify>) {
         use axum::{http::Uri, response::IntoResponse, Json, Router};
         use serde_json::json;
 
@@ -319,7 +323,7 @@ mod tests {
         timeout(Duration::from_secs(5), stalled.notified())
             .await
             .unwrap();
-        assert!(slot.get(SNI).is_some());
+        assert!(slot.get(SNI, || {}).is_some());
 
         pause();
         advance(Duration::from_secs(120)).await;
@@ -328,7 +332,7 @@ mod tests {
             .expect("stalled order must return before the watchdog")
             .unwrap();
         assert!(matches!(result, Err(CertFailure::Other(_))));
-        assert!(slot.get(SNI).is_none());
+        assert!(slot.get(SNI, || {}).is_none());
     }
 
     #[tokio::test]
@@ -420,19 +424,19 @@ mod tests {
     #[test]
     fn challenge_slot_matches_exact_sni_only() {
         let slot = ChallengeSlot::default();
-        assert!(slot.get(SNI).is_none());
+        assert!(slot.get(SNI, || {}).is_none());
         let key = challenge_key(IP, &[0; 32]).unwrap();
         slot.set(SNI.into(), key.clone());
-        assert!(Arc::ptr_eq(&key, &slot.get(SNI).unwrap()));
+        assert!(Arc::ptr_eq(&key, &slot.get(SNI, || {}).unwrap()));
         for other in [
             "",
             "1.2.3.4",
             "4.3.2.1.IN-ADDR.ARPA",
             "4.3.2.1.in-addr.arpa.",
         ] {
-            assert!(slot.get(other).is_none(), "{other:?}");
+            assert!(slot.get(other, || {}).is_none(), "{other:?}");
         }
         slot.clear();
-        assert!(slot.get(SNI).is_none());
+        assert!(slot.get(SNI, || {}).is_none());
     }
 }

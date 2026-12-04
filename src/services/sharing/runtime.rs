@@ -442,7 +442,7 @@ impl Runtime {
         let start_after = now + remaining(retry_at).min(Duration::from_secs(21_600));
         let recheck = Arc::new(tls::Recheck::new(start_after.max(now + cooldown)));
         let server = tls::serve_https_listener(
-            domain.clone(),
+            domain.parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
             state.cfg.data_dir.join("sharing/acme"),
             state.cfg.acme_directory.clone(),
             tls::Listener {
@@ -1431,8 +1431,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn forget_drains_paused_cache_write_before_enabling_again() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _old_ca) = fixture_with_ca(dir.path()).await;
-        let (pause, writing, release) = tls::tests::CacheWritePause::new();
+        // instant-acme stores credentials only after account creation succeeds.
+        let (base, root, _) = super::super::acme::tests::test_ca().await;
+        let mut state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        Arc::make_mut(&mut state.cfg).acme_directory = base.join("directory").unwrap();
+        let (pause, writing, release) = tls::tests::CacheWritePause::new(root.path().to_owned());
         *state.sharing.cache_write_pause.lock().unwrap() = Some(pause);
         seed(&state, &[]).await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
