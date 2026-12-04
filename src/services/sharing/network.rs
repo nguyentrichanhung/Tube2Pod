@@ -298,6 +298,12 @@ mod tests {
             panic!("expected failure")
         };
         assert!(!message.contains("http"));
+        let Mapping::Failed(message) = classify_add_error(&AddPortError::RequestError(
+            igd_next::RequestError::InvalidResponse("http://router.local/private".into()),
+        )) else {
+            panic!("expected failure")
+        };
+        assert_eq!(message, "UPnP request failed");
     }
 
     #[tokio::test]
