@@ -1,3 +1,4 @@
+mod acme;
 pub mod duckdns;
 pub mod runtime;
 pub mod store;
