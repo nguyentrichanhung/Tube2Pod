@@ -52,6 +52,10 @@ impl Config {
                 .and_then(|addr| {
                     // The router guide must name the real port, so the OS may not pick one.
                     anyhow::ensure!(addr.port() != 0, "BIND_SHARING needs a fixed port");
+                    anyhow::ensure!(
+                        !(8400..=8403).contains(&addr.port()),
+                        "BIND_SHARING uses a reserved port"
+                    );
                     Ok(addr)
                 })?,
             acme_directory: Url::parse(
@@ -111,6 +115,14 @@ mod tests {
                 .as_str(),
             "http://localhost:1234/"
         );
+    }
+
+    #[test]
+    fn sharing_bind_rejects_reserved_ports() {
+        for port in 8400..=8403 {
+            let addr = format!("0.0.0.0:{port}");
+            assert!(Config::from_lookup(env(&[("BIND_SHARING", &addr)])).is_err());
+        }
     }
 
     #[test]

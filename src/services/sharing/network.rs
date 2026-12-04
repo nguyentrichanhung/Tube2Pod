@@ -63,6 +63,12 @@ impl Igd {
     }
 }
 
+async fn gateway_request<F: std::future::Future>(
+    request: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    tokio::time::timeout(Duration::from_secs(3), request).await
+}
+
 fn direct_ip(addrs: impl IntoIterator<Item = Ipv4Addr>) -> Option<Ipv4Addr> {
     addrs.into_iter().find(|ip| is_public(*ip))
 }
@@ -79,6 +85,12 @@ fn classify_add_error(error: &AddPortError) -> Mapping {
 #[async_trait]
 impl Network for Igd {
     async fn discover(&self, check_echo: bool) -> Discovery {
+        if (8400..=8403).contains(&self.local_port) {
+            return Discovery {
+                mapping: Mapping::Failed("Reserved sharing port".into()),
+                ..Default::default()
+            };
+        }
         let mut owned = self.gateway.lock().await;
         let direct = direct_ip(
             if_addrs::get_if_addrs()
@@ -103,10 +115,10 @@ impl Network for Igd {
             match search_gateway(options).await {
                 Err(_) => (None, Mapping::NoGateway),
                 Ok(gateway) => {
-                    let wan = gateway
-                        .get_external_ip()
+                    let wan = gateway_request(gateway.get_external_ip())
                         .await
                         .ok()
+                        .and_then(Result::ok)
                         .and_then(|ip| match ip {
                             IpAddr::V4(ip) => Some(ip),
                             _ => None,
@@ -123,21 +135,21 @@ impl Network for Igd {
                         });
                     lan = route_lan.or(lan);
                     let mapping = if let Some(ip) = route_lan {
-                        match gateway
-                            .add_port(
-                                PortMappingProtocol::TCP,
-                                443,
-                                SocketAddr::new(ip.into(), self.local_port),
-                                LEASE_SECS,
-                                "Tube2Pod",
-                            )
-                            .await
+                        match gateway_request(gateway.add_port(
+                            PortMappingProtocol::TCP,
+                            443,
+                            SocketAddr::new(ip.into(), self.local_port),
+                            LEASE_SECS,
+                            "Tube2Pod",
+                        ))
+                        .await
                         {
-                            Ok(()) => {
+                            Ok(Ok(())) => {
                                 *owned = Some(gateway);
                                 Mapping::Mapped
                             }
-                            Err(error) => classify_add_error(&error),
+                            Ok(Err(error)) => classify_add_error(&error),
+                            Err(_) => Mapping::Failed("UPnP request timed out".into()),
                         }
                     } else {
                         Mapping::Failed("Cannot determine gateway LAN address".into())
@@ -162,7 +174,7 @@ impl Network for Igd {
 
     async fn release(&self) {
         if let Some(gateway) = self.gateway.lock().await.take() {
-            let _ = gateway.remove_port(PortMappingProtocol::TCP, 443).await;
+            let _ = gateway_request(gateway.remove_port(PortMappingProtocol::TCP, 443)).await;
         }
     }
 }
@@ -229,6 +241,36 @@ impl Network for FakeNetwork {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn gateway_request_is_bounded_when_server_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = Gateway {
+            addr: listener.local_addr().unwrap(),
+            root_url: String::new(),
+            control_url: "/".into(),
+            control_schema_url: String::new(),
+            control_schema: Default::default(),
+            provider: Tokio,
+        };
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        assert!(gateway_request(gateway.get_external_ip()).await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reserved_ports_never_contact_router() {
+        for port in 8400..=8403 {
+            let network = Igd::new(Url::parse("http://127.0.0.1:9").unwrap(), port);
+            assert!(matches!(
+                network.discover(false).await.mapping,
+                Mapping::Failed(_)
+            ));
+        }
+    }
 
     #[test]
     fn direct_ip_picks_first_public_interface_address() {
