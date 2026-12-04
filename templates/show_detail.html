@@ -67,6 +67,7 @@
   </aside>
 </div>
 {% else %}
+{% if let Some(message) = change %}<section class="card stack" role="status"><p>{{ message }}</p><form method="post" action="/settings/sharing/dismiss-change"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="back" value="/shows/{{ show.id }}?tab=feed"><button class="btn" type="submit">Đã hiểu</button></form></section>{% endif %}
 <div class="grid two">
   <section class="card stack">
     <div class="row between">

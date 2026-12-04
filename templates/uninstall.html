@@ -11,7 +11,7 @@
   <p>Tube2Pod chỉ xoá dữ liệu do ứng dụng tạo ra và không tự sao lưu. Hãy chép dữ liệu bạn muốn giữ trước khi gỡ.</p>
   <p>Người đã đăng ký podcast sẽ không tải được tập nào nữa. Điện thoại đã ghép nối sẽ mất kết nối.</p>
   {% if preview.sharing %}
-  <p>Nếu đã chia sẻ ra Internet, hãy tự gỡ chuyển tiếp cổng 443 trên bộ định tuyến và xoá tên miền phụ Duck DNS.</p>
+  <p>Quy tắc mở cổng do Tube2Pod tự tạo sẽ được gỡ khi dừng Tube2Pod hoặc tự hết hạn sau 1 giờ. Nếu bạn đã tự chuyển tiếp cổng 443 trên router, hãy tự gỡ quy tắc đó.</p>
   {% endif %}
   {% if let Some(message) = preview.error %}<p role="alert">{{ message }}</p>{% endif %}
   {% if let Some(message) = preview.instructions %}

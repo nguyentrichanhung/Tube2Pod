@@ -2,7 +2,12 @@ use crate::{
     db::now_ts,
     device::lan,
     error::{AppError, AppResult},
-    services::sharing::{runtime::CertState, tls::CertFailure},
+    services::sharing::{
+        network::Mapping,
+        public_ip::NatState,
+        runtime::{AddressChange, CertState},
+        tls::CertFailure,
+    },
     state::AppState,
 };
 use askama::Template;
@@ -30,6 +35,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/settings/sharing/forget", post(forget))
         .route("/settings/sharing/recheck", post(recheck))
         .route_layer(middleware::from_fn(local_only))
+        .route(
+            "/settings/sharing/dismiss-change",
+            post(dismiss_change).layer(middleware::from_fn(dismiss_origin)),
+        )
 }
 
 async fn local_only(mut request: Request, next: Next) -> AppResult<Response> {
@@ -64,6 +73,37 @@ async fn local_only(mut request: Request, next: Next) -> AppResult<Response> {
     Ok(next.run(request).await)
 }
 
+async fn dismiss_origin(mut request: Request, next: Next) -> Response {
+    let local = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| host.parse::<Authority>().ok())
+        .and_then(|host| Url::parse(&format!("http://{host}/")).ok())
+        .filter(|url| {
+            url.username().is_empty()
+                && url.password().is_none()
+                && match url.host() {
+                    Some(Host::Domain(name)) => name == "localhost",
+                    Some(Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(Host::Ipv6(ip)) => ip.is_loopback(),
+                    None => false,
+                }
+        });
+    if request
+        .headers()
+        .get(header::ORIGIN)
+        .is_some_and(|origin| origin.as_bytes().starts_with(b"http://"))
+    {
+        if let (Some(origin), Some(token)) =
+            (local, request.extensions_mut().get_mut::<CsrfToken>())
+        {
+            token.1.get_or_insert(origin);
+        }
+    }
+    next.run(request).await
+}
+
 #[derive(Template)]
 #[template(path = "sharing.html")]
 struct SharingTemplate {
@@ -75,7 +115,11 @@ struct SharingTemplate {
     lan_host: String,
     port: u16,
     port_in_use: bool,
-    dns: String,
+    network: String,
+    mapping: String,
+    nat: Option<String>,
+    manual: bool,
+    change: Option<String>,
     cert: String,
     expires: Option<String>,
     renewal: Option<String>,
@@ -95,10 +139,29 @@ fn local_time(timestamp: i64) -> Option<String> {
         })
 }
 
+pub(super) fn change_message(change: &AddressChange) -> String {
+    match &change.to {
+        Some(to) => format!("Địa chỉ đã đổi từ {} sang {} lúc {}. Link cũ không còn dùng được, hãy gửi link mới cho người nghe.", change.from, to, local_time(change.at).unwrap_or_default()),
+        None => format!("Địa chỉ cũ {} không còn dùng. Bấm Bật chia sẻ để nhận link mới, rồi gửi link mới cho người nghe. Có thể xoá tên miền phụ trong tài khoản Duck DNS.", change.from),
+    }
+}
+
+fn mapping_message(mapping: &Mapping, port: u16) -> (String, bool) {
+    let (message, manual) = match mapping {
+        Mapping::Unknown => ("Đang chờ kiểm tra router.".into(), false),
+        Mapping::Mapped => ("Đã tự mở cổng 443 trên router.".into(), false),
+        Mapping::Direct => (format!("Máy có IP công khai trực tiếp. Mở cổng 443 trên tường lửa của máy và chuyển về cổng {port}."), false),
+        Mapping::NoGateway => ("Router không hỗ trợ hoặc đang tắt UPnP. Hãy mở cổng bằng tay theo hướng dẫn bên dưới.".into(), true),
+        Mapping::PermanentOnly => ("Router chỉ cho mở cổng vĩnh viễn nên Tube2Pod không tự mở. Hãy mở cổng bằng tay theo hướng dẫn bên dưới.".into(), true),
+        Mapping::Conflict => ("Cổng 443 trên router đã được một quy tắc khác dùng. Nếu bạn đã tự chuyển tiếp 443 về máy này, có thể bỏ qua thông báo này.".into(), true),
+        Mapping::Failed(_) => ("Không tự mở được cổng trên router. Hãy mở cổng bằng tay theo hướng dẫn bên dưới.".into(), true),
+    };
+    (message, manual)
+}
+
 fn render(state: &AppState, token: CsrfToken, notice: Option<String>) -> AppResult<Html<String>> {
     let status = state.sharing.status();
-    // Keep the existing template until the IP sharing UI lands.
-    let dns = match local_time(status.network.checked_at) {
+    let network = match local_time(status.network.checked_at) {
         Some(at) => format!("Đã kiểm tra mạng lúc {at}."),
         None => "Đang chờ kiểm tra mạng.".into(),
     };
@@ -124,8 +187,16 @@ fn render(state: &AppState, token: CsrfToken, notice: Option<String>) -> AppResu
         }
     };
     let bind = state.cfg.bind_sharing;
+    let (mapping, manual) = mapping_message(&status.network.mapping, bind.port());
+    let nat = match status.network.nat {
+        NatState::Cgnat | NatState::PrivateWan => Some("Router không có IP công khai (có thể nhà mạng dùng CGNAT hoặc có hai lớp NAT). Người ngoài có thể không vào được; hãy hỏi nhà mạng về IPv4 công khai.".into()),
+        NatState::Mismatch { .. } => Some("IP router báo khác với IP Internet nhìn thấy. Nếu máy đang dùng VPN, có thể bỏ qua.".into()),
+        _ => None,
+    };
     let lan_host = if !status.enabled {
         String::new()
+    } else if let Some(ip) = status.network.lan {
+        ip.to_string()
     } else if bind.ip().is_unspecified() {
         lan::address()
             .map(|ip| ip.to_string())
@@ -147,7 +218,11 @@ fn render(state: &AppState, token: CsrfToken, notice: Option<String>) -> AppResu
             lan_host,
             port,
             port_in_use: status.port_in_use,
-            dns,
+            network,
+            mapping,
+            nat,
+            manual,
+            change: status.change.as_ref().map(change_message),
             cert,
             expires: local_time(status.expires_at),
             renewal: local_time(status.renew_at),
@@ -194,6 +269,32 @@ async fn enable(
     authorize(&state, &token, &headers, &form._csrf)?;
     state.sharing.enable(state.clone()).await?;
     Ok(Redirect::to(PATH))
+}
+
+#[derive(Deserialize)]
+struct DismissForm {
+    #[serde(default)]
+    _csrf: String,
+    #[serde(default)]
+    back: String,
+}
+
+async fn dismiss_change(
+    State(state): State<AppState>,
+    Extension(token): Extension<CsrfToken>,
+    headers: HeaderMap,
+    Form(form): Form<DismissForm>,
+) -> AppResult<Redirect> {
+    csrf::verify(&token, &headers, &form._csrf)?;
+    state.sharing.dismiss_change(&state.pool).await?;
+    let back = if form.back == PATH
+        || (form.back.starts_with("/shows/") && !form.back.contains(['\r', '\n', '\\']))
+    {
+        &form.back
+    } else {
+        PATH
+    };
+    Ok(Redirect::to(back))
 }
 
 async fn disable(
@@ -317,10 +418,89 @@ mod tests {
             state,
             "POST",
             "/settings/sharing/enable",
-            &format!("_csrf={CSRF}&subdomain=MyPod.DuckDNS.org&token={TOKEN}"),
+            &format!("_csrf={CSRF}"),
         )
         .await
         .0
+    }
+
+    #[test]
+    fn status_lines_follow_network_state() {
+        use crate::services::sharing::network::Mapping;
+        for (mapping, message, manual) in [
+            (Mapping::Mapped, "Đã tự mở cổng 443 trên router.", false),
+            (Mapping::Direct, "Máy có IP công khai trực tiếp. Mở cổng 443 trên tường lửa của máy và chuyển về cổng 8443.", false),
+            (Mapping::NoGateway, "Router không hỗ trợ hoặc đang tắt UPnP. Hãy mở cổng bằng tay theo hướng dẫn bên dưới.", true),
+            (Mapping::PermanentOnly, "Router chỉ cho mở cổng vĩnh viễn nên Tube2Pod không tự mở. Hãy mở cổng bằng tay theo hướng dẫn bên dưới.", true),
+            (Mapping::Conflict, "Cổng 443 trên router đã được một quy tắc khác dùng. Nếu bạn đã tự chuyển tiếp 443 về máy này, có thể bỏ qua thông báo này.", true),
+            (Mapping::Failed("failure".into()), "Không tự mở được cổng trên router. Hãy mở cổng bằng tay theo hướng dẫn bên dưới.", true),
+        ] { assert_eq!(super::mapping_message(&mapping, 8443), (message.into(), manual)); }
+    }
+
+    #[tokio::test]
+    async fn address_change_notice_until_dismissed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app(dir.path(), None).await;
+        let change = crate::services::sharing::runtime::AddressChange {
+            from: "https://old.example".into(),
+            to: Some("https://1.1.1.1".into()),
+            at: 1_700_000_000,
+        };
+        settings::set_many(
+            &state.pool,
+            &[(
+                "sharing_address_change",
+                &serde_json::to_string(&change).unwrap(),
+            )],
+        )
+        .await
+        .unwrap();
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        let show = crate::db::shows::create(
+            &state.pool,
+            crate::db::shows::NewShow {
+                title: "Test".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let path = format!("/shows/{}?tab=feed", show.id);
+        let expected = super::change_message(&change);
+        for path in ["/settings/sharing", &path] {
+            let (_, html) = request(&state, "GET", path, "").await;
+            assert!(html.contains(&expected));
+        }
+        let send = |back: &str| {
+            let state = state.clone();
+            let back = back.to_owned();
+            async move {
+                let form = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("_csrf", CSRF)
+                    .append_pair("back", &back)
+                    .finish();
+                admin_router(state)
+                    .oneshot(
+                        Request::post("/settings/sharing/dismiss-change")
+                            .header("host", "localhost")
+                            .header("origin", "http://localhost")
+                            .header("cookie", format!("t2p_csrf={CSRF}"))
+                            .header("content-type", "application/x-www-form-urlencoded")
+                            .body(Body::from(form))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let response = send(&path).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()["location"], path);
+        for path in ["/settings/sharing", &path] {
+            assert!(!request(&state, "GET", path, "").await.1.contains(&expected));
+        }
+        let response = send("https://evil.example").await;
+        assert_eq!(response.headers()["location"], "/settings/sharing");
     }
 
     #[tokio::test]
@@ -328,20 +508,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = app(dir.path(), None).await;
         for path in ["enable", "disable", "forget", "recheck"] {
-            let (code, _) = request(
-                &state,
-                "POST",
-                &format!("/settings/sharing/{path}"),
-                &format!("subdomain=mypod&token={TOKEN}"),
-            )
-            .await;
+            let (code, _) = request(&state, "POST", &format!("/settings/sharing/{path}"), "").await;
             assert_eq!(code, StatusCode::FORBIDDEN, "{path}");
         }
         assert!(settings::get(&state.pool, "sharing_enabled")
             .await
             .unwrap()
             .is_none());
-        assert!(!dir.path().join("sharing/duckdns-token").exists());
     }
 
     #[tokio::test]
@@ -350,12 +523,13 @@ mod tests {
         let state = app(dir.path(), None).await;
         let (code, html) = request(&state, "GET", "/settings/sharing", "").await;
         assert_eq!(code, StatusCode::OK);
-        assert!(html.contains("type=\"password\" name=\"token\""));
+        assert!(html.contains("Tube2Pod sẽ mở cổng 443 trên router và công khai feed, file MP3 và ảnh bìa qua IP nhà bạn"));
+        assert!(!html.contains("name=\"subdomain\""));
+        assert!(!html.contains("name=\"token\""));
         assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
         let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
         assert!(!html.contains(TOKEN));
         assert!(html.contains("https://1.1.1.1"));
-        assert!(!dir.path().join("sharing/duckdns-token").exists());
         assert_eq!(
             request(
                 &state,
@@ -422,7 +596,6 @@ mod tests {
         assert!(!html.contains("<form"));
         assert!(!html.contains(TOKEN));
         assert_eq!(enable(&state).await, StatusCode::CONFLICT);
-        assert!(!dir.path().join("sharing/duckdns-token").exists());
         assert_eq!(
             settings::get(&state.pool, "sharing_enabled")
                 .await
@@ -531,35 +704,6 @@ mod tests {
             assert!(html.contains("Thử lại được sau"));
         }
         state.sharing.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn shows_router_guide_for_specific_and_wildcard_binds() {
-        let lan_host = crate::device::lan::address()
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|_| "Địa chỉ mạng nội bộ của máy".into());
-        for (bind, host) in [
-            ("127.0.0.1:0", "127.0.0.1"),
-            ("[::1]:0", "[::1]"),
-            ("0.0.0.0:0", lan_host.as_str()),
-            ("[::]:0", lan_host.as_str()),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            // Production config needs a fixed port; borrow a free one for this bind.
-            let free: std::net::SocketAddr = bind.parse().unwrap();
-            let port = std::net::TcpListener::bind(free)
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let bind = std::net::SocketAddr::new(free.ip(), port).to_string();
-            let state = fixture(dir.path(), &bind, None).await;
-            assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
-            let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
-            state.sharing.shutdown().await;
-            assert!(html.contains(&format!("{host}:{port}")), "bind: {bind}");
-            assert!(html.contains("TCP cổng 443"));
-        }
     }
 
     #[tokio::test]

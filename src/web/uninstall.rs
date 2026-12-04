@@ -92,13 +92,7 @@ impl Preview {
             episode_count: episodes::count(&state.pool, &episodes::EpisodeFilter::default())
                 .await?,
             size: bytes.map_or_else(|_| "Không tính được".into(), display_size),
-            // shortcut: built-in sharing status wired after feat/internet-sharing merges
-            sharing: state
-                .cfg
-                .public_base_url
-                .as_ref()
-                .and_then(url::Url::host_str)
-                .is_some_and(|host| host == "duckdns.org" || host.ends_with(".duckdns.org")),
+            sharing: state.sharing.status().enabled || state.cfg.public_base_url.is_some(),
             instructions,
             error,
         })
@@ -279,7 +273,7 @@ mod tests {
             let cfg = Config::from_lookup(|key| match key {
                 "DATA_DIR" => Some(real.as_path().display().to_string()),
                 "TUBE2POD_DESKTOP_SESSION" => Some(session.display().to_string()),
-                "PUBLIC_BASE_URL" => Some("https://pod.duckdns.org".into()),
+                "PUBLIC_BASE_URL" => Some("https://pod.example".into()),
                 _ => None,
             })
             .unwrap();
@@ -597,7 +591,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn page_shows_data_summary_and_duckdns_reminder() {
+    async fn uninstall_mentions_sharing_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            crate::services::sharing::runtime::tests::fixture(dir.path(), "127.0.0.1:0", None)
+                .await;
+        state.sharing.enable(state.clone()).await.unwrap();
+        let preview = Preview::load(&state, None, None).await.unwrap();
+        assert!(preview.sharing);
+        let page = UninstallPage {
+            csrf: TOKEN.into(),
+            preview: Some(preview),
+        }
+        .render()
+        .unwrap();
+        assert!(page.contains("Quy tắc mở cổng do Tube2Pod tự tạo sẽ được gỡ khi dừng Tube2Pod hoặc tự hết hạn sau 1 giờ. Nếu bạn đã tự chuyển tiếp cổng 443 trên router, hãy tự gỡ quy tắc đó."));
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn page_shows_data_summary_and_sharing_reminder() {
         let mut fixture = Fixture::new().await;
         std::fs::write(fixture.dir.path().join("tube2pod.db"), vec![0; 2048]).unwrap();
         std::fs::create_dir(fixture.dir.path().join("audio")).unwrap();
@@ -626,9 +639,8 @@ mod tests {
         assert!(page.contains("3.1 KB"));
         assert!(page.contains("Điện thoại đã ghép nối sẽ mất kết nối."));
         assert!(page.contains("cổng 443"));
-        assert!(page.contains("Duck DNS"));
-        Arc::make_mut(&mut fixture.state.cfg).public_base_url =
-            Some(url::Url::parse("https://notduckdns.org").unwrap());
+        assert!(page.contains("Quy tắc mở cổng do Tube2Pod tự tạo sẽ được gỡ khi dừng Tube2Pod hoặc tự hết hạn sau 1 giờ."));
+        Arc::make_mut(&mut fixture.state.cfg).public_base_url = None;
         let page = html(
             fixture
                 .router(|| InstallKind::Deb)
@@ -638,6 +650,6 @@ mod tests {
             StatusCode::OK,
         )
         .await;
-        assert!(!page.contains("Duck DNS"));
+        assert!(!page.contains("Quy tắc mở cổng do Tube2Pod tự tạo"));
     }
 }
