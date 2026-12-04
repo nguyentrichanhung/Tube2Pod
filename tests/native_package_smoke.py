@@ -158,9 +158,10 @@ def state(info):
 
 def expect(info, desired, seconds=300):
     def check():
-        current = state(info)
+        status = json.loads(request(info, '/status'))
+        current = status['status']
         if current in ('error', 'full'):
-            raise AssertionError('Desktop setup failed: ' + current)
+            raise AssertionError('Desktop setup failed: ' + current + ': ' + str(status.get('detail', '')))
         return current == desired
     wait_for(check, seconds)
 
