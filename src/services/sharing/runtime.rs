@@ -1,5 +1,7 @@
 use super::{
-    duckdns, store,
+    network::{Discovery, Igd, Mapping, Network},
+    public_ip::NatState,
+    store,
     tls::{self, CertEvent, CertFailure},
 };
 use crate::{
@@ -16,13 +18,14 @@ use axum::{
     Router,
 };
 use axum_server::Handle;
+use serde::{Deserialize, Serialize};
 use sqlx::{Executor, Sqlite, SqlitePool};
 use std::{
     future::Future,
     io,
-    net::{SocketAddr, TcpListener},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     path::Path,
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
     time::Duration,
 };
 use tokio::{
@@ -35,19 +38,25 @@ use url::Url;
 pub use super::tls::retry_delay;
 
 const ENABLED: &str = "sharing_enabled";
-const SUBDOMAIN: &str = "sharing_subdomain";
+const LEGACY_SUBDOMAIN: &str = "sharing_subdomain";
+const LEGACY_CLEANUP_PENDING: &str = "sharing_legacy_cleanup_pending";
+const PUBLIC_IP: &str = "sharing_public_ip";
+const PREVIOUS_ORIGINS: &str = "sharing_previous_origins";
+const ADDRESS_CHANGE: &str = "sharing_address_change";
 const VERIFIED: &str = "sharing_verified_at";
 const ISSUED: &str = "sharing_cert_issued_at";
 const EXPIRY: &str = "sharing_cert_not_after";
 const FAILURES: &str = "sharing_cert_failures";
 const RETRY_AT: &str = "sharing_retry_at";
-const DNS_INTERVAL: Duration = Duration::from_secs(300);
+const CHECK_INTERVAL: Duration = Duration::from_secs(300);
+const MAX_PREVIOUS: usize = 10;
 
 #[derive(Clone, Default)]
 pub struct Status {
     pub enabled: bool,
-    pub domain: Option<String>,
-    pub dns: DnsState,
+    pub address: Option<Ipv4Addr>,
+    pub network: NetworkState,
+    pub change: Option<AddressChange>,
     pub cert: CertState,
     pub port_in_use: bool,
     pub expires_at: i64,
@@ -55,13 +64,18 @@ pub struct Status {
 }
 
 #[derive(Clone, Default)]
-pub enum DnsState {
-    #[default]
-    Unknown,
-    Updated {
-        at: i64,
-    },
-    Failed(String),
+pub struct NetworkState {
+    pub checked_at: i64,
+    pub lan: Option<Ipv4Addr>,
+    pub mapping: Mapping,
+    pub nat: NatState,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AddressChange {
+    pub from: String,
+    pub to: Option<String>,
+    pub at: i64,
 }
 
 #[derive(Clone, Default)]
@@ -81,6 +95,7 @@ pub enum CertState {
 #[derive(Default)]
 struct Metadata {
     status: Status,
+    previous_origins: Vec<String>,
     verified_at: i64,
     issued_at: i64,
     failures: u32,
@@ -101,58 +116,76 @@ impl Metadata {
 
 #[derive(Default)]
 pub struct Runtime {
-    meta: RwLock<Metadata>,
+    meta: Arc<RwLock<Metadata>>,
     // Serialize settings and worker lifecycle changes, not status reads.
     workers: Arc<Mutex<Option<Workers>>>,
-    // Pause certificate writes during reconfiguration. Once committed, the
-    // retiring worker can still record failures, but not proof for the old domain.
+    // Serialize certificate writes with reconfiguration and reject retired IP events.
     accept_certificates: Mutex<bool>,
+    network: OnceLock<Arc<dyn Network>>,
     #[cfg(test)]
     cache_write_pause: std::sync::Mutex<Option<Arc<tls::tests::CacheWritePause>>>,
 }
 
-/// Wakes the Duck DNS loop and lets a caller wait for the refresh it requested.
+/// Wakes the network loop and lets a caller wait for the refresh it requested.
 #[derive(Default)]
-struct DnsRefresh {
+struct NetworkRefresh {
     wake: Notify,
     requested: std::sync::atomic::AtomicU64,
-    /// Highest request number covered by an update that has finished.
-    finished: tokio::sync::watch::Sender<u64>,
+    finished: tokio::sync::watch::Sender<DiscoveryDecision>,
+    // Order check publication against address commits without holding up discovery I/O.
+    publication: Mutex<()>,
+    stop: Notify,
 }
 
-impl DnsRefresh {
-    /// Called by the DNS loop just before an update; the update covers every
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct DiscoveryDecision {
+    sequence: u64,
+    covered: u64,
+    candidate: Option<Ipv4Addr>,
+}
+
+impl NetworkRefresh {
+    /// Called by the network loop just before an update; the update covers every
     /// request made up to this point.
     fn begin(&self) -> u64 {
         self.requested.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn done(&self, covered: u64) {
-        self.finished
-            .send_modify(|value| *value = (*value).max(covered));
+    async fn publish(&self, covered: u64, candidate: Option<Ipv4Addr>) -> DiscoveryDecision {
+        let _publication = self.publication.lock().await;
+        let sequence = self.finished.borrow().sequence + 1;
+        let decision = DiscoveryDecision {
+            sequence,
+            covered,
+            candidate,
+        };
+        self.finished.send_replace(decision);
+        decision
     }
 
-    /// Returns true once an update that started after this call has finished.
-    async fn refresh(&self) -> bool {
+    /// Wait for discovery that began after this request, not an in-flight poll.
+    async fn refresh(&self) -> Option<DiscoveryDecision> {
         let ticket = self
             .requested
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
         let mut finished = self.finished.subscribe();
         self.wake.notify_one();
-        // The update request itself times out after 15 s.
-        tokio::time::timeout(
-            Duration::from_secs(20),
-            finished.wait_for(|done| *done >= ticket),
+        let result = tokio::time::timeout(
+            // A request can wait out one in-flight poll before its own discovery.
+            Duration::from_secs(40),
+            finished.wait_for(|done| done.covered >= ticket),
         )
         .await
-        .is_ok_and(|result| result.is_ok())
+        .ok()?
+        .ok()?;
+        Some(*result)
     }
 }
 
 struct Workers {
-    dns: JoinHandle<()>,
-    recheck_dns: Arc<DnsRefresh>,
+    network: JoinHandle<()>,
+    recheck_network: Arc<NetworkRefresh>,
     https: Option<Https>,
 }
 
@@ -165,12 +198,34 @@ struct Https {
 impl Runtime {
     pub fn public_origin(&self) -> Option<Url> {
         let meta = self.meta.read().unwrap();
-        let domain = meta
-            .status
-            .domain
-            .as_deref()
-            .filter(|_| meta.status.enabled)?;
-        Url::parse(&format!("https://{domain}")).ok()
+        let ip = meta.status.address.filter(|_| meta.status.enabled)?;
+        Url::parse(&format!("https://{ip}")).ok()
+    }
+
+    pub fn previous_origins(&self) -> Vec<String> {
+        self.meta.read().unwrap().previous_origins.clone()
+    }
+
+    pub async fn dismiss_change(&self, pool: &SqlitePool) -> AppResult<()> {
+        let workers = self.workers.clone().lock_owned().await;
+        let meta = self.meta.clone();
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let _workers = workers;
+            sqlx::query("DELETE FROM settings WHERE key = ?1")
+                .bind(ADDRESS_CHANGE)
+                .execute(&pool)
+                .await?;
+            meta.write().unwrap().status.change = None;
+            Ok(())
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_network(&self, network: Arc<dyn Network>) {
+        assert!(self.network.set(network).is_ok());
     }
 
     pub fn status(&self) -> Status {
@@ -185,6 +240,74 @@ impl Runtime {
         // lock through retirement and commit, even if its caller disconnects.
         let workers = self.workers.clone().lock_owned().await;
         tokio::spawn(run(self.clone(), workers)).await
+    }
+
+    pub async fn migrate_legacy(pool: &SqlitePool, data_dir: &Path) -> AppResult<()> {
+        let mut tx = pool.begin().await?;
+        let subdomain: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = ?1")
+                .bind(LEGACY_SUBDOMAIN)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(subdomain) = subdomain {
+            let from = format!("https://{subdomain}.duckdns.org");
+            let mut previous = read_metadata(&mut *tx).await?.previous_origins;
+            previous.retain(|origin| origin != &from);
+            previous.insert(0, from.clone());
+            previous.truncate(MAX_PREVIOUS);
+            let change = AddressChange {
+                from,
+                to: None,
+                at: now_ts(),
+            };
+            settings::set_many_in_tx(
+                &mut tx,
+                &[
+                    (ENABLED, "0"),
+                    (LEGACY_CLEANUP_PENDING, "1"),
+                    (PREVIOUS_ORIGINS, &serde_json::to_string(&previous)?),
+                    (ADDRESS_CHANGE, &serde_json::to_string(&change)?),
+                ],
+            )
+            .await?;
+            sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)")
+                .bind(LEGACY_SUBDOMAIN)
+                .bind(VERIFIED)
+                .bind(ISSUED)
+                .bind(EXPIRY)
+                .bind(FAILURES)
+                .bind(RETRY_AT)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            let pending: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?1)")
+                    .bind(LEGACY_CLEANUP_PENDING)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if !pending {
+                return Ok(());
+            }
+        }
+        // Keep cleanup durable without replaying the migration or its notice.
+        tx.commit().await?;
+
+        let sharing = data_dir.join("sharing");
+        for result in [
+            tokio::fs::remove_file(sharing.join("duckdns-token")).await,
+            tokio::fs::remove_dir_all(sharing.join("acme")).await,
+        ] {
+            if let Err(error) = result {
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(error.into());
+                }
+            }
+        }
+        sqlx::query("DELETE FROM settings WHERE key = ?1")
+            .bind(LEGACY_CLEANUP_PENDING)
+            .execute(pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn start_if_enabled(self: &Arc<Self>, state: AppState) -> AppResult<()> {
@@ -203,216 +326,195 @@ impl Runtime {
         workers: &mut Option<Workers>,
         check_now: bool,
     ) -> AppResult<()> {
-        if state.cfg.public_base_url.is_some()
-            || workers.is_some()
-            || settings::get(&state.pool, ENABLED).await?.as_deref() != Some("1")
-        {
+        if workers.is_some() {
             return Ok(());
         }
-        let Some(subdomain) = settings::get(&state.pool, SUBDOMAIN)
-            .await?
-            .and_then(|name| duckdns::normalize_subdomain(&name).ok())
-        else {
+        let mut metadata = read_metadata(&state.pool).await?;
+        if !metadata.status.enabled
+            || state.cfg.public_base_url.is_some()
+            // Do not start IP sharing with legacy credentials or pending cleanup.
+            || settings::get(&state.pool, LEGACY_SUBDOMAIN).await?.is_some()
+            || settings::get(&state.pool, LEGACY_CLEANUP_PENDING).await?.is_some()
+        {
+            if !check_now {
+                metadata.status.enabled = false;
+                *self.meta.write().unwrap() = metadata;
+            }
             return Ok(());
-        };
-        let token =
-            store::load_token(&state.cfg.data_dir).filter(|token| duckdns::valid_token(token));
-        let client = dns_client()?;
-        let metadata = read_metadata(&state.pool, &subdomain).await?;
-        *workers = Some(
-            self.start(
-                state,
-                subdomain,
-                token,
-                client,
-                metadata,
-                Start::Resume { check_now },
-            )
-            .await,
-        );
+        }
+        *workers = Some(self.activate(state, metadata, check_now, check_now).await);
         Ok(())
     }
 
-    pub async fn enable(
-        self: &Arc<Self>,
-        state: AppState,
-        subdomain: String,
-        token: String,
-    ) -> AppResult<()> {
+    pub async fn enable(self: &Arc<Self>, state: AppState) -> AppResult<()> {
         if state.cfg.public_base_url.is_some() {
             return Err(AppError::Conflict("Đang dùng địa chỉ cấu hình sẵn.".into()));
         }
-        let subdomain = duckdns::normalize_subdomain(&subdomain)
-            .map_err(|message| AppError::BadRequest(message.into()))?;
-        if !duckdns::valid_token(&token) {
-            return Err(AppError::BadRequest("Token Duck DNS không hợp lệ.".into()));
-        }
-        let client = dns_client()?;
-        self.transition(|runtime, workers| async move {
-            runtime
-                .enable_locked(state, subdomain, token, client, workers)
-                .await
+        self.transition(|runtime, mut workers| async move {
+            {
+                let _accepting = runtime.accept_certificates.lock().await;
+                Self::migrate_legacy(&state.pool, &state.cfg.data_dir).await?;
+                settings::set_many(&state.pool, &[(ENABLED, "1")]).await?;
+            }
+            Self::stop_workers(&mut workers).await;
+            // Same-IP events queued by the retiring worker remain authoritative.
+            let metadata = read_metadata(&state.pool).await?;
+            *workers = Some(runtime.activate(&state, metadata, true, false).await);
+            Ok(())
         })
         .await
         .map_err(anyhow::Error::from)?
     }
 
-    async fn enable_locked(
-        self: &Arc<Self>,
-        state: AppState,
-        subdomain: String,
-        token: String,
-        client: reqwest::Client,
-        mut workers: OwnedMutexGuard<Option<Workers>>,
-    ) -> AppResult<()> {
-        let mut accept_certificates = self.accept_certificates.lock().await;
-        let mut tx = state.pool.begin().await?;
-        let old: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?1")
-            .bind(SUBDOMAIN)
-            .fetch_optional(&mut *tx)
-            .await?;
-        // Verification is specific to the hostname; the rate limit is not.
-        let same_domain = old.as_deref() == Some(subdomain.as_str());
-        if !same_domain {
-            sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2, ?3)")
-                .bind(VERIFIED)
-                .bind(EXPIRY)
-                .bind(ISSUED)
-                .execute(&mut *tx)
-                .await?;
-        }
-        settings::set_many_in_tx(&mut tx, &[(ENABLED, "1"), (SUBDOMAIN, &subdomain)]).await?;
-        let mut metadata = read_metadata(&mut *tx, &subdomain).await?;
-        let backup = store::replace_token(&state.cfg.data_dir, &token)?;
-        if let Err(error) = tx.commit().await {
-            store::restore_token(&state.cfg.data_dir, backup).map_err(|rollback| {
-                anyhow::anyhow!("Không lưu được cấu hình chia sẻ ({error}) và không khôi phục được token Duck DNS ({rollback}).")
-            })?;
-            return Err(error.into());
-        }
-        drop(backup);
-        *accept_certificates = same_domain;
-        drop(accept_certificates);
-        let had_workers = workers.is_some();
-        Self::stop_workers(&mut workers).await;
-        if had_workers {
-            // Use the final state after the event queue is drained. A same-domain
-            // issuance can clear an earlier backoff, so do not take the maximum.
-            let retired = self.meta.read().unwrap();
-            metadata.failures = retired.failures;
-            metadata.retry_at = retired.retry_at;
-            if same_domain {
-                metadata.verified_at = retired.verified_at;
-                metadata.issued_at = retired.issued_at;
-                metadata.status.cert = retired.status.cert.clone();
-                metadata.status.expires_at = retired.status.expires_at;
-                metadata.status.renew_at = retired.status.renew_at;
-            } else if metadata.retry_at > now_ts() {
-                metadata.status.cert = retry_status(metadata.retry_at);
-            }
-        }
-        *workers = Some(
-            self.start(
-                &state,
-                subdomain,
-                Some(token),
-                client,
-                metadata,
-                Start::Enable,
-            )
-            .await,
-        );
-        Ok(())
-    }
-
-    async fn start(
+    async fn activate(
         self: &Arc<Self>,
         state: &AppState,
-        subdomain: String,
-        token: Option<String>,
-        client: reqwest::Client,
-        metadata: Metadata,
-        start: Start,
+        mut metadata: Metadata,
+        check_echo: bool,
+        check_now: bool,
     ) -> Workers {
-        let domain = metadata
-            .status
-            .domain
-            .clone()
-            .expect("sharing domain set at startup");
-        *self.meta.write().unwrap() = metadata;
-        let endpoint = state.cfg.duckdns_update_url.clone();
-        let mut dns_delay = Duration::ZERO;
-        // A recheck may be about a new public IP: update DNS before any certificate order.
-        if matches!(start, Start::Enable | Start::Resume { check_now: true }) {
-            dns_delay = self
-                .update_dns(&client, &endpoint, &subdomain, token.as_deref())
-                .await;
+        let network = self.network.get_or_init(|| {
+            Arc::new(Igd::new(
+                state.cfg.public_ip_url.clone(),
+                state.cfg.bind_sharing.port(),
+            ))
+        });
+        let (ip, network_state) = discover(&**network, check_echo).await;
+        metadata.status.network = network_state;
+        if let Some(ip) = ip.filter(|_| metadata.status.address.is_none()) {
+            match save_address(
+                &state.pool,
+                &metadata.status,
+                &metadata.previous_origins,
+                ip,
+            )
+            .await
+            {
+                Ok(saved) => metadata = saved,
+                // Enable is already durable. Keep renewing the mapping and retry the write
+                // at the next check, without starting HTTPS or publishing an unsaved address.
+                Err(error) => tracing::error!(%error, "Không lưu được địa chỉ chia sẻ mới."),
+            }
         }
-        let recheck_dns = Arc::new(DnsRefresh::default());
-        let notify = recheck_dns.clone();
+        let address = metadata.status.address;
+        *self.meta.write().unwrap() = metadata;
+        *self.accept_certificates.lock().await = true;
+        self.start(state, address, ip, check_now)
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        state: &AppState,
+        address: Option<Ipv4Addr>,
+        mut pending: Option<Ipv4Addr>,
+        check_now: bool,
+    ) -> Workers {
+        let recheck_network = Arc::new(NetworkRefresh::default());
+        let refresh = recheck_network.clone();
         let runtime = self.clone();
-        let dns = tokio::spawn(async move {
+        let app = state.clone();
+        let network = self.network.get().expect("network initialized").clone();
+        let mut next_check = Instant::now() + CHECK_INTERVAL;
+        let network = tokio::spawn(async move {
+            let mut last = 0;
             loop {
-                if !dns_delay.is_zero() {
-                    tokio::select! {
-                        _ = tokio::time::sleep(dns_delay) => {},
-                        _ = notify.wake.notified() => {},
-                    }
+                tokio::select! {
+                    biased;
+                    _ = refresh.stop.notified() => break,
+                    _ = refresh.wake.notified() => {
+                        if refresh.begin() == last { continue; }
+                    },
+                    _ = tokio::time::sleep_until(next_check) => {},
                 }
-                let covered = notify.begin();
-                dns_delay = runtime
-                    .update_dns(&client, &endpoint, &subdomain, token.as_deref())
-                    .await;
-                notify.done(covered);
+                let covered = refresh.begin();
+                let manual = covered > last;
+                let (ip, network) = discover(&*network, manual).await;
+                runtime.meta.write().unwrap().status.network = network;
+                let previous = std::mem::replace(&mut pending, ip);
+                let candidate = ip.filter(|ip| {
+                    address != Some(*ip) && (address.is_none() || previous == Some(*ip))
+                });
+                let decision = refresh.publish(covered, candidate).await;
+                // Recheck owns the transition and handles the decision for its own poll.
+                if candidate.is_some() && !manual {
+                    let runtime = runtime.clone();
+                    let app = app.clone();
+                    let generation = refresh.clone();
+                    // The transition waits for this worker to retire, not vice versa.
+                    tokio::spawn(async move {
+                        if let Err(error) = runtime.readdress(app, generation, decision).await {
+                            tracing::error!(%error, "Không lưu được địa chỉ chia sẻ mới.");
+                        }
+                    });
+                }
+                last = covered;
+                next_check = Instant::now() + CHECK_INTERVAL;
             }
         });
-        *self.accept_certificates.lock().await = true;
-        let https = self.start_https(
-            state,
-            domain,
-            matches!(start, Start::Resume { check_now: true }),
-        );
+        let https = address.and_then(|ip| self.start_https(state, ip, check_now));
         Workers {
-            dns,
-            recheck_dns,
+            network,
+            recheck_network,
             https,
         }
     }
 
-    async fn update_dns(
-        &self,
-        client: &reqwest::Client,
-        endpoint: &Url,
-        subdomain: &str,
-        token: Option<&str>,
-    ) -> Duration {
-        use duckdns::DnsError;
-        let (dns, interval) = match token {
-            None => (
-                DnsState::Failed("Chưa có token Duck DNS hợp lệ.".into()),
-                DNS_INTERVAL,
-            ),
-            Some(token) => match duckdns::update(client, endpoint, subdomain, token).await {
-                Ok(()) => (DnsState::Updated { at: now_ts() }, DNS_INTERVAL),
-                Err(error) => {
-                    // Retry transient network errors sooner, but never in a tight loop.
-                    let delay = if matches!(error, DnsError::Network(_)) {
-                        Duration::from_secs(60)
-                    } else {
-                        DNS_INTERVAL
-                    };
-                    (DnsState::Failed(error.to_string()), delay)
-                }
-            },
+    async fn readdress(
+        self: &Arc<Self>,
+        state: AppState,
+        generation: Arc<NetworkRefresh>,
+        decision: DiscoveryDecision,
+    ) -> AppResult<()> {
+        self.transition(|runtime, mut workers| async move {
+            if workers
+                .as_ref()
+                .is_some_and(|w| Arc::ptr_eq(&w.recheck_network, &generation))
+            {
+                runtime
+                    .readdress_locked(&state, &mut workers, &generation, decision)
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+
+    async fn readdress_locked(
+        self: &Arc<Self>,
+        state: &AppState,
+        workers: &mut Option<Workers>,
+        generation: &NetworkRefresh,
+        decision: DiscoveryDecision,
+    ) -> AppResult<()> {
+        let Some(ip) = decision.candidate else {
+            return Ok(());
         };
-        self.meta.write().unwrap().status.dns = dns;
-        interval
+        let mut accepting = self.accept_certificates.lock().await;
+        let publication = generation.publication.lock().await;
+        if *generation.finished.borrow() != decision {
+            return Ok(());
+        }
+        let status = self.status();
+        if !status.enabled || status.address == Some(ip) {
+            return Ok(());
+        }
+        let mut metadata = save_address(&state.pool, &status, &self.previous_origins(), ip).await?;
+        *accepting = false;
+        drop(publication);
+        drop(accepting);
+        Self::stop_workers(workers).await;
+        metadata.status.network = self.status().network;
+        *self.meta.write().unwrap() = metadata;
+        *self.accept_certificates.lock().await = true;
+        *workers = Some(self.start(state, Some(ip), None, false));
+        Ok(())
     }
 
     fn start_https(
         self: &Arc<Self>,
         state: &AppState,
-        domain: String,
+        ip: Ipv4Addr,
         check_now: bool,
     ) -> Option<Https> {
         let listener = TcpListener::bind(state.cfg.bind_sharing).and_then(|listener| {
@@ -442,7 +544,7 @@ impl Runtime {
         let start_after = now + remaining(retry_at).min(Duration::from_secs(21_600));
         let recheck = Arc::new(tls::Recheck::new(start_after.max(now + cooldown)));
         let server = tls::serve_https_listener(
-            domain.parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
+            ip,
             state.cfg.data_dir.join("sharing/acme"),
             state.cfg.acme_directory.clone(),
             tls::Listener {
@@ -456,7 +558,7 @@ impl Runtime {
                 #[cfg(test)]
                 cache_write_pause: self.cache_write_pause.lock().unwrap().take(),
             },
-            sharing_router(state.clone(), domain),
+            sharing_router(state.clone(), ip),
             tx,
         );
         let runtime = self.clone();
@@ -495,7 +597,7 @@ impl Runtime {
 
     async fn record_cert_event(&self, pool: &SqlitePool, event: CertEvent) {
         let accepting = self.accept_certificates.lock().await;
-        if !*accepting && !matches!(&event, CertEvent::Failed { .. }) {
+        if !*accepting {
             return;
         }
         if let Err(error) = self.apply_cert_event(pool, event).await {
@@ -594,12 +696,25 @@ impl Runtime {
             let meta = self.meta.read().unwrap();
             (meta.manual_cooldown(), remaining(meta.retry_at))
         };
-        if let Some(workers) = workers.as_mut() {
-            // Validation must see the current public IP, so finish the DNS update first.
-            let refreshed = workers.recheck_dns.refresh().await;
+        if let Some(refresh) = workers
+            .as_ref()
+            .map(|active| active.recheck_network.clone())
+        {
+            // Finish network discovery before asking ACME to validate.
+            let refreshed = refresh.refresh().await;
+            if let Some(decision) = refreshed.filter(|decision| decision.candidate.is_some()) {
+                if let Err(error) = self
+                    .readdress_locked(state, workers, &refresh, decision)
+                    .await
+                {
+                    tracing::warn!(%error, "Không lưu được địa chỉ chia sẻ mới.");
+                }
+                return Ok(());
+            }
+            let workers = workers.as_mut().expect("workers still active");
             let (cooldown, backoff) = certificate_wait();
-            if !refreshed {
-                tracing::warn!("Chưa cập nhật được DNS; tạm chưa xin chứng chỉ.");
+            if refreshed.is_none() {
+                tracing::warn!("Chưa kiểm tra được mạng; tạm chưa xin chứng chỉ.");
                 // The live worker's own deadline is exact; the saved one is in whole seconds.
                 let worker_wait = workers
                     .https
@@ -622,8 +737,8 @@ impl Runtime {
             }
             // A wait gates certificate attempts, not serving the cached certificate.
             let wait = cooldown.max(backoff);
-            if let Some(domain) = self.status().domain {
-                workers.https = self.start_https(state, domain, wait.is_zero());
+            if let Some(ip) = self.status().address {
+                workers.https = self.start_https(state, ip, wait.is_zero());
             }
             if !wait.is_zero() {
                 return Err(wait);
@@ -659,6 +774,7 @@ impl Runtime {
         settings::set_many(pool, &[(ENABLED, "0")]).await?;
         self.meta.write().unwrap().status.enabled = false;
         Self::stop_workers(workers).await;
+        self.release_mapping().await;
         Ok(())
     }
 
@@ -669,16 +785,22 @@ impl Runtime {
             runtime.disable_locked(&pool, &mut workers).await?;
             *runtime.meta.write().unwrap() = Metadata::default();
             store::forget(&data_dir)?;
-            sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
-                .bind(ENABLED)
-                .bind(SUBDOMAIN)
-                .bind(VERIFIED)
-                .bind(EXPIRY)
-                .bind(FAILURES)
-                .bind(RETRY_AT)
-                .bind(ISSUED)
-                .execute(&pool)
-                .await?;
+            sqlx::query(
+                "DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )
+            .bind(ENABLED)
+            .bind(LEGACY_SUBDOMAIN)
+            .bind(LEGACY_CLEANUP_PENDING)
+            .bind(PUBLIC_IP)
+            .bind(PREVIOUS_ORIGINS)
+            .bind(ADDRESS_CHANGE)
+            .bind(VERIFIED)
+            .bind(EXPIRY)
+            .bind(FAILURES)
+            .bind(RETRY_AT)
+            .bind(ISSUED)
+            .execute(&pool)
+            .await?;
             Ok(())
         })
         .await
@@ -691,6 +813,7 @@ impl Runtime {
             .transition(|runtime, mut workers| async move {
                 runtime.meta.write().unwrap().status.enabled = false;
                 Self::stop_workers(&mut workers).await;
+                runtime.release_mapping().await;
             })
             .await
         {
@@ -698,51 +821,119 @@ impl Runtime {
         }
     }
 
+    async fn release_mapping(&self) {
+        if let Some(network) = self.network.get() {
+            network.release().await;
+        }
+    }
+
     async fn stop_workers(workers: &mut Option<Workers>) {
         if let Some(workers) = workers.take() {
-            workers.dns.abort();
+            // Drain discovery so release cannot race a mapping request in flight.
+            workers.recheck_network.stop.notify_one();
             if let Some(https) = workers.https {
                 https.handle.shutdown();
                 let _ = https.task.await;
             }
-            let _ = workers.dns.await;
+            let _ = workers.network.await;
         }
     }
 }
 
-enum Start {
-    Enable,
-    Resume { check_now: bool },
+async fn discover(network: &dyn Network, check_echo: bool) -> (Option<Ipv4Addr>, NetworkState) {
+    let Discovery {
+        ip,
+        lan,
+        mapping,
+        nat,
+    } = network.discover(check_echo).await;
+    (
+        ip,
+        NetworkState {
+            checked_at: now_ts(),
+            lan,
+            mapping,
+            nat,
+        },
+    )
 }
 
-fn dns_client() -> AppResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connection_verbose(false)
-        .build()
-        .map_err(|_| anyhow::anyhow!("Không tạo được kết nối Duck DNS.").into())
-}
-
-async fn read_metadata<'e>(
-    db: impl Executor<'e, Database = Sqlite>,
-    subdomain: &str,
+async fn save_address(
+    pool: &SqlitePool,
+    status: &Status,
+    previous: &[String],
+    ip: Ipv4Addr,
 ) -> AppResult<Metadata> {
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5)")
-            .bind(VERIFIED)
-            .bind(EXPIRY)
-            .bind(FAILURES)
-            .bind(RETRY_AT)
-            .bind(ISSUED)
-            .fetch_all(db)
-            .await?;
-    let read = |key| {
-        rows.iter()
-            .find(|(k, _)| k == key)
-            .and_then(|(_, v)| v.parse::<i64>().ok())
-            .unwrap_or(0)
+    let origin = format!("https://{ip}");
+    let old = status.address.map(|ip| format!("https://{ip}"));
+    let change = match &status.change {
+        Some(change) if change.to.is_none() => Some(AddressChange {
+            to: Some(origin),
+            ..change.clone()
+        }),
+        _ => old.as_ref().map(|from| AddressChange {
+            from: from.clone(),
+            to: Some(origin),
+            at: now_ts(),
+        }),
     };
+
+    let mut tx = pool.begin().await?;
+    settings::set_many_in_tx(&mut tx, &[(PUBLIC_IP, &ip.to_string())]).await?;
+    if let Some(old) = old {
+        let previous: Vec<_> = std::iter::once(old)
+            .chain(previous.iter().take(MAX_PREVIOUS - 1).cloned())
+            .collect();
+        settings::set_many_in_tx(
+            &mut tx,
+            &[(
+                PREVIOUS_ORIGINS,
+                &serde_json::to_string(&previous).map_err(anyhow::Error::from)?,
+            )],
+        )
+        .await?;
+    }
+    if let Some(change) = change {
+        settings::set_many_in_tx(
+            &mut tx,
+            &[(
+                ADDRESS_CHANGE,
+                &serde_json::to_string(&change).map_err(anyhow::Error::from)?,
+            )],
+        )
+        .await?;
+    }
+    sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5)")
+        .bind(VERIFIED)
+        .bind(EXPIRY)
+        .bind(ISSUED)
+        .bind(FAILURES)
+        .bind(RETRY_AT)
+        .execute(&mut *tx)
+        .await?;
+    let mut metadata = read_metadata(&mut *tx).await?;
+    tx.commit().await?;
+    metadata.status.network = status.network.clone();
+    Ok(metadata)
+}
+
+async fn read_metadata<'e>(db: impl Executor<'e, Database = Sqlite>) -> AppResult<Metadata> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )
+    .bind(VERIFIED)
+    .bind(EXPIRY)
+    .bind(FAILURES)
+    .bind(RETRY_AT)
+    .bind(ISSUED)
+    .bind(PUBLIC_IP)
+    .bind(PREVIOUS_ORIGINS)
+    .bind(ADDRESS_CHANGE)
+    .bind(ENABLED)
+    .fetch_all(db)
+    .await?;
+    let value = |key| rows.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    let read = |key| value(key).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
     let verified_at = read(VERIFIED);
     let retry_at = read(RETRY_AT);
     let expires_at = read(EXPIRY);
@@ -753,12 +944,16 @@ async fn read_metadata<'e>(
     };
     Ok(Metadata {
         status: Status {
-            enabled: true,
-            domain: Some(format!("{subdomain}.duckdns.org")),
+            enabled: value(ENABLED) == Some("1"),
+            address: value(PUBLIC_IP).and_then(|v| v.parse().ok()),
+            change: value(ADDRESS_CHANGE).and_then(|v| serde_json::from_str(v).ok()),
             cert,
             expires_at,
             ..Status::default()
         },
+        previous_origins: value(PREVIOUS_ORIGINS)
+            .and_then(|v| serde_json::from_str(v).ok())
+            .unwrap_or_default(),
         verified_at,
         issued_at: read(ISSUED),
         failures: read(FAILURES).clamp(0, i64::from(u32::MAX)) as u32,
@@ -785,12 +980,11 @@ fn cert_status(at: i64, not_after: i64) -> CertState {
     }
 }
 
-pub fn sharing_router(state: AppState, domain: String) -> Router {
-    let with_port = format!("{domain}:443");
+pub fn sharing_router(state: AppState, ip: Ipv4Addr) -> Router {
+    let host_ip = ip.to_string();
+    let with_port = format!("{ip}:443");
     public_router(state).layer(middleware::from_fn(move |request: Request, next: Next| {
-        let matched = |value: &str| {
-            value.eq_ignore_ascii_case(&domain) || value.eq_ignore_ascii_case(&with_port)
-        };
+        let matched = |value: &str| value == host_ip || value == with_port;
         let mut hosts = request.headers().get_all(header::HOST).iter();
         let host = hosts.next();
         let authority = request.uri().authority();
@@ -812,23 +1006,88 @@ pub fn sharing_router(state: AppState, domain: String) -> Router {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::network::{Discovery, FakeNetwork, Mapping};
     use super::*;
-    use axum::{body::Body, http::Request, routing::get};
+    use axum::{body::Body, http::Request};
+    use std::net::Ipv4Addr;
     use tower::ServiceExt;
 
-    const TOKEN: &str = "11111111-2222-3333-4444-555555555555";
+    const FIRST: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+    const SECOND: Ipv4Addr = Ipv4Addr::new(9, 9, 9, 9);
 
-    pub(crate) async fn fixture(dir: &Path, bind: &str, origin: Option<&str>) -> AppState {
-        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/update", dns.local_addr().unwrap());
-        tokio::spawn(async move {
-            axum::serve(dns, Router::new().route("/update", get(|| async { "OK" })))
+    fn fake(ips: impl IntoIterator<Item = Ipv4Addr>) -> Arc<FakeNetwork> {
+        FakeNetwork::new(
+            ips.into_iter()
+                .map(|ip| Discovery {
+                    ip: Some(ip),
+                    mapping: Mapping::Mapped,
+                    ..Discovery::default()
+                })
+                .collect(),
+        )
+    }
+
+    struct GatedNetwork {
+        inner: Arc<FakeNetwork>,
+        call: usize,
+        entered: Notify,
+        resume: Notify,
+    }
+
+    impl GatedNetwork {
+        fn new(inner: Arc<FakeNetwork>, call: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                call,
+                entered: Notify::new(),
+                resume: Notify::new(),
+            })
+        }
+
+        async fn wait_until_entered(&self) {
+            tokio::time::timeout(Duration::from_secs(3), self.entered.notified())
                 .await
                 .unwrap();
-        });
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Network for GatedNetwork {
+        async fn discover(&self, check_echo: bool) -> Discovery {
+            if self.inner.echo_flags().len() + 1 == self.call {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+            self.inner.discover(check_echo).await
+        }
+
+        async fn release(&self) {
+            self.inner.release().await;
+        }
+    }
+
+    async fn wait_for_discoveries(network: &FakeNetwork, count: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while network.echo_flags().len() < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    pub(crate) async fn fixture(dir: &Path, bind: &str, origin: Option<&str>) -> AppState {
+        setup(dir, bind, origin, fake([FIRST])).await
+    }
+
+    async fn setup(
+        dir: &Path,
+        bind: &str,
+        origin: Option<&str>,
+        network: Arc<dyn Network>,
+    ) -> AppState {
         let mut cfg = crate::config::Config::from_lookup(|key| match key {
             "DATA_DIR" => Some(dir.to_string_lossy().into_owned()),
-            "DUCKDNS_UPDATE_URL" => Some(endpoint.clone()),
             // A non-HTTP URL is rejected locally; the test never contacts a CA.
             "ACME_DIRECTORY" => Some(format!("file://{}/absent", dir.display())),
             "PUBLIC_BASE_URL" => origin.map(str::to_owned),
@@ -837,13 +1096,15 @@ pub(crate) mod tests {
         .unwrap();
         // Production config refuses port 0; tests need an OS-chosen port.
         cfg.bind_sharing = bind.parse().unwrap();
-        AppState {
+        let state = AppState {
             pool: crate::db::test_pool().await,
             cfg: Arc::new(cfg),
             notify: Default::default(),
             relay: Default::default(),
             sharing: Default::default(),
-        }
+        };
+        state.sharing.set_network(network);
+        state
     }
 
     pub(crate) async fn deliver_cert_event(state: &AppState, event: CertEvent) {
@@ -854,70 +1115,10 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn duckdns_token_is_absent_from_tracing_logs() {
-        use tracing_subscriber::util::SubscriberInitExt;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint =
-            Url::parse(&format!("http://{}/update", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move {
-            let app = Router::new().route(
-                "/update",
-                get(
-                    |axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
-                        let query = query.unwrap();
-                        assert!(query.contains(&format!("token={TOKEN}")));
-                        let body = if query.starts_with("domains=ok&") {
-                            "OK"
-                        } else {
-                            "KO"
-                        };
-                        ([(header::CONNECTION, "close")], body)
-                    },
-                ),
-            );
-            axum::serve(listener, app).await.unwrap();
-        });
-        let log_file = tempfile::NamedTempFile::new().unwrap();
-        // Keep the subscriber installed on this runtime's only thread, including
-        // during background HTTP I/O, and bridge dependencies using `log`.
-        let _subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(Arc::new(log_file.reopen().unwrap()))
-            .finish()
-            .set_default();
-        let client = dns_client().unwrap();
-        duckdns::update(&client, &endpoint, "ok", TOKEN)
-            .await
-            .unwrap();
-        assert!(matches!(
-            duckdns::update(&client, &endpoint, "ko", TOKEN).await,
-            Err(duckdns::DnsError::Rejected)
-        ));
-        server.abort();
-        let _ = server.await;
-        assert!(matches!(
-            duckdns::update(&client, &endpoint, "ok", TOKEN).await,
-            Err(duckdns::DnsError::Network(_))
-        ));
-        let logs = std::fs::read_to_string(log_file.path()).unwrap();
-        assert!(
-            logs.contains("hyper_util::client"),
-            "no HTTP client diagnostics captured"
-        );
-        assert!(
-            !logs.contains(TOKEN),
-            "the Duck DNS token leaked into tracing logs"
-        );
-    }
-
     async fn seed(state: &AppState, extra: &[(&str, &str)]) {
-        store::save_token(&state.cfg.data_dir, TOKEN).unwrap();
         settings::set_many(
             &state.pool,
-            &[("sharing_enabled", "1"), ("sharing_subdomain", "mypod")],
+            &[("sharing_enabled", "1"), ("sharing_public_ip", "1.1.1.1")],
         )
         .await
         .unwrap();
@@ -943,17 +1144,17 @@ pub(crate) mod tests {
     async fn sharing_router_only_serves_public_routes() {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path(), "127.0.0.1:0", None).await;
-        let router = sharing_router(state, "mypod.duckdns.org".into());
+        let router = sharing_router(state, FIRST);
         for (path, host, status) in [
-            ("/settings", "mypod.duckdns.org", 404),
-            ("/shows", "mypod.duckdns.org", 404),
-            ("/uninstall", "mypod.duckdns.org", 404),
-            ("/api/queue", "mypod.duckdns.org", 404),
-            ("/v1/shows", "mypod.duckdns.org", 404),
-            ("/connection", "mypod.duckdns.org", 404),
-            ("/healthz", "mypod.duckdns.org", 200),
-            ("/healthz", "MYPOD.duckdns.org:443", 200),
-            ("/healthz", "mypod.duckdns.org:80", 404),
+            ("/settings", "1.1.1.1", 404),
+            ("/shows", "1.1.1.1", 404),
+            ("/uninstall", "1.1.1.1", 404),
+            ("/api/queue", "1.1.1.1", 404),
+            ("/v1/shows", "1.1.1.1", 404),
+            ("/connection", "1.1.1.1", 404),
+            ("/healthz", "1.1.1.1", 200),
+            ("/healthz", "1.1.1.1:443", 200),
+            ("/healthz", "1.1.1.1:80", 404),
             ("/healthz", "evil.example", 404),
             ("/healthz", "", 404),
         ] {
@@ -976,7 +1177,7 @@ pub(crate) mod tests {
         }
         let req = Request::builder()
             .version(axum::http::Version::HTTP_2)
-            .uri("https://mypod.duckdns.org/healthz")
+            .uri("https://1.1.1.1/healthz")
             .body(Body::empty())
             .unwrap();
         assert_eq!(router.oneshot(req).await.unwrap().status(), 200);
@@ -1005,14 +1206,10 @@ pub(crate) mod tests {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let state = fixture(dir.path(), &addr.to_string(), None).await;
-        state
-            .sharing
-            .enable(state.clone(), "mypod".into(), TOKEN.into())
-            .await
-            .unwrap();
+        state.sharing.enable(state.clone()).await.unwrap();
         let status = state.sharing.status();
         assert!(status.port_in_use);
-        assert!(matches!(status.dns, DnsState::Updated { .. }));
+        assert_eq!(status.network.mapping, Mapping::Mapped);
         state.sharing.forget(&state.pool, dir.path()).await.unwrap();
         assert!(!dir.path().join("sharing").exists());
         assert!(!state.sharing.status().enabled);
@@ -1020,7 +1217,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn failed_enable_keeps_token_and_running_listener() {
+    async fn failed_address_change_keeps_ip_and_running_listener() {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path(), "127.0.0.1:0", None).await;
         let deadline = (now_ts() + 3600).to_string();
@@ -1049,99 +1246,40 @@ pub(crate) mod tests {
             CREATE TABLE parent (id INTEGER PRIMARY KEY);
             CREATE TABLE child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
             CREATE TRIGGER reject_replacement AFTER UPDATE ON settings
-            WHEN NEW.key = 'sharing_subdomain' AND NEW.value = 'otherpod'
+            WHEN NEW.key = 'sharing_public_ip' AND NEW.value = '9.9.9.9'
             BEGIN INSERT INTO child VALUES (1); END;",
         )
         .execute(&state.pool)
         .await
         .unwrap();
-        let result = state
-            .sharing
-            .enable(
-                state.clone(),
-                "otherpod".into(),
-                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
-            )
-            .await;
+        let result = change_address(&state, SECOND).await;
         assert!(result
             .unwrap_err()
             .to_string()
             .contains("FOREIGN KEY constraint failed"));
-        let saved_domain = settings::get(&state.pool, SUBDOMAIN).await.unwrap();
-        let saved_token = store::load_token(dir.path());
+        let saved_address = settings::get(&state.pool, PUBLIC_IP).await.unwrap();
         let listener_alive = tokio::net::TcpStream::connect(addr).await.is_ok();
         let origin = state.sharing.public_origin().unwrap();
         state.sharing.shutdown().await;
-        assert_eq!(saved_domain.as_deref(), Some("mypod"));
-        assert!(
-            saved_token.as_deref() == Some(TOKEN),
-            "failed enable replaced the saved token"
-        );
+        assert_eq!(saved_address.as_deref(), Some("1.1.1.1"));
         assert!(
             listener_alive,
-            "failed enable stopped the previous listener"
+            "failed address change stopped the previous listener"
         );
-        assert_eq!(origin.as_str(), "https://mypod.duckdns.org/");
+        assert_eq!(origin.as_str(), "https://1.1.1.1/");
     }
 
     #[tokio::test]
-    async fn cancelled_enable_finishes_after_dns_returns() {
-        cancelled_enable_at_dns(false).await;
-    }
-
-    async fn cancelled_enable_at_dns(change_domain: bool) {
+    async fn cancelled_enable_finishes_after_network_returns() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = fixture(dir.path(), "127.0.0.1:0", None).await;
-        let original_dns = state.cfg.duckdns_update_url.clone();
-        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        Arc::make_mut(&mut state.cfg).duckdns_update_url =
-            format!("http://{}/update", dns.local_addr().unwrap())
-                .parse()
-                .unwrap();
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let gate = (entered.clone(), release.clone());
-        let dns_task = tokio::spawn(async move {
-            axum::serve(
-                dns,
-                Router::new().route(
-                    "/update",
-                    get(move || {
-                        let (entered, release) = gate.clone();
-                        async move {
-                            entered.notify_one();
-                            release.notified().await;
-                            "OK"
-                        }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-        });
+        let network = GatedNetwork::new(fake([FIRST]), 1);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
         settings::set(&state.pool, RETRY_AT, &(now_ts() + 3600).to_string())
             .await
             .unwrap();
-        let (domain, token) = if change_domain {
-            seed(&state, &[(VERIFIED, "123")]).await;
-            let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
-            let mut old = state.clone();
-            Arc::make_mut(&mut old.cfg).bind_sharing = occupied.local_addr().unwrap();
-            Arc::make_mut(&mut old.cfg).duckdns_update_url = original_dns;
-            state.sharing.start_if_enabled(old).await.unwrap();
-            ("nextpod", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-        } else {
-            ("mypod", TOKEN)
-        };
         let app = state.clone();
-        let enable = tokio::spawn(async move {
-            app.sharing
-                .enable(app.clone(), domain.into(), token.into())
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(3), entered.notified())
-            .await
-            .unwrap();
+        let enable = tokio::spawn(async move { app.sharing.enable(app.clone()).await });
+        network.wait_until_entered().await;
         assert_eq!(
             settings::get(&state.pool, ENABLED)
                 .await
@@ -1151,8 +1289,12 @@ pub(crate) mod tests {
         );
         enable.abort();
         assert!(enable.await.unwrap_err().is_cancelled());
-        release.notify_one();
+        network.resume.notify_one();
+        assert_running(&state, FIRST).await;
+        state.sharing.shutdown().await;
+    }
 
+    async fn assert_running(state: &AppState, ip: Ipv4Addr) {
         let handle = {
             let workers =
                 tokio::time::timeout(Duration::from_secs(3), state.sharing.workers.lock())
@@ -1160,8 +1302,8 @@ pub(crate) mod tests {
                     .unwrap();
             let workers = workers
                 .as_ref()
-                .expect("committed enable did not install workers");
-            assert!(!workers.dns.is_finished());
+                .expect("committed transition did not install workers");
+            assert!(!workers.network.is_finished());
             workers.https.as_ref().unwrap().handle.clone()
         };
         assert!(
@@ -1170,39 +1312,56 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(matches!(
-            state.sharing.status().dns,
-            DnsState::Updated { .. }
-        ));
+        assert_eq!(state.sharing.status().network.mapping, Mapping::Mapped);
         assert_eq!(
-            settings::get(&state.pool, SUBDOMAIN)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(domain)
+            settings::get(&state.pool, PUBLIC_IP).await.unwrap(),
+            Some(ip.to_string())
         );
-        assert_eq!(store::load_token(dir.path()).as_deref(), Some(token));
         assert_eq!(
             state.sharing.public_origin().unwrap().as_str(),
-            format!("https://{domain}.duckdns.org/")
+            format!("https://{ip}/")
         );
-        if change_domain {
-            assert!(settings::get(&state.pool, VERIFIED)
-                .await
-                .unwrap()
-                .is_none());
-            assert!(!matches!(
-                state.sharing.status().cert,
-                CertState::Verified { .. }
-            ));
-        }
-        state.sharing.shutdown().await;
-        dns_task.abort();
+    }
+
+    async fn change_address(state: &AppState, ip: Ipv4Addr) -> AppResult<()> {
+        let runtime = state.sharing.clone();
+        let generation = runtime
+            .workers
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .recheck_network
+            .clone();
+        let decision = generation.publish(0, Some(ip)).await;
+        runtime.readdress(state.clone(), generation, decision).await
     }
 
     #[tokio::test]
-    async fn cancelled_hostname_change_finishes_after_dns_returns() {
-        cancelled_enable_at_dns(true).await;
+    async fn cancelled_ip_change_finishes_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        let (release, waiting) = gate_retirement(&state).await;
+        state.sharing.meta.write().unwrap().status.network.mapping = Mapping::Mapped;
+        let app = state.clone();
+        let change = tokio::spawn(async move { change_address(&app, SECOND).await });
+        tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        change.abort();
+        assert!(change.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        assert_running(&state, SECOND).await;
+        assert!(settings::get(&state.pool, VERIFIED)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!matches!(
+            state.sharing.status().cert,
+            CertState::Verified { .. }
+        ));
+        state.sharing.shutdown().await;
     }
 
     // Gate only worker retirement; the real transition still commits SQLite and filesystem changes.
@@ -1217,11 +1376,20 @@ pub(crate) mod tests {
         let (entered, waiting) = tokio::sync::oneshot::channel();
         seed(state, &[(VERIFIED, "123"), (FAILURES, "2")]).await;
         let cache = state.cfg.data_dir.join("sharing/acme");
-        std::fs::create_dir(&cache).unwrap();
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&cache).unwrap();
         std::fs::write(cache.join("cached_cert"), b"test cert").unwrap();
-        *runtime.meta.write().unwrap() = read_metadata(&state.pool, "mypod").await.unwrap();
+        *runtime.meta.write().unwrap() = read_metadata(&state.pool).await.unwrap();
+        let recheck_network = Arc::new(NetworkRefresh::default());
+        let retiring = recheck_network.clone();
         *runtime.workers.lock().await = Some(Workers {
-            dns: tokio::spawn(async move {
+            network: tokio::spawn(async move {
                 struct OnStop(Option<tokio::sync::oneshot::Sender<()>>);
                 impl Drop for OnStop {
                     fn drop(&mut self) {
@@ -1229,9 +1397,9 @@ pub(crate) mod tests {
                     }
                 }
                 let _stopped = OnStop(Some(entered));
-                std::future::pending::<()>().await;
+                retiring.stop.notified().await;
             }),
-            recheck_dns: Default::default(),
+            recheck_network,
             https: Some(Https {
                 handle: Handle::new(),
                 task: tokio::spawn(async {
@@ -1287,14 +1455,14 @@ pub(crate) mod tests {
         );
         assert!(state.sharing.public_origin().is_none());
         if forget {
-            for key in [ENABLED, SUBDOMAIN, VERIFIED, EXPIRY, FAILURES, RETRY_AT] {
+            for key in [ENABLED, PUBLIC_IP, VERIFIED, EXPIRY, FAILURES, RETRY_AT] {
                 assert!(
                     settings::get(&state.pool, key).await.unwrap().is_none(),
                     "{key} survived forget"
                 );
             }
             assert!(!dir.path().join("sharing").exists());
-            assert!(state.sharing.status().domain.is_none());
+            assert!(state.sharing.status().address.is_none());
         } else {
             assert_eq!(
                 settings::get(&state.pool, ENABLED)
@@ -1303,7 +1471,13 @@ pub(crate) mod tests {
                     .as_deref(),
                 Some(if shutdown { "1" } else { "0" })
             );
-            assert_eq!(store::load_token(dir.path()).as_deref(), Some(TOKEN));
+            assert_eq!(
+                settings::get(&state.pool, PUBLIC_IP)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("1.1.1.1")
+            );
             assert!(dir.path().join("sharing/acme/cached_cert").is_file());
         }
     }
@@ -1337,9 +1511,7 @@ pub(crate) mod tests {
         disable.abort();
         assert!(disable.await.unwrap_err().is_cancelled());
 
-        let enable = state
-            .sharing
-            .enable(state.clone(), "nextpod".into(), TOKEN.into());
+        let enable = state.sharing.enable(state.clone());
         tokio::pin!(enable);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut enable)
@@ -1367,15 +1539,15 @@ pub(crate) mod tests {
             Some("1")
         );
         assert_eq!(
-            settings::get(&state.pool, SUBDOMAIN)
+            settings::get(&state.pool, PUBLIC_IP)
                 .await
                 .unwrap()
                 .as_deref(),
-            Some("nextpod")
+            Some("1.1.1.1")
         );
         assert_eq!(
             state.sharing.public_origin().unwrap().as_str(),
-            "https://nextpod.duckdns.org/"
+            "https://1.1.1.1/"
         );
         state.sharing.shutdown().await;
     }
@@ -1410,16 +1582,29 @@ pub(crate) mod tests {
                 .as_deref(),
             Some("1")
         );
-        assert_eq!(store::load_token(dir.path()).as_deref(), Some(TOKEN));
+        assert_eq!(
+            settings::get(&state.pool, PUBLIC_IP)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1.1.1.1")
+        );
         assert_eq!(
             state.sharing.public_origin().unwrap().as_str(),
-            "https://mypod.duckdns.org/"
+            "https://1.1.1.1/"
         );
         state.sharing.shutdown().await;
     }
 
     async fn fixture_with_ca(dir: &Path) -> (AppState, tokio::net::TcpListener) {
-        let mut state = fixture(dir, "127.0.0.1:0", None).await;
+        ca_setup(dir, fake([FIRST])).await
+    }
+
+    async fn ca_setup(
+        dir: &Path,
+        network: Arc<FakeNetwork>,
+    ) -> (AppState, tokio::net::TcpListener) {
+        let mut state = setup(dir, "127.0.0.1:0", None, network).await;
         let ca = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         Arc::make_mut(&mut state.cfg).acme_directory =
             format!("https://{}/directory", ca.local_addr().unwrap())
@@ -1478,11 +1663,7 @@ pub(crate) mod tests {
             format!("https://{}/directory", ca.local_addr().unwrap())
                 .parse()
                 .unwrap();
-        let mut enable = tokio::spawn(async move {
-            next.sharing
-                .enable(next.clone(), "mypod".into(), TOKEN.into())
-                .await
-        });
+        let mut enable = tokio::spawn(async move { next.sharing.enable(next.clone()).await });
         let retired_too_soon = tokio::select! {
             _ = &mut forget => true,
             _ = &mut enable => true,
@@ -1545,7 +1726,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn recheck_restores_https_during_certificate_cooldown() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut state, ca) = fixture_with_ca(dir.path()).await;
+        let loopback = Ipv4Addr::LOCALHOST;
+        let (mut state, ca) = ca_setup(dir.path(), fake([loopback])).await;
         let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = occupied.local_addr().unwrap();
         Arc::make_mut(&mut state.cfg).bind_sharing = addr;
@@ -1559,11 +1741,12 @@ pub(crate) mod tests {
             ],
         )
         .await;
-        let domain = "mypod.duckdns.org";
+        let ip = "127.0.0.1";
+        settings::set(&state.pool, PUBLIC_IP, ip).await.unwrap();
         let pem = tls::tests::seed_cached_cert(
             &dir.path().join("sharing/acme"),
             &state.cfg.acme_directory,
-            domain,
+            ip,
         )
         .await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
@@ -1594,13 +1777,12 @@ pub(crate) mod tests {
         let client = reqwest::Client::builder()
             .no_proxy()
             .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
-            .resolve(domain, addr)
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
         let response = client
-            .get(format!("https://{domain}:{}/healthz", addr.port()))
-            .header(header::HOST, domain)
+            .get(format!("https://{ip}:{}/healthz", addr.port()))
+            .header(header::HOST, ip)
             .send()
             .await
             .unwrap();
@@ -1639,7 +1821,7 @@ pub(crate) mod tests {
         tls::tests::seed_cached_cert(
             &dir.path().join("sharing/acme"),
             &state.cfg.acme_directory,
-            "mypod.duckdns.org",
+            "1.1.1.1",
         )
         .await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
@@ -1686,42 +1868,15 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn recheck_orders_certificate_only_after_dns_refresh_finishes() {
+    async fn recheck_orders_certificate_only_after_network_refresh_finishes() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut state, ca) = fixture_with_ca(dir.path()).await;
-        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        Arc::make_mut(&mut state.cfg).duckdns_update_url =
-            format!("http://{}/update", dns.local_addr().unwrap())
-                .parse()
-                .unwrap();
-        // The first update answers at once; later ones wait until released.
-        let (release_tx, release) = tokio::sync::watch::channel(false);
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let dns_task = tokio::spawn(async move {
-            axum::serve(
-                dns,
-                Router::new().route(
-                    "/update",
-                    get(move || {
-                        let mut release = release.clone();
-                        let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-                        async move {
-                            if !first {
-                                let _ = release.wait_for(|go| *go).await;
-                            }
-                            "OK"
-                        }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-        });
+        let network = fake([FIRST]);
+        let (state, ca) = ca_setup(dir.path(), network.clone()).await;
         seed(&state, &[(VERIFIED, "123")]).await;
         tls::tests::seed_cached_cert(
             &dir.path().join("sharing/acme"),
             &state.cfg.acme_directory,
-            "mypod.duckdns.org",
+            "1.1.1.1",
         )
         .await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
@@ -1730,52 +1885,37 @@ pub(crate) mod tests {
                 tokio::task::yield_now().await;
             }
         }).await.unwrap();
+        wait_for_discoveries(&network, 1).await;
+        let release = network.gate();
         let runtime = state.sharing.clone();
         let recheck_state = state.clone();
         let recheck = tokio::spawn(async move { runtime.recheck(recheck_state).await });
         let early = tokio::time::timeout(Duration::from_millis(300), ca.accept()).await;
-        release_tx.send(true).unwrap();
+        release.notify_one();
         recheck.await.unwrap().unwrap();
         let after = tokio::time::timeout(Duration::from_secs(2), ca.accept()).await;
         state.sharing.shutdown().await;
-        dns_task.abort();
         assert!(
             early.is_err(),
-            "certificate order started before DNS was updated"
+            "certificate order started before network discovery finished"
         );
-        assert!(after.is_ok(), "recheck did not order after DNS was updated");
+        assert!(
+            after.is_ok(),
+            "recheck did not order after network discovery finished"
+        );
     }
 
     #[tokio::test]
-    async fn rechecks_after_unverified_issuance_refresh_dns_without_ordering_again() {
+    async fn rechecks_after_unverified_issuance_refresh_network_without_ordering_again() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut state, ca) = fixture_with_ca(dir.path()).await;
-        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        Arc::make_mut(&mut state.cfg).duckdns_update_url =
-            format!("http://{}/update", dns.local_addr().unwrap())
-                .parse()
-                .unwrap();
-        let (tx, mut updates) = mpsc::unbounded_channel();
-        let dns_task = tokio::spawn(async move {
-            axum::serve(
-                dns,
-                Router::new().route(
-                    "/update",
-                    get(move || {
-                        let _ = tx.send(());
-                        async { "OK" }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-        });
+        let network = fake([FIRST]);
+        let (state, ca) = ca_setup(dir.path(), network.clone()).await;
         seed(&state, &[]).await;
         let not_after = now_ts() + 86_400 * 30;
         tls::tests::seed_cached_cert(
             &dir.path().join("sharing/acme"),
             &state.cfg.acme_directory,
-            "mypod.duckdns.org",
+            "1.1.1.1",
         )
         .await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
@@ -1786,11 +1926,8 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), updates.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        // The CA reused an authorization, but this hostname has no saved verification.
+        wait_for_discoveries(&network, 1).await;
+        // The CA reused an authorization, but this IP has no saved verification.
         deliver_cert_event(
             &state,
             CertEvent::Issued {
@@ -1802,12 +1939,9 @@ pub(crate) mod tests {
         .await;
         assert!(matches!(state.sharing.status().cert, CertState::Pending));
         let mut waits = Vec::new();
-        for _ in 0..2 {
+        for count in 2..=3 {
             waits.push(state.sharing.recheck(state.clone()).await);
-            tokio::time::timeout(Duration::from_secs(2), updates.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            wait_for_discoveries(&network, count).await;
         }
         let extra_order = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
         state.sharing.shutdown().await;
@@ -1815,11 +1949,11 @@ pub(crate) mod tests {
             sharing: Default::default(),
             ..state
         };
+        state.sharing.set_network(fake([FIRST]));
         let restart_wait = state.sharing.recheck(state.clone()).await;
         assert!(matches!(state.sharing.status().cert, CertState::Pending));
         let restart_order = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
         state.sharing.shutdown().await;
-        dns_task.abort();
         assert!(
             extra_order.is_err(),
             "recheck contacted ACME after a successful order"
@@ -1862,8 +1996,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn reenable_keeps_queued_issuance_only_for_same_domain() {
-        for replacement in ["mypod", "otherpod"] {
+    async fn reenable_keeps_queued_issuance_only_for_same_ip() {
+        for replacement in ["1.1.1.1", "9.9.9.9"] {
             let dir = tempfile::tempdir().unwrap();
             let state = fixture(dir.path(), "127.0.0.1:0", None).await;
             let deadline = now_ts() + 3600;
@@ -1893,7 +2027,7 @@ pub(crate) mod tests {
             let wait = state.sharing.recheck(state.clone()).await;
             let cert = state.sharing.status().cert;
             state.sharing.shutdown().await;
-            if replacement == "mypod" {
+            if replacement == "1.1.1.1" {
                 assert!(at > 0, "queued issuance did not persist verification");
                 assert_eq!((failures, retry_at), (0, 0));
                 assert!(wait.unwrap_err() > Duration::from_secs(7100));
@@ -1901,8 +2035,8 @@ pub(crate) mod tests {
                     matches!(cert, CertState::Verified { at: actual, not_after } if actual == at && not_after == expiry)
                 );
             } else {
-                assert_eq!((at, failures, retry_at), (0, 2, deadline));
-                assert!(wait.is_err());
+                assert_eq!((at, failures, retry_at), (0, -1, -1));
+                assert!(wait.is_ok());
                 assert!(!matches!(cert, CertState::Verified { .. }));
             }
         }
@@ -1921,7 +2055,7 @@ pub(crate) mod tests {
 
         reenable_with_queued_event(
             &state,
-            "otherpod",
+            "1.1.1.1",
             CertEvent::Failed {
                 kind: CertFailure::Unreachable,
             },
@@ -1947,7 +2081,7 @@ pub(crate) mod tests {
     async fn reenable_with_queued_event(state: &AppState, replacement: &str, event: CertEvent) {
         // Stand in for the retiring listener at the certificate event boundary.
         let runtime = state.sharing.clone();
-        *runtime.meta.write().unwrap() = read_metadata(&state.pool, "mypod").await.unwrap();
+        *runtime.meta.write().unwrap() = read_metadata(&state.pool).await.unwrap();
         *runtime.accept_certificates.lock().await = true;
         let (failed, failure) = tokio::sync::oneshot::channel();
         let (queued, waiting) = tokio::sync::oneshot::channel();
@@ -1961,9 +2095,11 @@ pub(crate) mod tests {
             queued.send(()).unwrap();
             record.await;
         });
+        let recheck_network = Arc::new(NetworkRefresh::default());
+        let retiring = recheck_network.clone();
         *runtime.workers.lock().await = Some(Workers {
-            dns: tokio::spawn(std::future::pending()),
-            recheck_dns: Default::default(),
+            network: tokio::spawn(async move { retiring.stop.notified().await }),
+            recheck_network,
             https: Some(Https {
                 handle: Handle::new(),
                 task: cert_worker,
@@ -1974,7 +2110,24 @@ pub(crate) mod tests {
         // Hold the sole connection until enable acquires its certificate guard
         // and the retiring worker tries to record its failure behind that guard.
         let conn = state.pool.acquire().await.unwrap();
-        let enable = runtime.enable(state.clone(), replacement.into(), TOKEN.into());
+        let generation = runtime
+            .workers
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .recheck_network
+            .clone();
+        let enable = async {
+            if replacement == "1.1.1.1" {
+                runtime.enable(state.clone()).await
+            } else {
+                let decision = generation
+                    .publish(0, Some(replacement.parse().unwrap()))
+                    .await;
+                runtime.readdress(state.clone(), generation, decision).await
+            }
+        };
         tokio::pin!(enable);
         assert!(futures_util::poll!(&mut enable).is_pending());
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1997,52 +2150,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn recheck_updates_dns_during_certificate_backoff() {
+    async fn recheck_refreshes_network_during_certificate_backoff() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = fixture(dir.path(), "127.0.0.1:0", None).await;
-        let ca = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let cfg = Arc::make_mut(&mut state.cfg);
-        cfg.acme_directory = format!("https://{}/directory", ca.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        cfg.duckdns_update_url = format!("http://{}/update", dns.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let (tx, mut requests) = mpsc::unbounded_channel();
-        let dns_task = tokio::spawn(async move {
-            axum::serve(
-                dns,
-                Router::new().route(
-                    "/update",
-                    get(move || {
-                        let tx = tx.clone();
-                        async move {
-                            let _ = tx.send(());
-                            "OK"
-                        }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-        });
+        let network = fake([FIRST]);
+        let (state, ca) = ca_setup(dir.path(), network.clone()).await;
         let deadline = (now_ts() + 3600).to_string();
         seed(&state, &[(FAILURES, "3"), (RETRY_AT, &deadline)]).await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), requests.recv())
-                .await
-                .unwrap(),
-            Some(())
-        );
+        wait_for_discoveries(&network, 1).await;
         let wait = state.sharing.recheck(state.clone()).await.unwrap_err();
-        let refresh = tokio::time::timeout(Duration::from_secs(2), requests.recv()).await;
+        wait_for_discoveries(&network, 2).await;
         let early_attempt = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
         state.sharing.shutdown().await;
-        dns_task.abort();
         assert!(wait > Duration::from_secs(3000));
-        assert_eq!(refresh.expect("recheck did not refresh DNS"), Some(()));
+        assert_eq!(network.echo_flags(), [false, true]);
         assert!(
             early_attempt.is_err(),
             "recheck contacted ACME before the deadline"
@@ -2197,6 +2318,781 @@ pub(crate) mod tests {
         );
     }
 
+    async fn next_check(state: &AppState) -> Option<Ipv4Addr> {
+        let refresh = active_refresh(state).await;
+        let mut finished = refresh.finished.subscribe();
+        let sequence = finished.borrow().sequence;
+        advance_check().await;
+        let decision = tokio::time::timeout(
+            Duration::from_secs(3),
+            finished.wait_for(|done| done.sequence > sequence),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        decision.candidate
+    }
+
+    async fn advance_check() {
+        tokio::time::pause();
+        tokio::time::advance(CHECK_INTERVAL).await;
+        tokio::time::resume();
+    }
+
+    async fn active_refresh(state: &AppState) -> Arc<NetworkRefresh> {
+        state
+            .sharing
+            .workers
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .recheck_network
+            .clone()
+    }
+
+    async fn wait_for_address(state: &AppState, ip: Ipv4Addr) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while state.sharing.status().address != Some(ip) {
+                tokio::task::yield_now().await;
+            }
+            // Wait for the readdress transition to finish installing workers.
+            drop(state.sharing.workers.lock().await);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn enable_without_public_ip_keeps_listener_closed_and_reports_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap();
+        drop(occupied);
+        let network = FakeNetwork::new(vec![Discovery {
+            mapping: Mapping::NoGateway,
+            ..Discovery::default()
+        }]);
+        let state = setup(dir.path(), &addr.to_string(), None, network).await;
+        state.sharing.enable(state.clone()).await.unwrap();
+        assert!(state.sharing.status().enabled);
+        assert_eq!(state.sharing.status().network.mapping, Mapping::NoGateway);
+        assert!(state.sharing.public_origin().is_none());
+        assert!(TcpListener::bind(addr).is_ok());
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn enable_uses_discovered_ip_and_asks_echo_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = fake([FIRST]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        state.sharing.enable(state.clone()).await.unwrap();
+        assert_eq!(
+            state.sharing.public_origin().unwrap().as_str(),
+            "https://1.1.1.1/"
+        );
+        assert_eq!(network.echo_flags(), [true]);
+        next_check(&state).await;
+        assert_eq!(network.echo_flags(), [true, false]);
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ip_change_records_notice_and_previous_origin_and_resets_certificate_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let network = fake([FIRST, SECOND, SECOND]);
+        let state = setup(
+            dir.path(),
+            &socket.local_addr().unwrap().to_string(),
+            None,
+            network.clone(),
+        )
+        .await;
+        seed(
+            &state,
+            &[
+                (VERIFIED, "123"),
+                (ISSUED, "123"),
+                (EXPIRY, "456"),
+                (FAILURES, "3"),
+                (RETRY_AT, &(now_ts() + 3600).to_string()),
+            ],
+        )
+        .await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        next_check(&state).await;
+        next_check(&state).await;
+        wait_for_address(&state, SECOND).await;
+        let change = state.sharing.status().change.unwrap();
+        assert!(change.at > 0);
+        assert_eq!(
+            change,
+            AddressChange {
+                from: "https://1.1.1.1".into(),
+                to: Some("https://9.9.9.9".into()),
+                at: change.at
+            }
+        );
+        assert_eq!(state.sharing.previous_origins(), ["https://1.1.1.1"]);
+        for key in [VERIFIED, EXPIRY, ISSUED, FAILURES, RETRY_AT] {
+            assert!(
+                settings::get(&state.pool, key).await.unwrap().is_none(),
+                "{key} survived readdress"
+            );
+        }
+        assert_eq!(
+            state.sharing.public_origin().unwrap().as_str(),
+            "https://9.9.9.9/"
+        );
+        assert!(matches!(state.sharing.status().cert, CertState::Pending));
+        assert_eq!(network.echo_flags(), [false, false, false]);
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn previous_origins_keep_ten_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        state.sharing.enable(state.clone()).await.unwrap();
+        for n in 2..=13 {
+            change_address(&state, Ipv4Addr::new(1, 1, 1, n))
+                .await
+                .unwrap();
+        }
+        let expected: Vec<_> = (3..=12)
+            .rev()
+            .map(|n| format!("https://1.1.1.{n}"))
+            .collect();
+        assert_eq!(state.sharing.previous_origins(), expected);
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn flapping_ip_never_readdresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = fake([FIRST, SECOND, FIRST, SECOND, FIRST]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        state.sharing.enable(state.clone()).await.unwrap();
+        for _ in 0..4 {
+            assert_eq!(next_check(&state).await, None);
+            assert_eq!(state.sharing.status().address, Some(FIRST));
+            assert_eq!(state.sharing.status().change, None);
+        }
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ip_change_needs_two_consecutive_readings() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = fake([FIRST, SECOND, SECOND]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        state.sharing.enable(state.clone()).await.unwrap();
+        assert_eq!(next_check(&state).await, None);
+        assert_eq!(state.sharing.status().address, Some(FIRST));
+        assert_eq!(next_check(&state).await, Some(SECOND));
+        wait_for_address(&state, SECOND).await;
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn recheck_discards_an_older_queued_address_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = GatedNetwork::new(fake([FIRST, SECOND, SECOND, FIRST]), 3);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        seed(
+            &state,
+            &[
+                (VERIFIED, "123"),
+                (RETRY_AT, &(now_ts() + 3600).to_string()),
+            ],
+        )
+        .await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        let refresh = active_refresh(&state).await;
+        next_check(&state).await;
+        advance_check().await;
+        network.wait_until_entered().await;
+        let app = state.clone();
+        let recheck = tokio::spawn(async move { app.sharing.recheck(app.clone()).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while refresh.begin() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        network.resume.notify_one();
+        // Recheck must see the fourth reading while the third reading's change is queued.
+        let _ = recheck.await.unwrap();
+        assert_eq!(network.inner.echo_flags(), [false, false, false, true]);
+        // Give a queued erroneous transition time to acquire the lifecycle lock and commit.
+        let stale =
+            tokio::time::timeout(Duration::from_millis(250), wait_for_address(&state, SECOND))
+                .await;
+        assert!(stale.is_err(), "the older poll overwrote the newer Recheck");
+        assert_eq!(
+            settings::get(&state.pool, PUBLIC_IP)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1.1.1.1")
+        );
+        assert_eq!(
+            settings::get(&state.pool, VERIFIED)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("123")
+        );
+        assert!(state.sharing.status().change.is_none());
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn enable_retries_first_address_write_without_orphaning_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = fake([FIRST]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        sqlx::raw_sql(
+            "CREATE TRIGGER reject_initial_address BEFORE INSERT ON settings
+            WHEN NEW.key = 'sharing_public_ip' BEGIN SELECT RAISE(ABORT, 'reject first IP'); END;",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        state.sharing.enable(state.clone()).await.unwrap();
+        assert_eq!(
+            settings::get(&state.pool, ENABLED)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert!(settings::get(&state.pool, PUBLIC_IP)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(state.sharing.status().enabled);
+        assert_eq!(state.sharing.status().network.mapping, Mapping::Mapped);
+        assert!(state.sharing.public_origin().is_none());
+        assert!(state
+            .sharing
+            .workers
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|w| w.https.is_none() && !w.network.is_finished()));
+        sqlx::raw_sql("DROP TRIGGER reject_initial_address")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        next_check(&state).await;
+        wait_for_address(&state, FIRST).await;
+        assert_running(&state, FIRST).await;
+        state.sharing.shutdown().await;
+        assert_eq!(network.releases(), 1);
+    }
+
+    #[tokio::test]
+    async fn retiring_discovery_cannot_readdress_after_disable_forget_or_shutdown() {
+        for action in ["disable", "forget", "shutdown"] {
+            let dir = tempfile::tempdir().unwrap();
+            let network = GatedNetwork::new(fake([FIRST, SECOND, SECOND]), 3);
+            let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+            state.sharing.enable(state.clone()).await.unwrap();
+            next_check(&state).await;
+            advance_check().await;
+            network.wait_until_entered().await;
+            let refresh = active_refresh(&state).await;
+            let app = state.clone();
+            let stop = tokio::spawn(async move {
+                match action {
+                    "disable" => app.sharing.disable(&app.pool).await.unwrap(),
+                    "forget" => app
+                        .sharing
+                        .forget(&app.pool, &app.cfg.data_dir)
+                        .await
+                        .unwrap(),
+                    _ => app.sharing.shutdown().await,
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while state.sharing.status().enabled {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!stop.is_finished());
+            assert_eq!(network.inner.releases(), 0);
+            network.resume.notify_one();
+            tokio::time::timeout(Duration::from_secs(3), stop)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(state.sharing.workers.lock().await.is_none(), "{action}");
+            assert_eq!(refresh.finished.borrow().candidate, Some(SECOND));
+            assert_eq!(network.inner.releases(), 1, "{action}");
+            assert_eq!(network.inner.echo_flags(), [true, false, false]);
+            assert!(state.sharing.public_origin().is_none(), "{action}");
+            assert!(
+                settings::get(&state.pool, ADDRESS_CHANGE)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{action}"
+            );
+            assert_eq!(
+                settings::get(&state.pool, PUBLIC_IP)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                if action == "forget" {
+                    None
+                } else {
+                    Some("1.1.1.1")
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sharing_router_accepts_only_current_ip_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        for (ip, old) in [(FIRST, SECOND), (SECOND, FIRST)] {
+            let router = sharing_router(state.clone(), ip);
+            for (path, host, code) in [
+                ("/healthz", ip.to_string(), 200),
+                ("/healthz", format!("{ip}:443"), 200),
+                ("/healthz", format!("{ip}:8443"), 404),
+                ("/healthz", old.to_string(), 404),
+                ("/settings", ip.to_string(), 404),
+            ] {
+                let request = Request::builder()
+                    .uri(path)
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap();
+                assert_eq!(
+                    router.clone().oneshot(request).await.unwrap().status(),
+                    code
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_forget_and_shutdown_release_the_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = fake([FIRST]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        state.sharing.enable(state.clone()).await.unwrap();
+        state.sharing.disable(&state.pool).await.unwrap();
+        assert_eq!(network.releases(), 1);
+        state.sharing.enable(state.clone()).await.unwrap();
+        change_address(&state, SECOND).await.unwrap();
+        state.sharing.forget(&state.pool, dir.path()).await.unwrap();
+        assert_eq!(network.releases(), 2);
+        for key in [PUBLIC_IP, PREVIOUS_ORIGINS, ADDRESS_CHANGE] {
+            assert!(settings::get(&state.pool, key).await.unwrap().is_none());
+        }
+        state.sharing.enable(state.clone()).await.unwrap();
+        state.sharing.shutdown().await;
+        assert_eq!(network.releases(), 3);
+    }
+
+    #[tokio::test]
+    async fn dismiss_change_clears_the_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        state.sharing.enable(state.clone()).await.unwrap();
+        change_address(&state, SECOND).await.unwrap();
+        assert!(state.sharing.status().change.is_some());
+        state.sharing.dismiss_change(&state.pool).await.unwrap();
+        assert!(settings::get(&state.pool, ADDRESS_CHANGE)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(state.sharing.status().change.is_none());
+        state.sharing.shutdown().await;
+        let state = AppState {
+            sharing: Default::default(),
+            ..state
+        };
+        state.sharing.set_network(fake([SECOND]));
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        assert!(state.sharing.status().change.is_none());
+        assert_eq!(state.sharing.previous_origins(), ["https://1.1.1.1"]);
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn recheck_uses_first_public_ip_when_enable_found_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = FakeNetwork::new(vec![
+            Discovery::default(),
+            Discovery {
+                ip: Some(FIRST),
+                mapping: Mapping::Mapped,
+                ..Discovery::default()
+            },
+        ]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        state.sharing.enable(state.clone()).await.unwrap();
+        assert!(state.sharing.public_origin().is_none());
+        state.sharing.recheck(state.clone()).await.unwrap();
+        assert_eq!(network.echo_flags(), [true, true]);
+        assert_running(&state, FIRST).await;
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn enable_fills_in_migration_notice_without_replacing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        let legacy = "https://mypod.duckdns.org";
+        settings::set_many(
+            &state.pool,
+            &[
+                (
+                    ADDRESS_CHANGE,
+                    &format!(r#"{{"from":"{legacy}","to":null,"at":123}}"#),
+                ),
+                (PREVIOUS_ORIGINS, &format!(r#"["{legacy}"]"#)),
+            ],
+        )
+        .await
+        .unwrap();
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        assert_eq!(state.sharing.status().change.as_ref().unwrap().to, None);
+        state.sharing.enable(state.clone()).await.unwrap();
+        assert_eq!(
+            state.sharing.status().change,
+            Some(AddressChange {
+                from: legacy.into(),
+                to: Some("https://1.1.1.1".into()),
+                at: 123,
+            })
+        );
+        assert_eq!(state.sharing.previous_origins(), [legacy]);
+        state.sharing.shutdown().await;
+    }
+
+    async fn saved_settings(pool: &SqlitePool) -> Vec<(String, String, i64)> {
+        sqlx::query_as("SELECT key, value, updated_at FROM settings ORDER BY key")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn legacy_duckdns_settings_migrate_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::test_pool().await;
+        settings::set_many(
+            &pool,
+            &[
+                (ENABLED, "1"),
+                ("sharing_subdomain", "mypod"),
+                (VERIFIED, "123"),
+                (FAILURES, "3"),
+                (ISSUED, "123"),
+                (EXPIRY, "321"),
+                (RETRY_AT, "456"),
+            ],
+        )
+        .await
+        .unwrap();
+        let token = dir.path().join("sharing/duckdns-token");
+        let cache = dir.path().join("sharing/acme");
+        let unrelated = dir.path().join("sharing/keep");
+        std::fs::create_dir_all(cache.join("x")).unwrap();
+        std::fs::write(&token, "test token").unwrap();
+        std::fs::write(&unrelated, "keep me").unwrap();
+
+        Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
+        assert_eq!(
+            settings::get(&pool, ENABLED).await.unwrap().as_deref(),
+            Some("0")
+        );
+        for key in [
+            "sharing_subdomain",
+            VERIFIED,
+            ISSUED,
+            EXPIRY,
+            FAILURES,
+            RETRY_AT,
+        ] {
+            assert!(
+                settings::get(&pool, key).await.unwrap().is_none(),
+                "{key} survived migration"
+            );
+        }
+        let metadata = read_metadata(&pool).await.unwrap();
+        assert_eq!(metadata.previous_origins, ["https://mypod.duckdns.org"]);
+        let change = metadata.status.change.unwrap();
+        assert_eq!(change.from, "https://mypod.duckdns.org");
+        assert_eq!(change.to, None);
+        assert!(change.at > 0);
+        assert!(!token.exists());
+        assert!(!cache.exists());
+        assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep me");
+
+        let migrated = saved_settings(&pool).await;
+        Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
+        assert_eq!(saved_settings(&pool).await, migrated);
+    }
+
+    #[tokio::test]
+    async fn migration_without_legacy_settings_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::test_pool().await;
+        settings::set_many(
+            &pool,
+            &[(ENABLED, "1"), (PUBLIC_IP, "1.1.1.1"), (VERIFIED, "123")],
+        )
+        .await
+        .unwrap();
+        let cache = dir.path().join("sharing/acme");
+        std::fs::create_dir_all(&cache).unwrap();
+        let cert = cache.join("ip-cert");
+        std::fs::write(&cert, "existing certificate").unwrap();
+        let before = saved_settings(&pool).await;
+
+        Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
+        assert_eq!(saved_settings(&pool).await, before);
+        assert_eq!(
+            std::fs::read_to_string(&cert).unwrap(),
+            "existing certificate"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_ip_after_migration_fills_the_pending_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = fake([FIRST]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        settings::set_many(
+            &state.pool,
+            &[(ENABLED, "1"), ("sharing_subdomain", "mypod")],
+        )
+        .await
+        .unwrap();
+        Runtime::migrate_legacy(&state.pool, dir.path())
+            .await
+            .unwrap();
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        assert!(!state.sharing.status().enabled);
+        assert!(network.echo_flags().is_empty());
+        let pending = state.sharing.status().change.unwrap();
+        assert_eq!(pending.to, None);
+
+        state.sharing.enable(state.clone()).await.unwrap();
+        assert_eq!(
+            state.sharing.status().change,
+            Some(AddressChange {
+                to: Some("https://1.1.1.1".into()),
+                ..pending
+            })
+        );
+        assert_eq!(
+            state.sharing.previous_origins(),
+            ["https://mypod.duckdns.org"]
+        );
+        state.sharing.shutdown().await;
+    }
+
+    async fn reject_migration(pool: &SqlitePool) {
+        sqlx::raw_sql("CREATE TRIGGER reject_address_change BEFORE INSERT ON settings
+            WHEN NEW.key = 'sharing_address_change' BEGIN SELECT RAISE(ABORT, 'reject migration'); END;")
+            .execute(pool).await.unwrap();
+    }
+
+    async fn seed_legacy(pool: &SqlitePool, data_dir: &Path) {
+        settings::set_many(
+            pool,
+            &[
+                (ENABLED, "1"),
+                ("sharing_subdomain", "mypod"),
+                (VERIFIED, "123"),
+            ],
+        )
+        .await
+        .unwrap();
+        let sharing = data_dir.join("sharing");
+        std::fs::create_dir_all(sharing.join("acme/x")).unwrap();
+        std::fs::write(sharing.join("duckdns-token"), "test token").unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_resumes_interrupted_cleanup_without_rewriting_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::test_pool().await;
+        seed_legacy(&pool, dir.path()).await;
+        let sharing = dir.path().join("sharing");
+        let token = sharing.join("duckdns-token");
+        let cache = sharing.join("acme");
+        // A directory at the token path makes removal fail even with elevated permissions.
+        std::fs::remove_file(&token).unwrap();
+        std::fs::create_dir(&token).unwrap();
+        assert!(Runtime::migrate_legacy(&pool, dir.path()).await.is_err());
+        assert_eq!(
+            settings::get(&pool, ENABLED).await.unwrap().as_deref(),
+            Some("0")
+        );
+        assert!(settings::get(&pool, "sharing_subdomain")
+            .await
+            .unwrap()
+            .is_none());
+        let notice_and_history = || async {
+            saved_settings(&pool)
+                .await
+                .into_iter()
+                .filter(|(key, _, _)| matches!(key.as_str(), ADDRESS_CHANGE | PREVIOUS_ORIGINS))
+                .collect::<Vec<_>>()
+        };
+        let migrated = notice_and_history().await;
+        assert_eq!(migrated.len(), 2);
+        std::fs::remove_dir(&token).unwrap();
+        std::fs::write(&token, "restored legacy token").unwrap();
+        std::fs::create_dir_all(cache.join("x")).unwrap();
+
+        Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
+        assert!(!token.exists());
+        assert!(!cache.exists());
+        assert_eq!(notice_and_history().await, migrated);
+
+        std::fs::create_dir_all(&cache).unwrap();
+        let fresh = cache.join("new-ip-cert");
+        std::fs::write(&fresh, "keep me").unwrap();
+        Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
+        assert!(fresh.is_file(), "retry deleted a new IP cache");
+    }
+
+    #[tokio::test]
+    async fn migration_pending_cleanup_blocks_enable() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = fake([FIRST]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        seed_legacy(&state.pool, dir.path()).await;
+        let token = dir.path().join("sharing/duckdns-token");
+        std::fs::remove_file(&token).unwrap();
+        std::fs::create_dir(&token).unwrap();
+        assert!(Runtime::migrate_legacy(&state.pool, dir.path())
+            .await
+            .is_err());
+        assert!(state.sharing.enable(state.clone()).await.is_err());
+        assert_eq!(
+            settings::get(&state.pool, ENABLED)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+        assert!(network.echo_flags().is_empty());
+        assert!(state.sharing.workers.lock().await.is_none());
+
+        // Forget must also clear the pending cleanup so it cannot affect a subsequent install.
+        state.sharing.forget(&state.pool, dir.path()).await.unwrap();
+        assert!(saved_settings(&state.pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn migration_keeps_legacy_files_if_the_settings_transaction_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = fake([FIRST]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        let pool = &state.pool;
+        seed_legacy(pool, dir.path()).await;
+        let sharing = dir.path().join("sharing");
+        reject_migration(pool).await;
+        let before = saved_settings(pool).await;
+
+        let result = Runtime::migrate_legacy(pool, dir.path()).await;
+        assert!(result.unwrap_err().to_string().contains("reject migration"));
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        let result = state.sharing.enable(state.clone()).await;
+        assert!(result.unwrap_err().to_string().contains("reject migration"));
+        assert!(network.echo_flags().is_empty());
+        assert_eq!(saved_settings(pool).await, before);
+        assert!(sharing.join("duckdns-token").is_file());
+        assert!(sharing.join("acme/x").is_dir());
+
+        sqlx::raw_sql("DROP TRIGGER reject_address_change")
+            .execute(pool)
+            .await
+            .unwrap();
+        state.sharing.enable(state.clone()).await.unwrap();
+        assert_eq!(network.echo_flags(), [true]);
+        assert!(!sharing.join("duckdns-token").exists());
+        assert_eq!(
+            state.sharing.previous_origins(),
+            ["https://mypod.duckdns.org"]
+        );
+        state.sharing.shutdown().await;
+
+        let kept = sharing.join("acme/new-ip-cache");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "keep me").unwrap();
+        let before = saved_settings(pool).await;
+        Runtime::migrate_legacy(pool, dir.path()).await.unwrap();
+        assert_eq!(saved_settings(pool).await, before);
+        assert!(kept.is_file());
+        let state = AppState {
+            sharing: Default::default(),
+            ..state
+        };
+        state.sharing.set_network(fake([FIRST]));
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        assert_eq!(
+            state.sharing.public_origin().unwrap().as_str(),
+            "https://1.1.1.1/"
+        );
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn migration_does_not_recreate_forgotten_legacy_settings_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        seed_legacy(&state.pool, dir.path()).await;
+        reject_migration(&state.pool).await;
+        assert!(Runtime::migrate_legacy(&state.pool, dir.path())
+            .await
+            .is_err());
+        state.sharing.forget(&state.pool, dir.path()).await.unwrap();
+        sqlx::raw_sql("DROP TRIGGER reject_address_change")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        Runtime::migrate_legacy(&state.pool, dir.path())
+            .await
+            .unwrap();
+        assert!(saved_settings(&state.pool).await.is_empty());
+        assert!(!dir.path().join("sharing").exists());
+    }
+
+    #[tokio::test]
+    async fn legacy_sharing_does_not_discover_before_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = fake([FIRST]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        settings::set_many(
+            &state.pool,
+            &[(ENABLED, "1"), ("sharing_subdomain", "mypod")],
+        )
+        .await
+        .unwrap();
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        state.sharing.recheck(state.clone()).await.unwrap();
+        assert!(!state.sharing.status().enabled);
+        assert!(network.echo_flags().is_empty());
+    }
+
     #[tokio::test]
     async fn explicit_origin_keeps_listener_closed() {
         let dir = tempfile::tempdir().unwrap();
@@ -2212,11 +3108,7 @@ pub(crate) mod tests {
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
         assert!(!state.sharing.status().enabled);
         assert!(!state.sharing.status().port_in_use);
-        assert!(state
-            .sharing
-            .enable(state.clone(), "mypod".into(), TOKEN.into())
-            .await
-            .is_err());
+        assert!(state.sharing.enable(state.clone()).await.is_err());
         assert_eq!(
             settings::get(&state.pool, "sharing_enabled")
                 .await

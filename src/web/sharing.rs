@@ -2,10 +2,7 @@ use crate::{
     db::now_ts,
     device::lan,
     error::{AppError, AppResult},
-    services::sharing::{
-        runtime::{CertState, DnsState},
-        tls::CertFailure,
-    },
+    services::sharing::{runtime::CertState, tls::CertFailure},
     state::AppState,
 };
 use askama::Template;
@@ -100,12 +97,10 @@ fn local_time(timestamp: i64) -> Option<String> {
 
 fn render(state: &AppState, token: CsrfToken, notice: Option<String>) -> AppResult<Html<String>> {
     let status = state.sharing.status();
-    let dns = match status.dns {
-        DnsState::Unknown => "Đang chờ cập nhật tên miền.".into(),
-        DnsState::Updated { at } => {
-            format!("Đã cập nhật lúc {}.", local_time(at).unwrap_or_default())
-        }
-        DnsState::Failed(message) => message,
+    // Keep the existing template until the IP sharing UI lands.
+    let dns = match local_time(status.network.checked_at) {
+        Some(at) => format!("Đã kiểm tra mạng lúc {at}."),
+        None => "Đang chờ kiểm tra mạng.".into(),
     };
     let (cert, unreachable, retry) = match status.cert {
         CertState::Pending => ("Đang chờ xác minh từ Internet.".into(), false, None),
@@ -147,8 +142,8 @@ fn render(state: &AppState, token: CsrfToken, notice: Option<String>) -> AppResu
             csrf: token.0,
             configured_origin: state.cfg.public_base_url.as_ref().map(Url::to_string),
             enabled: status.enabled,
-            saved: status.domain.is_some() || state.cfg.data_dir.join("sharing").is_dir(),
-            domain: status.domain.unwrap_or_default(),
+            saved: status.address.is_some() || state.cfg.data_dir.join("sharing").is_dir(),
+            domain: status.address.map(|ip| ip.to_string()).unwrap_or_default(),
             lan_host,
             port,
             port_in_use: status.port_in_use,
@@ -169,16 +164,6 @@ async fn index(
     Extension(token): Extension<CsrfToken>,
 ) -> AppResult<Html<String>> {
     render(&state, token, None)
-}
-
-#[derive(Deserialize)]
-struct EnableForm {
-    #[serde(default)]
-    _csrf: String,
-    #[serde(default)]
-    subdomain: String,
-    #[serde(default)]
-    token: String,
 }
 
 #[derive(Deserialize)]
@@ -204,13 +189,10 @@ async fn enable(
     State(state): State<AppState>,
     Extension(token): Extension<CsrfToken>,
     headers: HeaderMap,
-    Form(form): Form<EnableForm>,
+    Form(form): Form<ActionForm>,
 ) -> AppResult<Redirect> {
     authorize(&state, &token, &headers, &form._csrf)?;
-    state
-        .sharing
-        .enable(state.clone(), form.subdomain, form.token)
-        .await?;
+    state.sharing.enable(state.clone()).await?;
     Ok(Redirect::to(PATH))
 }
 
@@ -269,7 +251,6 @@ mod tests {
         db::{now_ts, settings},
         services::sharing::{
             runtime::tests::{deliver_cert_event, fixture},
-            store,
             tls::{CertEvent, CertFailure},
         },
         state::AppState,
@@ -319,10 +300,12 @@ mod tests {
 
     async fn app(dir: &std::path::Path, origin: Option<&str>) -> AppState {
         let state = fixture(dir, "127.0.0.1:0", origin).await;
-        settings::set(
+        settings::set_many(
             &state.pool,
-            "sharing_retry_at",
-            &(now_ts() + 600).to_string(),
+            &[
+                ("sharing_public_ip", "1.1.1.1"),
+                ("sharing_retry_at", &(now_ts() + 600).to_string()),
+            ],
         )
         .await
         .unwrap();
@@ -358,33 +341,11 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        assert!(store::load_token(dir.path()).is_none());
+        assert!(!dir.path().join("sharing/duckdns-token").exists());
     }
 
     #[tokio::test]
-    async fn enable_rejects_bad_subdomain_and_token() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = app(dir.path(), None).await;
-        for (name, token, message) in [
-            ("bad_name", TOKEN, "Tên chỉ gồm chữ thường"),
-            ("mypod", "a-secret", "Token Duck DNS không hợp lệ"),
-        ] {
-            let (code, html) = request(
-                &state,
-                "POST",
-                "/settings/sharing/enable",
-                &format!("_csrf={CSRF}&subdomain={name}&token={token}"),
-            )
-            .await;
-            assert_eq!(code, StatusCode::BAD_REQUEST);
-            assert!(html.contains(message));
-            assert!(!html.contains(token));
-            assert!(store::load_token(dir.path()).is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn token_is_never_rendered() {
+    async fn enable_renders_ip_and_forget_removes_saved_sharing() {
         let dir = tempfile::tempdir().unwrap();
         let state = app(dir.path(), None).await;
         let (code, html) = request(&state, "GET", "/settings/sharing", "").await;
@@ -393,8 +354,8 @@ mod tests {
         assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
         let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
         assert!(!html.contains(TOKEN));
-        assert!(html.contains("https://mypod.duckdns.org"));
-        assert_eq!(store::load_token(dir.path()).as_deref(), Some(TOKEN));
+        assert!(html.contains("https://1.1.1.1"));
+        assert!(!dir.path().join("sharing/duckdns-token").exists());
         assert_eq!(
             request(
                 &state,
@@ -425,7 +386,10 @@ mod tests {
             .0,
             StatusCode::SEE_OTHER
         );
-        assert!(store::load_token(dir.path()).is_none());
+        assert!(settings::get(&state.pool, "sharing_public_ip")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -437,11 +401,10 @@ mod tests {
         let state = fixture(dir.path(), &addr.to_string(), Some("https://pod.example/")).await;
         settings::set_many(
             &state.pool,
-            &[("sharing_enabled", "1"), ("sharing_subdomain", "mypod")],
+            &[("sharing_enabled", "1"), ("sharing_public_ip", "1.1.1.1")],
         )
         .await
         .unwrap();
-        store::save_token(dir.path(), TOKEN).unwrap();
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
         assert!(!state.sharing.status().enabled);
         let _socket = tokio::net::TcpListener::bind(addr)
@@ -459,7 +422,7 @@ mod tests {
         assert!(!html.contains("<form"));
         assert!(!html.contains(TOKEN));
         assert_eq!(enable(&state).await, StatusCode::CONFLICT);
-        assert_eq!(store::load_token(dir.path()).as_deref(), Some(TOKEN));
+        assert!(!dir.path().join("sharing/duckdns-token").exists());
         assert_eq!(
             settings::get(&state.pool, "sharing_enabled")
                 .await
