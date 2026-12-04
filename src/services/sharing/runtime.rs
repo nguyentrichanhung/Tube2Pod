@@ -38,6 +38,7 @@ use url::Url;
 pub use super::tls::retry_delay;
 
 const ENABLED: &str = "sharing_enabled";
+const IP_ACME_CACHE: &str = "sharing/ip-acme";
 const LEGACY_SUBDOMAIN: &str = "sharing_subdomain";
 const LEGACY_CLEANUP_PENDING: &str = "sharing_legacy_cleanup_pending";
 const PUBLIC_IP: &str = "sharing_public_ip";
@@ -552,7 +553,7 @@ impl Runtime {
         let recheck = Arc::new(tls::Recheck::new(start_after.max(now + cooldown)));
         let server = tls::serve_https_listener(
             ip,
-            state.cfg.data_dir.join("sharing/acme"),
+            state.cfg.data_dir.join(IP_ACME_CACHE),
             state.cfg.acme_directory.clone(),
             tls::Listener {
                 socket: listener,
@@ -1382,7 +1383,7 @@ pub(crate) mod tests {
         let (release, resume) = tokio::sync::oneshot::channel();
         let (entered, waiting) = tokio::sync::oneshot::channel();
         seed(state, &[(VERIFIED, "123"), (FAILURES, "2")]).await;
-        let cache = state.cfg.data_dir.join("sharing/acme");
+        let cache = state.cfg.data_dir.join(IP_ACME_CACHE);
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -1485,7 +1486,7 @@ pub(crate) mod tests {
                     .as_deref(),
                 Some("1.1.1.1")
             );
-            assert!(dir.path().join("sharing/acme/cached_cert").is_file());
+            assert!(dir.path().join(IP_ACME_CACHE).join("cached_cert").is_file());
         }
     }
 
@@ -1751,7 +1752,7 @@ pub(crate) mod tests {
         let ip = "127.0.0.1";
         settings::set(&state.pool, PUBLIC_IP, ip).await.unwrap();
         let pem = tls::tests::seed_cached_cert(
-            &dir.path().join("sharing/acme"),
+            &dir.path().join(IP_ACME_CACHE),
             &state.cfg.acme_directory,
             ip,
         )
@@ -1826,7 +1827,7 @@ pub(crate) mod tests {
         let (state, ca) = fixture_with_ca(dir.path()).await;
         seed(&state, &[(VERIFIED, "123")]).await;
         tls::tests::seed_cached_cert(
-            &dir.path().join("sharing/acme"),
+            &dir.path().join(IP_ACME_CACHE),
             &state.cfg.acme_directory,
             "1.1.1.1",
         )
@@ -1881,7 +1882,7 @@ pub(crate) mod tests {
         let (state, ca) = ca_setup(dir.path(), network.clone()).await;
         seed(&state, &[(VERIFIED, "123")]).await;
         tls::tests::seed_cached_cert(
-            &dir.path().join("sharing/acme"),
+            &dir.path().join(IP_ACME_CACHE),
             &state.cfg.acme_directory,
             "1.1.1.1",
         )
@@ -1920,7 +1921,7 @@ pub(crate) mod tests {
         seed(&state, &[]).await;
         let not_after = now_ts() + 86_400 * 30;
         tls::tests::seed_cached_cert(
-            &dir.path().join("sharing/acme"),
+            &dir.path().join(IP_ACME_CACHE),
             &state.cfg.acme_directory,
             "1.1.1.1",
         )
@@ -2823,6 +2824,10 @@ pub(crate) mod tests {
         std::fs::create_dir_all(cache.join("x")).unwrap();
         std::fs::write(&token, "test token").unwrap();
         std::fs::write(&unrelated, "keep me").unwrap();
+        let ip_cache = dir.path().join(IP_ACME_CACHE);
+        std::fs::create_dir_all(&ip_cache).unwrap();
+        let credentials = ip_cache.join("ip-account");
+        std::fs::write(&credentials, "existing IP account").unwrap();
 
         Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
         assert_eq!(
@@ -2849,6 +2854,10 @@ pub(crate) mod tests {
         assert_eq!(change.to, None);
         assert!(change.at > 0);
         assert!(!token.exists());
+        assert_eq!(
+            std::fs::read_to_string(&credentials).as_deref().ok(),
+            Some("existing IP account")
+        );
         assert!(!cache.exists());
         assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep me");
 
@@ -2867,7 +2876,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let cache = dir.path().join("sharing/acme");
+        let cache = dir.path().join(IP_ACME_CACHE);
         std::fs::create_dir_all(&cache).unwrap();
         let cert = cache.join("ip-cert");
         std::fs::write(&cert, "existing certificate").unwrap();
@@ -2946,6 +2955,10 @@ pub(crate) mod tests {
         let sharing = dir.path().join("sharing");
         let token = sharing.join("duckdns-token");
         let cache = sharing.join("acme");
+        let ip_cache = dir.path().join(IP_ACME_CACHE);
+        std::fs::create_dir_all(&ip_cache).unwrap();
+        let credentials = ip_cache.join("ip-account");
+        std::fs::write(&credentials, "existing IP account").unwrap();
         // A directory at the token path makes removal fail even with elevated permissions.
         std::fs::remove_file(&token).unwrap();
         std::fs::create_dir(&token).unwrap();
@@ -2976,11 +2989,15 @@ pub(crate) mod tests {
         assert!(!cache.exists());
         assert_eq!(notice_and_history().await, migrated);
 
-        std::fs::create_dir_all(&cache).unwrap();
-        let fresh = cache.join("new-ip-cert");
-        std::fs::write(&fresh, "keep me").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&credentials).as_deref().ok(),
+            Some("existing IP account")
+        );
         Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
-        assert!(fresh.is_file(), "retry deleted a new IP cache");
+        assert!(
+            credentials.is_file(),
+            "migration replay deleted IP credentials"
+        );
     }
 
     #[tokio::test]
@@ -3045,7 +3062,7 @@ pub(crate) mod tests {
         );
         state.sharing.shutdown().await;
 
-        let kept = sharing.join("acme/new-ip-cache");
+        let kept = dir.path().join(IP_ACME_CACHE).join("new-ip-cache");
         std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
         std::fs::write(&kept, "keep me").unwrap();
         let before = saved_settings(pool).await;
