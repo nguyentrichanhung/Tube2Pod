@@ -898,16 +898,45 @@ pub(super) mod tests {
         ca_task.abort();
     }
 
+    #[test]
+    fn explicitly_selected_pebble_requires_setup() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "services::sharing::tls::tests::acme_issues_certificate_with_pebble",
+            ])
+            .env_remove("PEBBLE_DIRECTORY")
+            .env_remove("PEBBLE_IP")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success(),
+            "Pebble silently passed with no setup: {stdout}"
+        );
+        assert!(stdout.contains("tests/support/pebble.md"), "{stdout}");
+    }
+
     #[tokio::test]
     #[ignore = "requires local Pebble; see tests/support/pebble.md"]
     async fn acme_issues_certificate_with_pebble() {
-        let (Ok(directory), Ok(ip)) = (env::var("PEBBLE_DIRECTORY"), env::var("PEBBLE_IP")) else {
-            return;
+        let required = |name| {
+            env::var(name).unwrap_or_else(|_| {
+                panic!("Set {name} before running the Pebble test; see tests/support/pebble.md")
+            })
         };
-        let directory = Url::parse(&directory).unwrap();
+        let directory = Url::parse(&required("PEBBLE_DIRECTORY")).unwrap();
+        let ip = required("PEBBLE_IP");
+        assert!(
+            env::var_os("PEBBLE_API_CA").is_some(),
+            "Set PEBBLE_API_CA; see tests/support/pebble.md"
+        );
+        let issued_ca = env::var_os("PEBBLE_ISSUED_CA")
+            .expect("Set PEBBLE_ISSUED_CA; see tests/support/pebble.md");
         assert_eq!(directory.scheme(), "https");
         assert_eq!(directory.host_str(), Some("127.0.0.1"));
-        let port: u16 = env::var("PEBBLE_TLS_PORT").unwrap().parse().unwrap();
+        let port: u16 = required("PEBBLE_TLS_PORT").parse().unwrap();
         assert_ne!(
             port, 0,
             "Pebble must know the randomly allocated validation port"
@@ -1047,7 +1076,7 @@ pub(super) mod tests {
             };
             let port = addr.port();
             assert!(not_after > chrono::Utc::now().timestamp());
-            let issued_ca = std::fs::read(env::var_os("PEBBLE_ISSUED_CA").unwrap()).unwrap();
+            let issued_ca = std::fs::read(&issued_ca).unwrap();
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .tls_built_in_root_certs(false)
