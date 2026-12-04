@@ -87,6 +87,32 @@ class FailingRewriteStore extends InMemorySharedPreferencesStore {
   }
 }
 
+class DelayedRewriteStore extends InMemorySharedPreferencesStore {
+  DelayedRewriteStore()
+    : super.withData({
+        'flutter.subscribed_feed_urls': [oldUrl],
+      });
+  final release = Completer<void>();
+  int writes = 0;
+  final failWrites = <int>{};
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) async {
+    if (key == 'flutter.subscribed_feed_urls') {
+      writes++;
+      if (writes == 1) {
+        await super.setValue(valueType, key, value);
+        await release.future;
+        return true;
+      }
+      if (failWrites.contains(writes)) {
+        await super.setValue(valueType, key, value);
+        return false;
+      }
+    }
+    return super.setValue(valueType, key, value);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   testWidgets(
@@ -433,6 +459,124 @@ void main() {
         await tester.pump();
         expect(store.writes, 2);
         expect(store.durable, ['https://new.example/feed.xml']);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, createHttpClient: (_) => FixtureClient());
+    },
+  );
+
+  testWidgets('overlapping refreshes persist and announce one rewrite once', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final store = DelayedRewriteStore();
+    SharedPreferencesStorePlatform.instance = store;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
+      (_) async => null,
+    );
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('tube2pod/home_transport'),
+      (call) async {
+        if (call.method == 'request') {
+          return {'status': 200, 'body': Uint8List.fromList(utf8.encode('[]'))};
+        }
+        return null;
+      },
+    );
+    await HttpOverrides.runZoned(() async {
+      await tester.pumpWidget(const Tube2PodApp());
+      await tester.pumpAndSettle();
+      final dynamic state = tester.state(find.byType(Home));
+      final dynamic c = state.connection;
+      c.status = ConnectionStatus.lan;
+      c.serverId = 'home';
+      c.serverKey = 'AQ';
+      c.credential = 'secret';
+      c.currentUri = Uri.parse('https://home');
+      c.previousOrigins = ['https://old.example'];
+      c.publicOrigin = 'https://new.example';
+      final first = state.refresh() as Future<void>;
+      await tester.pump();
+      final second = state.refresh() as Future<void>;
+      await tester.pump();
+      final beforeRelease = store.writes;
+      store.release.complete();
+      await tester.pumpAndSettle();
+      await first;
+      await second;
+      expect(beforeRelease, 1);
+      expect(store.writes, 1);
+      expect(state.subscriptionVersion, 1);
+      expect(
+        find.text('Địa chỉ máy nhà đã đổi; đã cập nhật 0 show'),
+        findsNothing,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, createHttpClient: (_) => FixtureClient());
+  });
+
+  testWidgets(
+    'a later failed rewrite remains pending after an earlier success',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final store = DelayedRewriteStore()..failWrites.add(2);
+      SharedPreferencesStorePlatform.instance = store;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
+        (_) async => null,
+      );
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('tube2pod/home_transport'),
+        (call) async {
+          if (call.method == 'request') {
+            return {
+              'status': 200,
+              'body': Uint8List.fromList(utf8.encode('[]')),
+            };
+          }
+          return null;
+        },
+      );
+      await HttpOverrides.runZoned(() async {
+        await tester.pumpWidget(const Tube2PodApp());
+        await tester.pumpAndSettle();
+        final dynamic state = tester.state(find.byType(Home));
+        final dynamic c = state.connection;
+        c.status = ConnectionStatus.lan;
+        c.serverId = 'home';
+        c.serverKey = 'AQ';
+        c.credential = 'secret';
+        c.currentUri = Uri.parse('https://home');
+        c.previousOrigins = ['https://old.example'];
+        c.publicOrigin = 'https://new.example';
+        final first = state.refresh() as Future<void>;
+        await tester.pump();
+        c.previousOrigins = ['https://old.example', 'https://new.example'];
+        c.publicOrigin = 'https://next.example';
+        final second = state.refresh() as Future<void>;
+        await tester.pump();
+        store.release.complete();
+        await tester.pumpAndSettle();
+        await first;
+        await second;
+        expect(store.writes, 2);
+        expect(state.pendingRewriteCount, 1);
+        expect(state.subscriptionVersion, 1);
+        await state.refresh();
+        await tester.pumpAndSettle();
+        expect(store.writes, 3);
+        expect(state.pendingRewriteCount, 0);
+        expect(state.subscriptionVersion, 2);
+        expect(
+          (await SharedPreferences.getInstance()).getStringList(
+            'subscribed_feed_urls',
+          ),
+          ['https://next.example/feed.xml'],
+        );
         await tester.pumpWidget(const SizedBox.shrink());
       }, createHttpClient: (_) => FixtureClient());
     },

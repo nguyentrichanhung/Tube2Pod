@@ -80,6 +80,7 @@ class _HomeState extends State<Home> {
   List<Map<String, dynamic>> subscriptionEpisodes = [];
   int subscriptionVersion = 0;
   int pendingRewriteCount = 0;
+  Future<void> rewriteTail = Future.value();
   List<Map<String, dynamic>> get visibleSubscriptions => subscriptions
       .where(
         (subscription) => !shows.any(
@@ -144,34 +145,7 @@ class _HomeState extends State<Home> {
     }
     try {
       final prefs = await SharedPreferences.getInstance();
-      final rewritten = rewriteFeedOrigins(
-        prefs.getStringList('subscribed_feed_urls') ?? [],
-        connection.previousOrigins,
-        connection.publicOrigin,
-      );
-      if (rewritten.changed > 0) pendingRewriteCount = rewritten.changed;
-      if (pendingRewriteCount > 0) {
-        try {
-          if (!await prefs.setStringList(
-            'subscribed_feed_urls',
-            rewritten.urls,
-          )) {
-            throw StateError('Không lưu được địa chỉ feed mới');
-          }
-          subscriptionVersion++;
-          final changed = pendingRewriteCount;
-          pendingRewriteCount = 0;
-          message('Địa chỉ máy nhà đã đổi; đã cập nhật $changed show');
-          unawaited(
-            loadSubscriptions().catchError((Object error) {
-              message(error);
-            }),
-          );
-        } catch (error) {
-          await prefs.reload();
-          message(error);
-        }
-      }
+      await rewriteSubscriptions(prefs);
       final result = await connection.request('/v1/shows') as List;
       final all = <Map<String, dynamic>>[];
       for (final show in result) {
@@ -212,6 +186,45 @@ class _HomeState extends State<Home> {
     } catch (e) {
       message(e);
       await loadPublic();
+    }
+  }
+
+  Future<void> rewriteSubscriptions(SharedPreferences prefs) async {
+    final previous = rewriteTail;
+    final complete = Completer<void>();
+    rewriteTail = complete.future;
+    try {
+      await previous;
+      final rewritten = rewriteFeedOrigins(
+        prefs.getStringList('subscribed_feed_urls') ?? [],
+        connection.previousOrigins,
+        connection.publicOrigin,
+      );
+      if (rewritten.changed > 0) pendingRewriteCount = rewritten.changed;
+      if (pendingRewriteCount > 0) {
+        try {
+          if (!await prefs.setStringList(
+            'subscribed_feed_urls',
+            rewritten.urls,
+          )) {
+            throw StateError('Không lưu được địa chỉ feed mới');
+          }
+          subscriptionVersion++;
+          final changed = pendingRewriteCount;
+          pendingRewriteCount = 0;
+          message('Địa chỉ máy nhà đã đổi; đã cập nhật $changed show');
+          unawaited(
+            loadSubscriptions().catchError((Object error) {
+              message(error);
+            }),
+          );
+        } catch (error) {
+          await prefs.reload();
+          message(error);
+        }
+      }
+    } finally {
+      complete.complete();
     }
   }
 
