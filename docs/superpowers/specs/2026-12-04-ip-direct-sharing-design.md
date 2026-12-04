@@ -91,7 +91,7 @@ Thiết kế này **thay thế** cách đó.
   - Nếu cổng 443 đã bị map cho máy khác thì báo xung đột. Không ghi đè.
 - **`services/sharing/public_ip.rs` (mới):**
   - Xác định IP công khai: ưu tiên IP WAN từ UPnP. Dịch vụ echo cấu hình bằng `PUBLIC_IP_URL` (mặc định là một dịch vụ công khai, test dùng mock).
-  - *(Quyết định của người viết)* Chỉ gọi dịch vụ echo khi bấm Bật hoặc Kiểm tra lại, hoặc ở mỗi chu kỳ khi UPnP không cho IP WAN. Khi UPnP hoạt động, các chu kỳ định kỳ không gọi ra bên thứ ba.
+  - *(Quyết định của người viết)* Chỉ gọi dịch vụ echo khi bấm Bật hoặc Kiểm tra lại, hoặc trong các lần kiểm tra tự động mà UPnP không trả về IPv4 WAN công khai dùng được (kể cả WAN riêng hay CGNAT). Với IPv4 WAN công khai dùng được, các lần kiểm tra tự động không gọi ra bên thứ ba.
   - Phát hiện CGNAT/hai lớp NAT: IP WAN thuộc dải riêng hoặc `100.64.0.0/10`, hoặc lệch với IP echo.
   - Kết quả CGNAT/lệch IP **chỉ là cảnh báo**, không chặn chia sẻ hay xin chứng chỉ. Lý do: VPN hoặc Tailscale exit node có thể làm IP echo lệch dù mạng vẫn ổn. Kết quả xin chứng chỉ (Unreachable) mới là kết luận cuối.
   - Nếu IP WAN là IP công khai thì xin chứng chỉ cho IP đó. Nếu không, dùng IP echo.

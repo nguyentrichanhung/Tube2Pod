@@ -74,6 +74,19 @@ impl Igd {
         }
     }
 
+    async fn select_ip(
+        &self,
+        check_echo: bool,
+        wan: Option<Ipv4Addr>,
+    ) -> (Option<Ipv4Addr>, NatState) {
+        let seen = if check_echo || !wan.is_some_and(is_public) {
+            echo(&self.client, &self.echo_url).await
+        } else {
+            None
+        };
+        choose(wan, seen)
+    }
+
     async fn map_port(
         &self,
         attempt: &mut Option<MappingAttempt>,
@@ -317,12 +330,7 @@ impl Network for Igd {
                 }
             }
         };
-        let seen = if check_echo || wan.is_none() {
-            echo(&self.client, &self.echo_url).await
-        } else {
-            None
-        };
-        let (ip, nat) = choose(wan, seen);
+        let (ip, nat) = self.select_ip(check_echo, wan).await;
         Discovery {
             ip,
             lan,
@@ -600,6 +608,60 @@ pub(super) mod tests {
         async fn release(&self) {
             self.igd.release().await;
         }
+    }
+
+    #[tokio::test]
+    async fn i2_scheduled_echo_recovers_and_tracks_ip_behind_private_wan() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            Arc,
+        };
+        let reads = Arc::new(AtomicUsize::new(0));
+        let requests = reads.clone();
+        let app = Router::new().route(
+            "/",
+            get(move || async move {
+                match requests.fetch_add(1, SeqCst) {
+                    0 => (StatusCode::SERVICE_UNAVAILABLE, ""),
+                    1 => (StatusCode::OK, "1.1.1.1"),
+                    _ => (StatusCode::OK, "9.9.9.9"),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let network = Igd::new(
+            format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            8443,
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let wan = Some(FIRST_LAN);
+        assert_eq!(
+            network.select_ip(true, wan).await,
+            (None, NatState::PrivateWan)
+        );
+        assert_eq!(
+            network.select_ip(false, wan).await,
+            (Some([1, 1, 1, 1].into()), NatState::PrivateWan)
+        );
+        assert_eq!(
+            network.select_ip(false, wan).await,
+            (Some([9, 9, 9, 9].into()), NatState::PrivateWan)
+        );
+        assert_eq!(
+            network.select_ip(false, Some([1, 1, 1, 1].into())).await,
+            (Some([1, 1, 1, 1].into()), NatState::Public)
+        );
+        assert_eq!(
+            reads.load(SeqCst),
+            3,
+            "usable public WAN must suppress scheduled echo"
+        );
+        server.abort();
     }
 
     #[tokio::test]
