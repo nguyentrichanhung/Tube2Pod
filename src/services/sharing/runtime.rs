@@ -129,9 +129,17 @@ pub struct Runtime {
 struct NetworkRefresh {
     wake: Notify,
     requested: std::sync::atomic::AtomicU64,
-    /// Highest request number covered by an update that has finished.
-    finished: tokio::sync::watch::Sender<(u64, Option<Ipv4Addr>)>,
+    finished: tokio::sync::watch::Sender<DiscoveryDecision>,
+    // Order check publication against address commits without holding up discovery I/O.
+    publication: Mutex<()>,
     stop: Notify,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct DiscoveryDecision {
+    sequence: u64,
+    covered: u64,
+    candidate: Option<Ipv4Addr>,
 }
 
 impl NetworkRefresh {
@@ -141,12 +149,20 @@ impl NetworkRefresh {
         self.requested.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn done(&self, covered: u64, candidate: Option<Ipv4Addr>) {
-        self.finished.send_replace((covered, candidate));
+    async fn publish(&self, covered: u64, candidate: Option<Ipv4Addr>) -> DiscoveryDecision {
+        let _publication = self.publication.lock().await;
+        let sequence = self.finished.borrow().sequence + 1;
+        let decision = DiscoveryDecision {
+            sequence,
+            covered,
+            candidate,
+        };
+        self.finished.send_replace(decision);
+        decision
     }
 
     /// Wait for discovery that began after this request, not an in-flight poll.
-    async fn refresh(&self) -> Option<Option<Ipv4Addr>> {
+    async fn refresh(&self) -> Option<DiscoveryDecision> {
         let ticket = self
             .requested
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -154,13 +170,14 @@ impl NetworkRefresh {
         let mut finished = self.finished.subscribe();
         self.wake.notify_one();
         let result = tokio::time::timeout(
-            Duration::from_secs(20),
-            finished.wait_for(|(done, _)| *done >= ticket),
+            // A request can wait out one in-flight poll before its own discovery.
+            Duration::from_secs(40),
+            finished.wait_for(|done| done.covered >= ticket),
         )
         .await
         .ok()?
         .ok()?;
-        Some(result.1)
+        Some(*result)
     }
 }
 
@@ -254,7 +271,7 @@ impl Runtime {
             }
             return Ok(());
         }
-        *workers = Some(self.activate(state, metadata, check_now, check_now).await?);
+        *workers = Some(self.activate(state, metadata, check_now, check_now).await);
         Ok(())
     }
 
@@ -270,7 +287,7 @@ impl Runtime {
             Self::stop_workers(&mut workers).await;
             // Same-IP events queued by the retiring worker remain authoritative.
             let metadata = read_metadata(&state.pool).await?;
-            *workers = Some(runtime.activate(&state, metadata, true, false).await?);
+            *workers = Some(runtime.activate(&state, metadata, true, false).await);
             Ok(())
         })
         .await
@@ -283,7 +300,7 @@ impl Runtime {
         mut metadata: Metadata,
         check_echo: bool,
         check_now: bool,
-    ) -> AppResult<Workers> {
+    ) -> Workers {
         let network = self.network.get_or_init(|| {
             Arc::new(Igd::new(
                 state.cfg.public_ip_url.clone(),
@@ -293,13 +310,24 @@ impl Runtime {
         let (ip, network_state) = discover(&**network, check_echo).await;
         metadata.status.network = network_state;
         if let Some(ip) = ip.filter(|_| metadata.status.address.is_none()) {
-            metadata =
-                save_address(&state.pool, &metadata.status, metadata.previous_origins, ip).await?;
+            match save_address(
+                &state.pool,
+                &metadata.status,
+                &metadata.previous_origins,
+                ip,
+            )
+            .await
+            {
+                Ok(saved) => metadata = saved,
+                // Enable is already durable. Keep renewing the mapping and retry the write
+                // at the next check, without starting HTTPS or publishing an unsaved address.
+                Err(error) => tracing::error!(%error, "Không lưu được địa chỉ chia sẻ mới."),
+            }
         }
         let address = metadata.status.address;
         *self.meta.write().unwrap() = metadata;
         *self.accept_certificates.lock().await = true;
-        Ok(self.start(state, address, ip, check_now))
+        self.start(state, address, ip, check_now)
     }
 
     fn start(
@@ -327,24 +355,26 @@ impl Runtime {
                     _ = tokio::time::sleep_until(next_check) => {},
                 }
                 let covered = refresh.begin();
-                let (ip, network) = discover(&*network, covered > last).await;
+                let manual = covered > last;
+                let (ip, network) = discover(&*network, manual).await;
                 runtime.meta.write().unwrap().status.network = network;
                 let previous = std::mem::replace(&mut pending, ip);
                 let candidate = ip.filter(|ip| {
                     address != Some(*ip) && (address.is_none() || previous == Some(*ip))
                 });
-                if let Some(ip) = candidate {
+                let decision = refresh.publish(covered, candidate).await;
+                // Recheck owns the transition and handles the decision for its own poll.
+                if candidate.is_some() && !manual {
                     let runtime = runtime.clone();
                     let app = app.clone();
                     let generation = refresh.clone();
                     // The transition waits for this worker to retire, not vice versa.
                     tokio::spawn(async move {
-                        if let Err(error) = runtime.readdress(app, ip, generation).await {
+                        if let Err(error) = runtime.readdress(app, generation, decision).await {
                             tracing::error!(%error, "Không lưu được địa chỉ chia sẻ mới.");
                         }
                     });
                 }
-                refresh.done(covered, candidate);
                 last = covered;
                 next_check = Instant::now() + CHECK_INTERVAL;
             }
@@ -360,15 +390,17 @@ impl Runtime {
     async fn readdress(
         self: &Arc<Self>,
         state: AppState,
-        ip: Ipv4Addr,
         generation: Arc<NetworkRefresh>,
+        decision: DiscoveryDecision,
     ) -> AppResult<()> {
         self.transition(|runtime, mut workers| async move {
             if workers
                 .as_ref()
                 .is_some_and(|w| Arc::ptr_eq(&w.recheck_network, &generation))
             {
-                runtime.readdress_locked(&state, &mut workers, ip).await?;
+                runtime
+                    .readdress_locked(&state, &mut workers, &generation, decision)
+                    .await?;
             }
             Ok(())
         })
@@ -380,15 +412,24 @@ impl Runtime {
         self: &Arc<Self>,
         state: &AppState,
         workers: &mut Option<Workers>,
-        ip: Ipv4Addr,
+        generation: &NetworkRefresh,
+        decision: DiscoveryDecision,
     ) -> AppResult<()> {
+        let Some(ip) = decision.candidate else {
+            return Ok(());
+        };
         let mut accepting = self.accept_certificates.lock().await;
+        let publication = generation.publication.lock().await;
+        if *generation.finished.borrow() != decision {
+            return Ok(());
+        }
         let status = self.status();
         if !status.enabled || status.address == Some(ip) {
             return Ok(());
         }
-        let mut metadata = save_address(&state.pool, &status, self.previous_origins(), ip).await?;
+        let mut metadata = save_address(&state.pool, &status, &self.previous_origins(), ip).await?;
         *accepting = false;
+        drop(publication);
         drop(accepting);
         Self::stop_workers(workers).await;
         metadata.status.network = self.status().network;
@@ -583,16 +624,22 @@ impl Runtime {
             let meta = self.meta.read().unwrap();
             (meta.manual_cooldown(), remaining(meta.retry_at))
         };
-        if let Some(active) = workers.as_mut() {
+        if let Some(refresh) = workers
+            .as_ref()
+            .map(|active| active.recheck_network.clone())
+        {
             // Finish network discovery before asking ACME to validate.
-            let refreshed = active.recheck_network.refresh().await;
-            if let Some(Some(ip)) = refreshed {
-                if let Err(error) = self.readdress_locked(state, workers, ip).await {
+            let refreshed = refresh.refresh().await;
+            if let Some(decision) = refreshed.filter(|decision| decision.candidate.is_some()) {
+                if let Err(error) = self
+                    .readdress_locked(state, workers, &refresh, decision)
+                    .await
+                {
                     tracing::warn!(%error, "Không lưu được địa chỉ chia sẻ mới.");
                 }
                 return Ok(());
             }
-            let workers = active;
+            let workers = workers.as_mut().expect("workers still active");
             let (cooldown, backoff) = certificate_wait();
             if refreshed.is_none() {
                 tracing::warn!("Chưa kiểm tra được mạng; tạm chưa xin chứng chỉ.");
@@ -738,22 +785,18 @@ async fn discover(network: &dyn Network, check_echo: bool) -> (Option<Ipv4Addr>,
 async fn save_address(
     pool: &SqlitePool,
     status: &Status,
-    mut previous: Vec<String>,
+    previous: &[String],
     ip: Ipv4Addr,
 ) -> AppResult<Metadata> {
     let origin = format!("https://{ip}");
     let old = status.address.map(|ip| format!("https://{ip}"));
-    if let Some(old) = &old {
-        previous.insert(0, old.clone());
-        previous.truncate(MAX_PREVIOUS);
-    }
     let change = match &status.change {
         Some(change) if change.to.is_none() => Some(AddressChange {
             to: Some(origin),
             ..change.clone()
         }),
-        _ => old.map(|from| AddressChange {
-            from,
+        _ => old.as_ref().map(|from| AddressChange {
+            from: from.clone(),
             to: Some(origin),
             at: now_ts(),
         }),
@@ -761,7 +804,10 @@ async fn save_address(
 
     let mut tx = pool.begin().await?;
     settings::set_many_in_tx(&mut tx, &[(PUBLIC_IP, &ip.to_string())]).await?;
-    if status.address.is_some() {
+    if let Some(old) = old {
+        let previous: Vec<_> = std::iter::once(old)
+            .chain(previous.iter().take(MAX_PREVIOUS - 1).cloned())
+            .collect();
         settings::set_many_in_tx(
             &mut tx,
             &[(
@@ -905,6 +951,45 @@ pub(crate) mod tests {
         )
     }
 
+    struct GatedNetwork {
+        inner: Arc<FakeNetwork>,
+        call: usize,
+        entered: Notify,
+        resume: Notify,
+    }
+
+    impl GatedNetwork {
+        fn new(inner: Arc<FakeNetwork>, call: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                call,
+                entered: Notify::new(),
+                resume: Notify::new(),
+            })
+        }
+
+        async fn wait_until_entered(&self) {
+            tokio::time::timeout(Duration::from_secs(3), self.entered.notified())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Network for GatedNetwork {
+        async fn discover(&self, check_echo: bool) -> Discovery {
+            if self.inner.echo_flags().len() + 1 == self.call {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+            self.inner.discover(check_echo).await
+        }
+
+        async fn release(&self) {
+            self.inner.release().await;
+        }
+    }
+
     async fn wait_for_discoveries(network: &FakeNetwork, count: usize) {
         tokio::time::timeout(Duration::from_secs(2), async {
             while network.echo_flags().len() < count {
@@ -923,7 +1008,7 @@ pub(crate) mod tests {
         dir: &Path,
         bind: &str,
         origin: Option<&str>,
-        network: Arc<FakeNetwork>,
+        network: Arc<dyn Network>,
     ) -> AppState {
         let mut cfg = crate::config::Config::from_lookup(|key| match key {
             "DATA_DIR" => Some(dir.to_string_lossy().into_owned()),
@@ -1111,29 +1196,24 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn cancelled_enable_finishes_after_network_returns() {
         let dir = tempfile::tempdir().unwrap();
-        let network = fake([FIRST]);
-        let release = network.gate();
-        let state = setup(dir.path(), "127.0.0.1:0", None, network).await;
+        let network = GatedNetwork::new(fake([FIRST]), 1);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
         settings::set(&state.pool, RETRY_AT, &(now_ts() + 3600).to_string())
             .await
             .unwrap();
         let app = state.clone();
         let enable = tokio::spawn(async move { app.sharing.enable(app.clone()).await });
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while settings::get(&state.pool, ENABLED)
+        network.wait_until_entered().await;
+        assert_eq!(
+            settings::get(&state.pool, ENABLED)
                 .await
                 .unwrap()
-                .as_deref()
-                != Some("1")
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+                .as_deref(),
+            Some("1")
+        );
         enable.abort();
         assert!(enable.await.unwrap_err().is_cancelled());
-        release.notify_one();
+        network.resume.notify_one();
         assert_running(&state, FIRST).await;
         state.sharing.shutdown().await;
     }
@@ -1177,7 +1257,8 @@ pub(crate) mod tests {
             .unwrap()
             .recheck_network
             .clone();
-        runtime.readdress(state.clone(), ip, generation).await
+        let decision = generation.publish(0, Some(ip)).await;
+        runtime.readdress(state.clone(), generation, decision).await
     }
 
     #[tokio::test]
@@ -1965,9 +2046,10 @@ pub(crate) mod tests {
             if replacement == "1.1.1.1" {
                 runtime.enable(state.clone()).await
             } else {
-                runtime
-                    .readdress(state.clone(), replacement.parse().unwrap(), generation)
-                    .await
+                let decision = generation
+                    .publish(0, Some(replacement.parse().unwrap()))
+                    .await;
+                runtime.readdress(state.clone(), generation, decision).await
             }
         };
         tokio::pin!(enable);
@@ -2160,12 +2242,37 @@ pub(crate) mod tests {
         );
     }
 
-    async fn next_check(network: &FakeNetwork) {
-        let count = network.echo_flags().len() + 1;
+    async fn next_check(state: &AppState) -> Option<Ipv4Addr> {
+        let refresh = active_refresh(state).await;
+        let mut finished = refresh.finished.subscribe();
+        let sequence = finished.borrow().sequence;
+        advance_check().await;
+        let decision = tokio::time::timeout(
+            Duration::from_secs(3),
+            finished.wait_for(|done| done.sequence > sequence),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        decision.candidate
+    }
+
+    async fn advance_check() {
         tokio::time::pause();
         tokio::time::advance(CHECK_INTERVAL).await;
         tokio::time::resume();
-        wait_for_discoveries(network, count).await;
+    }
+
+    async fn active_refresh(state: &AppState) -> Arc<NetworkRefresh> {
+        state
+            .sharing
+            .workers
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .recheck_network
+            .clone()
     }
 
     async fn wait_for_address(state: &AppState, ip: Ipv4Addr) {
@@ -2210,7 +2317,7 @@ pub(crate) mod tests {
             "https://1.1.1.1/"
         );
         assert_eq!(network.echo_flags(), [true]);
-        next_check(&network).await;
+        next_check(&state).await;
         assert_eq!(network.echo_flags(), [true, false]);
         state.sharing.shutdown().await;
     }
@@ -2239,8 +2346,8 @@ pub(crate) mod tests {
         )
         .await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
-        next_check(&network).await;
-        next_check(&network).await;
+        next_check(&state).await;
+        next_check(&state).await;
         wait_for_address(&state, SECOND).await;
         let change = state.sharing.status().change.unwrap();
         assert!(change.at > 0);
@@ -2293,7 +2400,7 @@ pub(crate) mod tests {
         let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
         state.sharing.enable(state.clone()).await.unwrap();
         for _ in 0..4 {
-            next_check(&network).await;
+            assert_eq!(next_check(&state).await, None);
             assert_eq!(state.sharing.status().address, Some(FIRST));
             assert_eq!(state.sharing.status().change, None);
         }
@@ -2306,11 +2413,173 @@ pub(crate) mod tests {
         let network = fake([FIRST, SECOND, SECOND]);
         let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
         state.sharing.enable(state.clone()).await.unwrap();
-        next_check(&network).await;
+        assert_eq!(next_check(&state).await, None);
         assert_eq!(state.sharing.status().address, Some(FIRST));
-        next_check(&network).await;
+        assert_eq!(next_check(&state).await, Some(SECOND));
         wait_for_address(&state, SECOND).await;
         state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn recheck_discards_an_older_queued_address_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = GatedNetwork::new(fake([FIRST, SECOND, SECOND, FIRST]), 3);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        seed(
+            &state,
+            &[
+                (VERIFIED, "123"),
+                (RETRY_AT, &(now_ts() + 3600).to_string()),
+            ],
+        )
+        .await;
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        let refresh = active_refresh(&state).await;
+        next_check(&state).await;
+        advance_check().await;
+        network.wait_until_entered().await;
+        let app = state.clone();
+        let recheck = tokio::spawn(async move { app.sharing.recheck(app.clone()).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while refresh.begin() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        network.resume.notify_one();
+        // Recheck must see the fourth reading while the third reading's change is queued.
+        let _ = recheck.await.unwrap();
+        assert_eq!(network.inner.echo_flags(), [false, false, false, true]);
+        // Give a queued erroneous transition time to acquire the lifecycle lock and commit.
+        let stale =
+            tokio::time::timeout(Duration::from_millis(250), wait_for_address(&state, SECOND))
+                .await;
+        assert!(stale.is_err(), "the older poll overwrote the newer Recheck");
+        assert_eq!(
+            settings::get(&state.pool, PUBLIC_IP)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1.1.1.1")
+        );
+        assert_eq!(
+            settings::get(&state.pool, VERIFIED)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("123")
+        );
+        assert!(state.sharing.status().change.is_none());
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn enable_retries_first_address_write_without_orphaning_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = fake([FIRST]);
+        let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+        sqlx::raw_sql(
+            "CREATE TRIGGER reject_initial_address BEFORE INSERT ON settings
+            WHEN NEW.key = 'sharing_public_ip' BEGIN SELECT RAISE(ABORT, 'reject first IP'); END;",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        state.sharing.enable(state.clone()).await.unwrap();
+        assert_eq!(
+            settings::get(&state.pool, ENABLED)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert!(settings::get(&state.pool, PUBLIC_IP)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(state.sharing.status().enabled);
+        assert_eq!(state.sharing.status().network.mapping, Mapping::Mapped);
+        assert!(state.sharing.public_origin().is_none());
+        assert!(state
+            .sharing
+            .workers
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|w| w.https.is_none() && !w.network.is_finished()));
+        sqlx::raw_sql("DROP TRIGGER reject_initial_address")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        next_check(&state).await;
+        wait_for_address(&state, FIRST).await;
+        assert_running(&state, FIRST).await;
+        state.sharing.shutdown().await;
+        assert_eq!(network.releases(), 1);
+    }
+
+    #[tokio::test]
+    async fn retiring_discovery_cannot_readdress_after_disable_forget_or_shutdown() {
+        for action in ["disable", "forget", "shutdown"] {
+            let dir = tempfile::tempdir().unwrap();
+            let network = GatedNetwork::new(fake([FIRST, SECOND, SECOND]), 3);
+            let state = setup(dir.path(), "127.0.0.1:0", None, network.clone()).await;
+            state.sharing.enable(state.clone()).await.unwrap();
+            next_check(&state).await;
+            advance_check().await;
+            network.wait_until_entered().await;
+            let refresh = active_refresh(&state).await;
+            let app = state.clone();
+            let stop = tokio::spawn(async move {
+                match action {
+                    "disable" => app.sharing.disable(&app.pool).await.unwrap(),
+                    "forget" => app
+                        .sharing
+                        .forget(&app.pool, &app.cfg.data_dir)
+                        .await
+                        .unwrap(),
+                    _ => app.sharing.shutdown().await,
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while state.sharing.status().enabled {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!stop.is_finished());
+            assert_eq!(network.inner.releases(), 0);
+            network.resume.notify_one();
+            tokio::time::timeout(Duration::from_secs(3), stop)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(state.sharing.workers.lock().await.is_none(), "{action}");
+            assert_eq!(refresh.finished.borrow().candidate, Some(SECOND));
+            assert_eq!(network.inner.releases(), 1, "{action}");
+            assert_eq!(network.inner.echo_flags(), [true, false, false]);
+            assert!(state.sharing.public_origin().is_none(), "{action}");
+            assert!(
+                settings::get(&state.pool, ADDRESS_CHANGE)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{action}"
+            );
+            assert_eq!(
+                settings::get(&state.pool, PUBLIC_IP)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                if action == "forget" {
+                    None
+                } else {
+                    Some("1.1.1.1")
+                }
+            );
+        }
     }
 
     #[tokio::test]
