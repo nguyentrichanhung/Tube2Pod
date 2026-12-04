@@ -115,6 +115,34 @@ class DelayedRewriteStore extends InMemorySharedPreferencesStore {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  for (final (kind, origin, expectedTitle) in [
+    (
+      'home',
+      'https://mypod.duckdns.org',
+      'Không tải được feed — kết nối lại với máy nhà để lấy địa chỉ mới',
+    ),
+    ('other', 'https://other.example', 'Không tải được feed'),
+  ]) {
+    testWidgets('shows the $kind failed-feed title', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'subscribed_feed_urls': ['$origin/feed.xml'],
+        'home_feed_origins': ['https://mypod.duckdns.org'],
+      });
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
+            (_) async => null,
+          );
+      await HttpOverrides.runZoned(() async {
+        await tester.pumpWidget(const Tube2PodApp());
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Show').first);
+        await tester.pumpAndSettle();
+        expect(find.text(expectedTitle), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, createHttpClient: (_) => FixtureClient());
+    });
+  }
   testWidgets(
     'unpaired user adds HTTPS RSS, plays enclosure and restores subscription',
     (tester) async {
