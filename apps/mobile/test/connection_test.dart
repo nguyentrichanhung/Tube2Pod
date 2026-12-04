@@ -5,6 +5,23 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:mobile/features/connection/connection_controller.dart';
 import 'package:mobile/platform/home_transport.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+// The platform fake is supplied transitively by shared_preferences.
+// ignore: depend_on_referenced_packages
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
+
+class FailingOriginsStore extends InMemorySharedPreferencesStore {
+  FailingOriginsStore()
+    : super.withData({
+        'flutter.home_feed_origins': ['https://old.example'],
+      });
+  bool fail = true;
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) async {
+    if (key == 'flutter.home_feed_origins' && fail) return false;
+    return super.setValue(valueType, key, value);
+  }
+}
 
 class MemoryStorage extends FlutterSecureStorage {
   String? saved;
@@ -38,6 +55,9 @@ class FakeTransport extends HomeTransport {
   String returnedId = 'home';
   bool mismatch = false;
   String? adminUri;
+  String? publicOrigin;
+  List<String> previousOrigins = [];
+  bool omitOrigins = false;
   bool lanUnavailable = false;
   bool remoteMismatch = false;
   final paths = <String>[];
@@ -59,13 +79,104 @@ class FakeTransport extends HomeTransport {
         : {
             'server_id': returnedId,
             'admin_uri': adminUri,
-            'public_origin': null,
+            'public_origin': publicOrigin,
+            if (!omitOrigins) 'previous_public_origins': previousOrigins,
           };
     return HomeResponse(200, Uint8List.fromList(utf8.encode(jsonEncode(body))));
   }
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+  test('older server without origins connects with empty history', () async {
+    final controller = ConnectionController(
+      transport: FakeTransport()..omitOrigins = true,
+      storage: MemoryStorage(),
+    );
+    await controller.pair(
+      PairEnvelopeV1(
+        'home',
+        Uri.parse('https://192.168.1.5:1234'),
+        'AQ',
+        'ticket',
+      ),
+    );
+    expect(controller.previousOrigins, isEmpty);
+    expect(controller.status, ConnectionStatus.lan);
+  });
+  test(
+    'failed origin persistence leaves cached value unchanged and fails check',
+    () async {
+      SharedPreferencesStorePlatform.instance = FailingOriginsStore();
+      final controller = ConnectionController(
+        transport: FakeTransport()..publicOrigin = 'https://9.9.9.9',
+        storage: MemoryStorage(),
+      );
+      await expectLater(
+        controller.pair(
+          PairEnvelopeV1(
+            'home',
+            Uri.parse('https://192.168.1.5:1234'),
+            'AQ',
+            'ticket',
+          ),
+        ),
+        throwsStateError,
+      );
+      expect(controller.status, ConnectionStatus.disconnected);
+      expect(
+        (await SharedPreferences.getInstance()).getStringList(
+          'home_feed_origins',
+        ),
+        ['https://old.example'],
+      );
+    },
+  );
+  test('failed reconnect persistence clears prior connected status', () async {
+    final store = FailingOriginsStore()..fail = false;
+    SharedPreferencesStorePlatform.instance = store;
+    final controller = ConnectionController(
+      transport: FakeTransport(),
+      storage: MemoryStorage(),
+      discover: () async => [],
+    );
+    await controller.pair(
+      PairEnvelopeV1(
+        'home',
+        Uri.parse('https://192.168.1.5:1234'),
+        'AQ',
+        'ticket',
+      ),
+    );
+    expect(controller.status, ConnectionStatus.lan);
+    store.fail = true;
+    await expectLater(controller.reconnect(), throwsStateError);
+    expect(controller.status, ConnectionStatus.disconnected);
+  });
+  test('reads and stores home origins on connection', () async {
+    final transport = FakeTransport()
+      ..publicOrigin = 'https://9.9.9.9'
+      ..previousOrigins = ['https://1.1.1.1'];
+    final controller = ConnectionController(
+      transport: transport,
+      storage: MemoryStorage(),
+    );
+    await controller.pair(
+      PairEnvelopeV1(
+        'home',
+        Uri.parse('https://192.168.1.5:1234'),
+        'AQ',
+        'ticket',
+      ),
+    );
+    expect(controller.previousOrigins, ['https://1.1.1.1']);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getStringList('home_feed_origins'), [
+      'https://9.9.9.9',
+      'https://1.1.1.1',
+    ]);
+  });
   test(
     'saves a verified remote address and uses it only when LAN is unavailable',
     () async {

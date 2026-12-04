@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:multicast_dns/multicast_dns.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../platform/home_transport.dart';
 
@@ -51,6 +52,7 @@ class ConnectionController extends ChangeNotifier {
   ConnectionStatus status = ConnectionStatus.disconnected;
   String? serverId, serverKey, credential, adminUri, publicOrigin;
   Uri? lanUri, currentUri;
+  List<String> previousOrigins = const [];
   Map<String, String> get headers => {'Authorization': 'Bearer $credential'};
   HomeEndpoint endpoint(String path) => HomeEndpoint(
     uri: currentUri!.resolve(path),
@@ -143,6 +145,23 @@ class ConnectionController extends ChangeNotifier {
     }
     adminUri = data['admin_uri'] as String?;
     publicOrigin = data['public_origin'] as String?;
+    previousOrigins =
+        (data['previous_public_origins'] as List?)?.cast<String>().toList() ??
+        const [];
+    final prefs = await SharedPreferences.getInstance();
+    try {
+      if (!await prefs.setStringList('home_feed_origins', [
+        ?publicOrigin,
+        ...previousOrigins,
+      ])) {
+        throw StateError('Không lưu được địa chỉ máy nhà');
+      }
+    } catch (_) {
+      status = ConnectionStatus.disconnected;
+      notifyListeners();
+      await prefs.reload();
+      rethrow;
+    }
     await _save();
     status = remote ? ConnectionStatus.remote : ConnectionStatus.lan;
     notifyListeners();

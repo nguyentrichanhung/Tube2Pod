@@ -87,7 +87,7 @@ async fn pair(State(state): State<MobileState>, Json(req): Json<Pair>) -> AppRes
 }
 async fn connection(State(state): State<MobileState>) -> Json<Value> {
     Json(
-        json!({"server_id":state.server_id.as_str(), "admin_uri":state.app.relay.enabled().then(|| state.app.relay.registration()).flatten().map(|r| r.admin_uri), "public_origin":state.app.effective_public_base_url().ok().flatten().map(|u| u.origin().ascii_serialization())}),
+        json!({"server_id":state.server_id.as_str(), "previous_public_origins":state.app.sharing.previous_origins(), "admin_uri":state.app.relay.enabled().then(|| state.app.relay.registration()).flatten().map(|r| r.admin_uri), "public_origin":state.app.effective_public_base_url().ok().flatten().map(|u| u.origin().ascii_serialization())}),
     )
 }
 async fn show_json(state: &AppState, show: Show) -> AppResult<Value> {
@@ -320,6 +320,32 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_owned()))
             .unwrap()
+    }
+    #[tokio::test]
+    async fn connection_lists_previous_public_origins() {
+        let (_dir, state, token) = fixture().await;
+        crate::db::settings::set(
+            &state.app.pool,
+            "sharing_previous_origins",
+            r#"["https://1.1.1.1"]"#,
+        )
+        .await
+        .unwrap();
+        state
+            .app
+            .sharing
+            .start_if_enabled(state.app.clone())
+            .await
+            .unwrap();
+        let response = router(state, RouteKind::Lan)
+            .oneshot(request("GET", "/v1/connection", &token, ""))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["previous_public_origins"], json!(["https://1.1.1.1"]));
     }
     #[tokio::test]
     async fn share_url_requires_enabled_complete_feed() {
