@@ -104,6 +104,11 @@ struct Metadata {
 }
 
 impl Metadata {
+    fn public_origin(&self) -> Option<Url> {
+        let ip = self.status.address.filter(|_| self.status.enabled)?;
+        Url::parse(&format!("https://{ip}")).ok()
+    }
+
     fn manual_cooldown(&self) -> Duration {
         // Use the verification timestamp only as a fallback for older settings.
         let issued_at = self.issued_at.max(self.verified_at);
@@ -198,9 +203,12 @@ struct Https {
 
 impl Runtime {
     pub fn public_origin(&self) -> Option<Url> {
+        self.meta.read().unwrap().public_origin()
+    }
+
+    pub(crate) fn public_origin_with_history(&self) -> Option<(Url, Vec<String>)> {
         let meta = self.meta.read().unwrap();
-        let ip = meta.status.address.filter(|_| meta.status.enabled)?;
-        Url::parse(&format!("https://{ip}")).ok()
+        Some((meta.public_origin()?, meta.previous_origins.clone()))
     }
 
     pub fn previous_origins(&self) -> Vec<String> {
@@ -259,10 +267,10 @@ impl Runtime {
                 .await?;
         if let Some(subdomain) = subdomain {
             let from = format!("https://{subdomain}.duckdns.org");
-            let mut previous = read_metadata(&mut *tx).await?.previous_origins;
-            previous.retain(|origin| origin != &from);
-            previous.insert(0, from.clone());
-            previous.truncate(MAX_PREVIOUS);
+            let previous = distinct_origins(
+                std::iter::once(from.clone())
+                    .chain(read_metadata(&mut *tx).await?.previous_origins),
+            );
             let change = AddressChange {
                 from,
                 to: None,
@@ -889,9 +897,7 @@ async fn save_address(
     let mut tx = pool.begin().await?;
     settings::set_many_in_tx(&mut tx, &[(PUBLIC_IP, &ip.to_string())]).await?;
     if let Some(old) = old {
-        let previous: Vec<_> = std::iter::once(old)
-            .chain(previous.iter().take(MAX_PREVIOUS - 1).cloned())
-            .collect();
+        let previous = distinct_origins(std::iter::once(old).chain(previous.iter().cloned()));
         settings::set_many_in_tx(
             &mut tx,
             &[(
@@ -923,6 +929,19 @@ async fn save_address(
     tx.commit().await?;
     metadata.status.network = status.network.clone();
     Ok(metadata)
+}
+
+fn distinct_origins(origins: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut distinct = Vec::new();
+    for origin in origins {
+        if !distinct.contains(&origin) {
+            distinct.push(origin);
+            if distinct.len() == MAX_PREVIOUS {
+                break;
+            }
+        }
+    }
+    distinct
 }
 
 async fn read_metadata<'e>(db: impl Executor<'e, Database = Sqlite>) -> AppResult<Metadata> {
@@ -960,7 +979,8 @@ async fn read_metadata<'e>(db: impl Executor<'e, Database = Sqlite>) -> AppResul
             ..Status::default()
         },
         previous_origins: value(PREVIOUS_ORIGINS)
-            .and_then(|v| serde_json::from_str(v).ok())
+            .and_then(|v| serde_json::from_str::<Vec<String>>(v).ok())
+            .map(distinct_origins)
             .unwrap_or_default(),
         verified_at,
         issued_at: read(ISSUED),
@@ -2457,6 +2477,34 @@ pub(crate) mod tests {
         assert!(matches!(state.sharing.status().cert, CertState::Pending));
         assert_eq!(network.echo_flags(), [false, false, false]);
         state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn previous_origins_keep_distinct_newest_entries_when_ips_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::test_pool().await;
+        seed_legacy(&pool, dir.path()).await;
+        Runtime::migrate_legacy(&pool, dir.path()).await.unwrap();
+        let mut metadata = read_metadata(&pool).await.unwrap();
+        for ip in [FIRST, SECOND].into_iter().cycle().take(15) {
+            metadata = save_address(&pool, &metadata.status, &metadata.previous_origins, ip)
+                .await
+                .unwrap();
+        }
+        let expected = [
+            "https://9.9.9.9",
+            "https://1.1.1.1",
+            "https://mypod.duckdns.org",
+        ];
+        assert_eq!(metadata.previous_origins, expected);
+        let saved: Vec<String> = serde_json::from_str(
+            &settings::get(&pool, PREVIOUS_ORIGINS)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved, expected);
     }
 
     #[tokio::test]
