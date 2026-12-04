@@ -68,15 +68,7 @@ mod tests {
         )
         .await
         .unwrap();
-        state
-            .sharing
-            .enable(
-                state.clone(),
-                "mypod".into(),
-                "11111111-2222-3333-4444-555555555555".into(),
-            )
-            .await
-            .unwrap();
+        state.sharing.enable(state.clone()).await.unwrap();
         let origin = |state: &AppState| {
             state
                 .effective_public_base_url()
@@ -84,7 +76,7 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        assert_eq!(origin(&state), "https://mypod.duckdns.org/");
+        assert_eq!(origin(&state), "https://1.1.1.1/");
         Arc::make_mut(&mut state.cfg).public_base_url =
             Some("https://custom.example/".parse().unwrap());
         assert_eq!(origin(&state), "https://custom.example/");

@@ -812,23 +812,49 @@ pub fn sharing_router(state: AppState, domain: String) -> Router {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::network::{Discovery, FakeNetwork, Mapping};
     use super::*;
-    use axum::{body::Body, http::Request, routing::get};
+    use axum::{body::Body, http::Request};
+    use std::net::Ipv4Addr;
     use tower::ServiceExt;
 
-    const TOKEN: &str = "11111111-2222-3333-4444-555555555555";
+    const FIRST: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+    const SECOND: Ipv4Addr = Ipv4Addr::new(9, 9, 9, 9);
+
+    fn fake(ips: impl IntoIterator<Item = Ipv4Addr>) -> Arc<FakeNetwork> {
+        FakeNetwork::new(
+            ips.into_iter()
+                .map(|ip| Discovery {
+                    ip: Some(ip),
+                    mapping: Mapping::Mapped,
+                    ..Discovery::default()
+                })
+                .collect(),
+        )
+    }
+
+    async fn wait_for_discoveries(network: &FakeNetwork, count: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while network.echo_flags().len() < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     pub(crate) async fn fixture(dir: &Path, bind: &str, origin: Option<&str>) -> AppState {
-        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/update", dns.local_addr().unwrap());
-        tokio::spawn(async move {
-            axum::serve(dns, Router::new().route("/update", get(|| async { "OK" })))
-                .await
-                .unwrap();
-        });
+        setup(dir, bind, origin, fake([FIRST])).await
+    }
+
+    async fn setup(
+        dir: &Path,
+        bind: &str,
+        origin: Option<&str>,
+        network: Arc<FakeNetwork>,
+    ) -> AppState {
         let mut cfg = crate::config::Config::from_lookup(|key| match key {
             "DATA_DIR" => Some(dir.to_string_lossy().into_owned()),
-            "DUCKDNS_UPDATE_URL" => Some(endpoint.clone()),
             // A non-HTTP URL is rejected locally; the test never contacts a CA.
             "ACME_DIRECTORY" => Some(format!("file://{}/absent", dir.display())),
             "PUBLIC_BASE_URL" => origin.map(str::to_owned),
@@ -837,13 +863,15 @@ pub(crate) mod tests {
         .unwrap();
         // Production config refuses port 0; tests need an OS-chosen port.
         cfg.bind_sharing = bind.parse().unwrap();
-        AppState {
+        let state = AppState {
             pool: crate::db::test_pool().await,
             cfg: Arc::new(cfg),
             notify: Default::default(),
             relay: Default::default(),
             sharing: Default::default(),
-        }
+        };
+        state.sharing.set_network(network);
+        state
     }
 
     pub(crate) async fn deliver_cert_event(state: &AppState, event: CertEvent) {
@@ -854,70 +882,10 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn duckdns_token_is_absent_from_tracing_logs() {
-        use tracing_subscriber::util::SubscriberInitExt;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint =
-            Url::parse(&format!("http://{}/update", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move {
-            let app = Router::new().route(
-                "/update",
-                get(
-                    |axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
-                        let query = query.unwrap();
-                        assert!(query.contains(&format!("token={TOKEN}")));
-                        let body = if query.starts_with("domains=ok&") {
-                            "OK"
-                        } else {
-                            "KO"
-                        };
-                        ([(header::CONNECTION, "close")], body)
-                    },
-                ),
-            );
-            axum::serve(listener, app).await.unwrap();
-        });
-        let log_file = tempfile::NamedTempFile::new().unwrap();
-        // Keep the subscriber installed on this runtime's only thread, including
-        // during background HTTP I/O, and bridge dependencies using `log`.
-        let _subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(Arc::new(log_file.reopen().unwrap()))
-            .finish()
-            .set_default();
-        let client = dns_client().unwrap();
-        duckdns::update(&client, &endpoint, "ok", TOKEN)
-            .await
-            .unwrap();
-        assert!(matches!(
-            duckdns::update(&client, &endpoint, "ko", TOKEN).await,
-            Err(duckdns::DnsError::Rejected)
-        ));
-        server.abort();
-        let _ = server.await;
-        assert!(matches!(
-            duckdns::update(&client, &endpoint, "ok", TOKEN).await,
-            Err(duckdns::DnsError::Network(_))
-        ));
-        let logs = std::fs::read_to_string(log_file.path()).unwrap();
-        assert!(
-            logs.contains("hyper_util::client"),
-            "no HTTP client diagnostics captured"
-        );
-        assert!(
-            !logs.contains(TOKEN),
-            "the Duck DNS token leaked into tracing logs"
-        );
-    }
-
     async fn seed(state: &AppState, extra: &[(&str, &str)]) {
-        store::save_token(&state.cfg.data_dir, TOKEN).unwrap();
         settings::set_many(
             &state.pool,
-            &[("sharing_enabled", "1"), ("sharing_subdomain", "mypod")],
+            &[("sharing_enabled", "1"), ("sharing_public_ip", "1.1.1.1")],
         )
         .await
         .unwrap();
@@ -943,17 +911,17 @@ pub(crate) mod tests {
     async fn sharing_router_only_serves_public_routes() {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path(), "127.0.0.1:0", None).await;
-        let router = sharing_router(state, "mypod.duckdns.org".into());
+        let router = sharing_router(state, FIRST);
         for (path, host, status) in [
-            ("/settings", "mypod.duckdns.org", 404),
-            ("/shows", "mypod.duckdns.org", 404),
-            ("/uninstall", "mypod.duckdns.org", 404),
-            ("/api/queue", "mypod.duckdns.org", 404),
-            ("/v1/shows", "mypod.duckdns.org", 404),
-            ("/connection", "mypod.duckdns.org", 404),
-            ("/healthz", "mypod.duckdns.org", 200),
-            ("/healthz", "MYPOD.duckdns.org:443", 200),
-            ("/healthz", "mypod.duckdns.org:80", 404),
+            ("/settings", "1.1.1.1", 404),
+            ("/shows", "1.1.1.1", 404),
+            ("/uninstall", "1.1.1.1", 404),
+            ("/api/queue", "1.1.1.1", 404),
+            ("/v1/shows", "1.1.1.1", 404),
+            ("/connection", "1.1.1.1", 404),
+            ("/healthz", "1.1.1.1", 200),
+            ("/healthz", "1.1.1.1:443", 200),
+            ("/healthz", "1.1.1.1:80", 404),
             ("/healthz", "evil.example", 404),
             ("/healthz", "", 404),
         ] {
@@ -976,7 +944,7 @@ pub(crate) mod tests {
         }
         let req = Request::builder()
             .version(axum::http::Version::HTTP_2)
-            .uri("https://mypod.duckdns.org/healthz")
+            .uri("https://1.1.1.1/healthz")
             .body(Body::empty())
             .unwrap();
         assert_eq!(router.oneshot(req).await.unwrap().status(), 200);
@@ -1005,14 +973,10 @@ pub(crate) mod tests {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let state = fixture(dir.path(), &addr.to_string(), None).await;
-        state
-            .sharing
-            .enable(state.clone(), "mypod".into(), TOKEN.into())
-            .await
-            .unwrap();
+        state.sharing.enable(state.clone()).await.unwrap();
         let status = state.sharing.status();
         assert!(status.port_in_use);
-        assert!(matches!(status.dns, DnsState::Updated { .. }));
+        assert_eq!(status.network.mapping, Mapping::Mapped);
         state.sharing.forget(&state.pool, dir.path()).await.unwrap();
         assert!(!dir.path().join("sharing").exists());
         assert!(!state.sharing.status().enabled);
@@ -1020,7 +984,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn failed_enable_keeps_token_and_running_listener() {
+    async fn failed_address_change_keeps_ip_and_running_listener() {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path(), "127.0.0.1:0", None).await;
         let deadline = (now_ts() + 3600).to_string();
@@ -1049,110 +1013,60 @@ pub(crate) mod tests {
             CREATE TABLE parent (id INTEGER PRIMARY KEY);
             CREATE TABLE child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
             CREATE TRIGGER reject_replacement AFTER UPDATE ON settings
-            WHEN NEW.key = 'sharing_subdomain' AND NEW.value = 'otherpod'
+            WHEN NEW.key = 'sharing_public_ip' AND NEW.value = '9.9.9.9'
             BEGIN INSERT INTO child VALUES (1); END;",
         )
         .execute(&state.pool)
         .await
         .unwrap();
-        let result = state
-            .sharing
-            .enable(
-                state.clone(),
-                "otherpod".into(),
-                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
-            )
-            .await;
+        let result = change_address(&state, SECOND).await;
         assert!(result
             .unwrap_err()
             .to_string()
             .contains("FOREIGN KEY constraint failed"));
-        let saved_domain = settings::get(&state.pool, SUBDOMAIN).await.unwrap();
-        let saved_token = store::load_token(dir.path());
+        let saved_address = settings::get(&state.pool, PUBLIC_IP).await.unwrap();
         let listener_alive = tokio::net::TcpStream::connect(addr).await.is_ok();
         let origin = state.sharing.public_origin().unwrap();
         state.sharing.shutdown().await;
-        assert_eq!(saved_domain.as_deref(), Some("mypod"));
-        assert!(
-            saved_token.as_deref() == Some(TOKEN),
-            "failed enable replaced the saved token"
-        );
+        assert_eq!(saved_address.as_deref(), Some("1.1.1.1"));
         assert!(
             listener_alive,
-            "failed enable stopped the previous listener"
+            "failed address change stopped the previous listener"
         );
-        assert_eq!(origin.as_str(), "https://mypod.duckdns.org/");
+        assert_eq!(origin.as_str(), "https://1.1.1.1/");
     }
 
     #[tokio::test]
-    async fn cancelled_enable_finishes_after_dns_returns() {
-        cancelled_enable_at_dns(false).await;
-    }
-
-    async fn cancelled_enable_at_dns(change_domain: bool) {
+    async fn cancelled_enable_finishes_after_network_returns() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = fixture(dir.path(), "127.0.0.1:0", None).await;
-        let original_dns = state.cfg.duckdns_update_url.clone();
-        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        Arc::make_mut(&mut state.cfg).duckdns_update_url =
-            format!("http://{}/update", dns.local_addr().unwrap())
-                .parse()
-                .unwrap();
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let gate = (entered.clone(), release.clone());
-        let dns_task = tokio::spawn(async move {
-            axum::serve(
-                dns,
-                Router::new().route(
-                    "/update",
-                    get(move || {
-                        let (entered, release) = gate.clone();
-                        async move {
-                            entered.notify_one();
-                            release.notified().await;
-                            "OK"
-                        }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-        });
+        let network = fake([FIRST]);
+        let release = network.gate();
+        let state = setup(dir.path(), "127.0.0.1:0", None, network).await;
         settings::set(&state.pool, RETRY_AT, &(now_ts() + 3600).to_string())
             .await
             .unwrap();
-        let (domain, token) = if change_domain {
-            seed(&state, &[(VERIFIED, "123")]).await;
-            let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
-            let mut old = state.clone();
-            Arc::make_mut(&mut old.cfg).bind_sharing = occupied.local_addr().unwrap();
-            Arc::make_mut(&mut old.cfg).duckdns_update_url = original_dns;
-            state.sharing.start_if_enabled(old).await.unwrap();
-            ("nextpod", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-        } else {
-            ("mypod", TOKEN)
-        };
         let app = state.clone();
-        let enable = tokio::spawn(async move {
-            app.sharing
-                .enable(app.clone(), domain.into(), token.into())
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(3), entered.notified())
-            .await
-            .unwrap();
-        assert_eq!(
-            settings::get(&state.pool, ENABLED)
+        let enable = tokio::spawn(async move { app.sharing.enable(app.clone()).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while settings::get(&state.pool, ENABLED)
                 .await
                 .unwrap()
-                .as_deref(),
-            Some("1")
-        );
+                .as_deref()
+                != Some("1")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         enable.abort();
         assert!(enable.await.unwrap_err().is_cancelled());
         release.notify_one();
+        assert_running(&state, FIRST).await;
+        state.sharing.shutdown().await;
+    }
 
+    async fn assert_running(state: &AppState, ip: Ipv4Addr) {
         let handle = {
             let workers =
                 tokio::time::timeout(Duration::from_secs(3), state.sharing.workers.lock())
@@ -1160,8 +1074,8 @@ pub(crate) mod tests {
                     .unwrap();
             let workers = workers
                 .as_ref()
-                .expect("committed enable did not install workers");
-            assert!(!workers.dns.is_finished());
+                .expect("committed transition did not install workers");
+            assert!(!workers.network.is_finished());
             workers.https.as_ref().unwrap().handle.clone()
         };
         assert!(
@@ -1170,39 +1084,55 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(matches!(
-            state.sharing.status().dns,
-            DnsState::Updated { .. }
-        ));
+        assert_eq!(state.sharing.status().network.mapping, Mapping::Mapped);
         assert_eq!(
-            settings::get(&state.pool, SUBDOMAIN)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(domain)
+            settings::get(&state.pool, PUBLIC_IP).await.unwrap(),
+            Some(ip.to_string())
         );
-        assert_eq!(store::load_token(dir.path()).as_deref(), Some(token));
         assert_eq!(
             state.sharing.public_origin().unwrap().as_str(),
-            format!("https://{domain}.duckdns.org/")
+            format!("https://{ip}/")
         );
-        if change_domain {
-            assert!(settings::get(&state.pool, VERIFIED)
-                .await
-                .unwrap()
-                .is_none());
-            assert!(!matches!(
-                state.sharing.status().cert,
-                CertState::Verified { .. }
-            ));
-        }
-        state.sharing.shutdown().await;
-        dns_task.abort();
+    }
+
+    async fn change_address(state: &AppState, ip: Ipv4Addr) -> AppResult<()> {
+        let runtime = state.sharing.clone();
+        let generation = runtime
+            .workers
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .recheck_network
+            .clone();
+        runtime.readdress(state.clone(), ip, generation).await
     }
 
     #[tokio::test]
-    async fn cancelled_hostname_change_finishes_after_dns_returns() {
-        cancelled_enable_at_dns(true).await;
+    async fn cancelled_ip_change_finishes_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        let (release, waiting) = gate_retirement(&state).await;
+        state.sharing.meta.write().unwrap().status.network.mapping = Mapping::Mapped;
+        let app = state.clone();
+        let change = tokio::spawn(async move { change_address(&app, SECOND).await });
+        tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        change.abort();
+        assert!(change.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        assert_running(&state, SECOND).await;
+        assert!(settings::get(&state.pool, VERIFIED)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!matches!(
+            state.sharing.status().cert,
+            CertState::Verified { .. }
+        ));
+        state.sharing.shutdown().await;
     }
 
     // Gate only worker retirement; the real transition still commits SQLite and filesystem changes.
@@ -1219,9 +1149,9 @@ pub(crate) mod tests {
         let cache = state.cfg.data_dir.join("sharing/acme");
         std::fs::create_dir(&cache).unwrap();
         std::fs::write(cache.join("cached_cert"), b"test cert").unwrap();
-        *runtime.meta.write().unwrap() = read_metadata(&state.pool, "mypod").await.unwrap();
+        *runtime.meta.write().unwrap() = read_metadata(&state.pool).await.unwrap();
         *runtime.workers.lock().await = Some(Workers {
-            dns: tokio::spawn(async move {
+            network: tokio::spawn(async move {
                 struct OnStop(Option<tokio::sync::oneshot::Sender<()>>);
                 impl Drop for OnStop {
                     fn drop(&mut self) {
@@ -1231,7 +1161,7 @@ pub(crate) mod tests {
                 let _stopped = OnStop(Some(entered));
                 std::future::pending::<()>().await;
             }),
-            recheck_dns: Default::default(),
+            recheck_network: Default::default(),
             https: Some(Https {
                 handle: Handle::new(),
                 task: tokio::spawn(async {
@@ -1287,14 +1217,14 @@ pub(crate) mod tests {
         );
         assert!(state.sharing.public_origin().is_none());
         if forget {
-            for key in [ENABLED, SUBDOMAIN, VERIFIED, EXPIRY, FAILURES, RETRY_AT] {
+            for key in [ENABLED, PUBLIC_IP, VERIFIED, EXPIRY, FAILURES, RETRY_AT] {
                 assert!(
                     settings::get(&state.pool, key).await.unwrap().is_none(),
                     "{key} survived forget"
                 );
             }
             assert!(!dir.path().join("sharing").exists());
-            assert!(state.sharing.status().domain.is_none());
+            assert!(state.sharing.status().address.is_none());
         } else {
             assert_eq!(
                 settings::get(&state.pool, ENABLED)
@@ -1303,7 +1233,13 @@ pub(crate) mod tests {
                     .as_deref(),
                 Some(if shutdown { "1" } else { "0" })
             );
-            assert_eq!(store::load_token(dir.path()).as_deref(), Some(TOKEN));
+            assert_eq!(
+                settings::get(&state.pool, PUBLIC_IP)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("1.1.1.1")
+            );
             assert!(dir.path().join("sharing/acme/cached_cert").is_file());
         }
     }
@@ -1337,9 +1273,7 @@ pub(crate) mod tests {
         disable.abort();
         assert!(disable.await.unwrap_err().is_cancelled());
 
-        let enable = state
-            .sharing
-            .enable(state.clone(), "nextpod".into(), TOKEN.into());
+        let enable = state.sharing.enable(state.clone());
         tokio::pin!(enable);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut enable)
@@ -1367,15 +1301,15 @@ pub(crate) mod tests {
             Some("1")
         );
         assert_eq!(
-            settings::get(&state.pool, SUBDOMAIN)
+            settings::get(&state.pool, PUBLIC_IP)
                 .await
                 .unwrap()
                 .as_deref(),
-            Some("nextpod")
+            Some("1.1.1.1")
         );
         assert_eq!(
             state.sharing.public_origin().unwrap().as_str(),
-            "https://nextpod.duckdns.org/"
+            "https://1.1.1.1/"
         );
         state.sharing.shutdown().await;
     }
@@ -1410,16 +1344,29 @@ pub(crate) mod tests {
                 .as_deref(),
             Some("1")
         );
-        assert_eq!(store::load_token(dir.path()).as_deref(), Some(TOKEN));
+        assert_eq!(
+            settings::get(&state.pool, PUBLIC_IP)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1.1.1.1")
+        );
         assert_eq!(
             state.sharing.public_origin().unwrap().as_str(),
-            "https://mypod.duckdns.org/"
+            "https://1.1.1.1/"
         );
         state.sharing.shutdown().await;
     }
 
     async fn fixture_with_ca(dir: &Path) -> (AppState, tokio::net::TcpListener) {
-        let mut state = fixture(dir, "127.0.0.1:0", None).await;
+        ca_setup(dir, fake([FIRST])).await
+    }
+
+    async fn ca_setup(
+        dir: &Path,
+        network: Arc<FakeNetwork>,
+    ) -> (AppState, tokio::net::TcpListener) {
+        let mut state = setup(dir, "127.0.0.1:0", None, network).await;
         let ca = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         Arc::make_mut(&mut state.cfg).acme_directory =
             format!("https://{}/directory", ca.local_addr().unwrap())
@@ -1478,11 +1425,7 @@ pub(crate) mod tests {
             format!("https://{}/directory", ca.local_addr().unwrap())
                 .parse()
                 .unwrap();
-        let mut enable = tokio::spawn(async move {
-            next.sharing
-                .enable(next.clone(), "mypod".into(), TOKEN.into())
-                .await
-        });
+        let mut enable = tokio::spawn(async move { next.sharing.enable(next.clone()).await });
         let retired_too_soon = tokio::select! {
             _ = &mut forget => true,
             _ = &mut enable => true,
@@ -1559,11 +1502,12 @@ pub(crate) mod tests {
             ],
         )
         .await;
-        let domain = "mypod.duckdns.org";
+        let ip = "127.0.0.1";
+        settings::set(&state.pool, PUBLIC_IP, ip).await.unwrap();
         let pem = tls::tests::seed_cached_cert(
             &dir.path().join("sharing/acme"),
             &state.cfg.acme_directory,
-            domain,
+            ip,
         )
         .await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
@@ -1594,13 +1538,12 @@ pub(crate) mod tests {
         let client = reqwest::Client::builder()
             .no_proxy()
             .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
-            .resolve(domain, addr)
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
         let response = client
-            .get(format!("https://{domain}:{}/healthz", addr.port()))
-            .header(header::HOST, domain)
+            .get(format!("https://{ip}:{}/healthz", addr.port()))
+            .header(header::HOST, ip)
             .send()
             .await
             .unwrap();
@@ -1639,7 +1582,7 @@ pub(crate) mod tests {
         tls::tests::seed_cached_cert(
             &dir.path().join("sharing/acme"),
             &state.cfg.acme_directory,
-            "mypod.duckdns.org",
+            "1.1.1.1",
         )
         .await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
@@ -1686,42 +1629,15 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn recheck_orders_certificate_only_after_dns_refresh_finishes() {
+    async fn recheck_orders_certificate_only_after_network_refresh_finishes() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut state, ca) = fixture_with_ca(dir.path()).await;
-        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        Arc::make_mut(&mut state.cfg).duckdns_update_url =
-            format!("http://{}/update", dns.local_addr().unwrap())
-                .parse()
-                .unwrap();
-        // The first update answers at once; later ones wait until released.
-        let (release_tx, release) = tokio::sync::watch::channel(false);
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let dns_task = tokio::spawn(async move {
-            axum::serve(
-                dns,
-                Router::new().route(
-                    "/update",
-                    get(move || {
-                        let mut release = release.clone();
-                        let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-                        async move {
-                            if !first {
-                                let _ = release.wait_for(|go| *go).await;
-                            }
-                            "OK"
-                        }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-        });
+        let network = fake([FIRST]);
+        let (state, ca) = ca_setup(dir.path(), network.clone()).await;
         seed(&state, &[(VERIFIED, "123")]).await;
         tls::tests::seed_cached_cert(
             &dir.path().join("sharing/acme"),
             &state.cfg.acme_directory,
-            "mypod.duckdns.org",
+            "1.1.1.1",
         )
         .await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
@@ -1730,52 +1646,37 @@ pub(crate) mod tests {
                 tokio::task::yield_now().await;
             }
         }).await.unwrap();
+        wait_for_discoveries(&network, 1).await;
+        let release = network.gate();
         let runtime = state.sharing.clone();
         let recheck_state = state.clone();
         let recheck = tokio::spawn(async move { runtime.recheck(recheck_state).await });
         let early = tokio::time::timeout(Duration::from_millis(300), ca.accept()).await;
-        release_tx.send(true).unwrap();
+        release.notify_one();
         recheck.await.unwrap().unwrap();
         let after = tokio::time::timeout(Duration::from_secs(2), ca.accept()).await;
         state.sharing.shutdown().await;
-        dns_task.abort();
         assert!(
             early.is_err(),
-            "certificate order started before DNS was updated"
+            "certificate order started before network discovery finished"
         );
-        assert!(after.is_ok(), "recheck did not order after DNS was updated");
+        assert!(
+            after.is_ok(),
+            "recheck did not order after network discovery finished"
+        );
     }
 
     #[tokio::test]
-    async fn rechecks_after_unverified_issuance_refresh_dns_without_ordering_again() {
+    async fn rechecks_after_unverified_issuance_refresh_network_without_ordering_again() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut state, ca) = fixture_with_ca(dir.path()).await;
-        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        Arc::make_mut(&mut state.cfg).duckdns_update_url =
-            format!("http://{}/update", dns.local_addr().unwrap())
-                .parse()
-                .unwrap();
-        let (tx, mut updates) = mpsc::unbounded_channel();
-        let dns_task = tokio::spawn(async move {
-            axum::serve(
-                dns,
-                Router::new().route(
-                    "/update",
-                    get(move || {
-                        let _ = tx.send(());
-                        async { "OK" }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-        });
+        let network = fake([FIRST]);
+        let (state, ca) = ca_setup(dir.path(), network.clone()).await;
         seed(&state, &[]).await;
         let not_after = now_ts() + 86_400 * 30;
         tls::tests::seed_cached_cert(
             &dir.path().join("sharing/acme"),
             &state.cfg.acme_directory,
-            "mypod.duckdns.org",
+            "1.1.1.1",
         )
         .await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
@@ -1786,11 +1687,8 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), updates.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        // The CA reused an authorization, but this hostname has no saved verification.
+        wait_for_discoveries(&network, 1).await;
+        // The CA reused an authorization, but this IP has no saved verification.
         deliver_cert_event(
             &state,
             CertEvent::Issued {
@@ -1802,12 +1700,9 @@ pub(crate) mod tests {
         .await;
         assert!(matches!(state.sharing.status().cert, CertState::Pending));
         let mut waits = Vec::new();
-        for _ in 0..2 {
+        for count in 2..=3 {
             waits.push(state.sharing.recheck(state.clone()).await);
-            tokio::time::timeout(Duration::from_secs(2), updates.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            wait_for_discoveries(&network, count).await;
         }
         let extra_order = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
         state.sharing.shutdown().await;
@@ -1815,11 +1710,11 @@ pub(crate) mod tests {
             sharing: Default::default(),
             ..state
         };
+        state.sharing.set_network(fake([FIRST]));
         let restart_wait = state.sharing.recheck(state.clone()).await;
         assert!(matches!(state.sharing.status().cert, CertState::Pending));
         let restart_order = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
         state.sharing.shutdown().await;
-        dns_task.abort();
         assert!(
             extra_order.is_err(),
             "recheck contacted ACME after a successful order"
@@ -1862,8 +1757,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn reenable_keeps_queued_issuance_only_for_same_domain() {
-        for replacement in ["mypod", "otherpod"] {
+    async fn reenable_keeps_queued_issuance_only_for_same_ip() {
+        for replacement in ["1.1.1.1", "9.9.9.9"] {
             let dir = tempfile::tempdir().unwrap();
             let state = fixture(dir.path(), "127.0.0.1:0", None).await;
             let deadline = now_ts() + 3600;
@@ -1893,7 +1788,7 @@ pub(crate) mod tests {
             let wait = state.sharing.recheck(state.clone()).await;
             let cert = state.sharing.status().cert;
             state.sharing.shutdown().await;
-            if replacement == "mypod" {
+            if replacement == "1.1.1.1" {
                 assert!(at > 0, "queued issuance did not persist verification");
                 assert_eq!((failures, retry_at), (0, 0));
                 assert!(wait.unwrap_err() > Duration::from_secs(7100));
@@ -1921,7 +1816,7 @@ pub(crate) mod tests {
 
         reenable_with_queued_event(
             &state,
-            "otherpod",
+            "9.9.9.9",
             CertEvent::Failed {
                 kind: CertFailure::Unreachable,
             },
@@ -1947,7 +1842,7 @@ pub(crate) mod tests {
     async fn reenable_with_queued_event(state: &AppState, replacement: &str, event: CertEvent) {
         // Stand in for the retiring listener at the certificate event boundary.
         let runtime = state.sharing.clone();
-        *runtime.meta.write().unwrap() = read_metadata(&state.pool, "mypod").await.unwrap();
+        *runtime.meta.write().unwrap() = read_metadata(&state.pool).await.unwrap();
         *runtime.accept_certificates.lock().await = true;
         let (failed, failure) = tokio::sync::oneshot::channel();
         let (queued, waiting) = tokio::sync::oneshot::channel();
@@ -1962,8 +1857,8 @@ pub(crate) mod tests {
             record.await;
         });
         *runtime.workers.lock().await = Some(Workers {
-            dns: tokio::spawn(std::future::pending()),
-            recheck_dns: Default::default(),
+            network: tokio::spawn(std::future::pending()),
+            recheck_network: Default::default(),
             https: Some(Https {
                 handle: Handle::new(),
                 task: cert_worker,
@@ -1974,7 +1869,23 @@ pub(crate) mod tests {
         // Hold the sole connection until enable acquires its certificate guard
         // and the retiring worker tries to record its failure behind that guard.
         let conn = state.pool.acquire().await.unwrap();
-        let enable = runtime.enable(state.clone(), replacement.into(), TOKEN.into());
+        let generation = runtime
+            .workers
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .recheck_network
+            .clone();
+        let enable = async {
+            if replacement == "1.1.1.1" {
+                runtime.enable(state.clone()).await
+            } else {
+                runtime
+                    .readdress(state.clone(), replacement.parse().unwrap(), generation)
+                    .await
+            }
+        };
         tokio::pin!(enable);
         assert!(futures_util::poll!(&mut enable).is_pending());
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1997,52 +1908,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn recheck_updates_dns_during_certificate_backoff() {
+    async fn recheck_refreshes_network_during_certificate_backoff() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = fixture(dir.path(), "127.0.0.1:0", None).await;
-        let ca = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let cfg = Arc::make_mut(&mut state.cfg);
-        cfg.acme_directory = format!("https://{}/directory", ca.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        cfg.duckdns_update_url = format!("http://{}/update", dns.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let (tx, mut requests) = mpsc::unbounded_channel();
-        let dns_task = tokio::spawn(async move {
-            axum::serve(
-                dns,
-                Router::new().route(
-                    "/update",
-                    get(move || {
-                        let tx = tx.clone();
-                        async move {
-                            let _ = tx.send(());
-                            "OK"
-                        }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-        });
+        let network = fake([FIRST]);
+        let (state, ca) = ca_setup(dir.path(), network.clone()).await;
         let deadline = (now_ts() + 3600).to_string();
         seed(&state, &[(FAILURES, "3"), (RETRY_AT, &deadline)]).await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), requests.recv())
-                .await
-                .unwrap(),
-            Some(())
-        );
+        wait_for_discoveries(&network, 1).await;
         let wait = state.sharing.recheck(state.clone()).await.unwrap_err();
-        let refresh = tokio::time::timeout(Duration::from_secs(2), requests.recv()).await;
+        wait_for_discoveries(&network, 2).await;
         let early_attempt = tokio::time::timeout(Duration::from_millis(200), ca.accept()).await;
         state.sharing.shutdown().await;
-        dns_task.abort();
         assert!(wait > Duration::from_secs(3000));
-        assert_eq!(refresh.expect("recheck did not refresh DNS"), Some(()));
+        assert_eq!(network.echo_flags(), [false, true]);
         assert!(
             early_attempt.is_err(),
             "recheck contacted ACME before the deadline"
@@ -2212,11 +2091,7 @@ pub(crate) mod tests {
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
         assert!(!state.sharing.status().enabled);
         assert!(!state.sharing.status().port_in_use);
-        assert!(state
-            .sharing
-            .enable(state.clone(), "mypod".into(), TOKEN.into())
-            .await
-            .is_err());
+        assert!(state.sharing.enable(state.clone()).await.is_err());
         assert_eq!(
             settings::get(&state.pool, "sharing_enabled")
                 .await
