@@ -35,4 +35,11 @@ test('matches normalized origins and preserves the raw suffix', () {
     'https://1.1.1.1:444/feed/a.xml', 'https://9.9.9.9/feed/b.xml']);
   expect(r.changed, 2);
 });
+test('preserves a backslash path boundary when rewriting', () {
+  final r = rewriteFeedOrigins(
+    [r'https://1.1.1.1\feed/a.xml?x=1'],
+    ['https://1.1.1.1'], 'https://9.9.9.9');
+  expect(r.urls, [r'https://9.9.9.9\feed/a.xml?x=1']);
+  expect(r.changed, 1);
+});
 }

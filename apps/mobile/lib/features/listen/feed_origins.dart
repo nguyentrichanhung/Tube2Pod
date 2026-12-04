@@ -18,7 +18,7 @@
         if (origin != current && old != null && old.hasAuthority &&
             old.userInfo.isEmpty && uri.scheme == old.scheme &&
             uri.host == old.host && uri.port == old.port) {
-          final authorityEnd = url.indexOf(RegExp(r'[/?#]'), url.indexOf('//') + 2);
+          final authorityEnd = url.indexOf(RegExp(r'[\\/?#]'), url.indexOf('//') + 2);
           final suffix = authorityEnd == -1 ? '' : url.substring(authorityEnd);
           rewritten = '$current$suffix';
           changed++;
