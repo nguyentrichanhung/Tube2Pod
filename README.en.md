@@ -109,7 +109,7 @@ If UPnP is unavailable or cannot open the port, manually forward TCP `443 → <L
 
 Enable the feed and test feed, artwork, playback and seeking over 4G/5G or another outside network. Home Wi-Fi may fail to open the public link if the router lacks NAT loopback; localhost does not prove Internet access. CGNAT or double NAT can prevent incoming connections: ask your ISP for public IPv4. An IP mismatch can be caused by a VPN and does not itself block certificate issuance.
 
-When the IP changes, the old link stops working: send listeners the new link. The mobile app updates home feeds when it reconnects. When upgrading from legacy Duck DNS sharing, built-in sharing is disabled; select **Bật chia sẻ** again and send listeners the new link. You may then delete your old Duck DNS subdomain. A full data-directory backup contains certificate keys, so keep it private; SQLite backups do not contain these keys.
+When the IP changes, the old link stops working: send listeners the new link. The mobile app updates home feeds when it reconnects. When upgrading from legacy hostname-based sharing, built-in sharing is disabled; select **Bật chia sẻ** again and send listeners the new link. Your old Duck DNS link will stop working, and you may delete your old subdomain. A full data-directory backup contains certificate keys, so keep it private; SQLite backups do not contain these keys.
 
 For a custom domain, use Caddy and set `PUBLIC_BASE_URL`; it takes priority over built-in sharing and relay. See the [HTTPS guide](deploy/direct-https.md).
 
