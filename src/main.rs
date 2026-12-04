@@ -108,10 +108,7 @@ async fn main() -> anyhow::Result<()> {
     let cleanup = cleanup::spawn(pool.clone(), cfg.clone());
 
     let identity = device::identity::Identity::load(&cfg.data_dir).await?;
-    let lan_addr: SocketAddr = get("BIND_LAN")
-        .unwrap_or_else(|| "0.0.0.0:8403".into())
-        .parse()
-        .context("invalid BIND_LAN")?;
+    let lan_addr = cfg.bind_lan;
     let _mdns = match device::lan::advertise(&identity.server_id, lan_addr.port()) {
         Ok(daemon) => Some(daemon),
         Err(error) => {

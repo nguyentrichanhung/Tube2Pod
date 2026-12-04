@@ -7,6 +7,7 @@ pub struct Config {
     pub bind_admin: String,
     pub bind_public: String,
     pub bind_sharing: SocketAddr,
+    pub bind_lan: SocketAddr,
     pub acme_directory: Url,
     pub public_ip_url: Url,
     pub bind_owner: String,
@@ -40,23 +41,41 @@ impl Config {
             })
             .transpose()?;
 
+        let bind_admin = value("BIND_ADMIN", Some("127.0.0.1:8400")).unwrap();
+        let bind_public = value("BIND_PUBLIC", Some("127.0.0.1:8401")).unwrap();
+        let bind_owner = value("BIND_OWNER", Some("127.0.0.1:8402")).unwrap();
+        let bind_lan: SocketAddr = value("BIND_LAN", Some("0.0.0.0:8403"))
+            .unwrap()
+            .parse()
+            .context("invalid BIND_LAN")?;
+        let bind_sharing: SocketAddr = value("BIND_SHARING", Some("0.0.0.0:8443"))
+            .unwrap()
+            .parse()
+            .context("invalid BIND_SHARING")?;
+        let port = bind_sharing.port();
+        anyhow::ensure!(bind_sharing.is_ipv4(), "BIND_SHARING needs an IPv4 address");
+        anyhow::ensure!(port != 0, "BIND_SHARING needs a fixed port");
+        anyhow::ensure!(
+            !(8400..=8403).contains(&port),
+            "BIND_SHARING uses a reserved port"
+        );
+        for (key, addr) in [
+            ("BIND_ADMIN", bind_admin.parse().ok()),
+            ("BIND_PUBLIC", bind_public.parse().ok()),
+            ("BIND_OWNER", bind_owner.parse().ok()),
+            ("BIND_LAN", Some(bind_lan)),
+        ] {
+            anyhow::ensure!(
+                !addr.is_some_and(|addr: SocketAddr| addr.port() == port),
+                "BIND_SHARING uses the same port as {key}"
+            );
+        }
         Ok(Self {
-            bind_admin: value("BIND_ADMIN", Some("127.0.0.1:8400")).unwrap(),
-            bind_public: value("BIND_PUBLIC", Some("127.0.0.1:8401")).unwrap(),
-            bind_owner: value("BIND_OWNER", Some("127.0.0.1:8402")).unwrap(),
-            bind_sharing: value("BIND_SHARING", Some("0.0.0.0:8443"))
-                .unwrap()
-                .parse::<std::net::SocketAddr>()
-                .context("invalid BIND_SHARING")
-                .and_then(|addr| {
-                    // The router guide must name the real port, so the OS may not pick one.
-                    anyhow::ensure!(addr.port() != 0, "BIND_SHARING needs a fixed port");
-                    anyhow::ensure!(
-                        !(8400..=8403).contains(&addr.port()),
-                        "BIND_SHARING uses a reserved port"
-                    );
-                    Ok(addr)
-                })?,
+            bind_admin,
+            bind_public,
+            bind_owner,
+            bind_lan,
+            bind_sharing,
             acme_directory: Url::parse(
                 &value(
                     "ACME_DIRECTORY",
@@ -118,6 +137,22 @@ mod tests {
             let addr = format!("0.0.0.0:{port}");
             assert!(Config::from_lookup(env(&[("BIND_SHARING", &addr)])).is_err());
         }
+    }
+
+    #[test]
+    fn c1_sharing_bind_rejects_custom_service_ports_and_ipv6() {
+        for (key, bind) in [
+            ("BIND_ADMIN", "127.0.0.1:9443"),
+            ("BIND_PUBLIC", "127.0.0.1:9443"),
+            ("BIND_OWNER", "[::1]:9443"),
+            ("BIND_LAN", "0.0.0.0:9443"),
+        ] {
+            assert!(
+                Config::from_lookup(env(&[("BIND_SHARING", "0.0.0.0:9443"), (key, bind)])).is_err(),
+                "{key}"
+            );
+        }
+        assert!(Config::from_lookup(env(&[("BIND_SHARING", "[::]:9443")])).is_err());
     }
 
     #[test]

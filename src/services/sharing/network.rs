@@ -29,6 +29,7 @@ pub enum Mapping {
     PermanentOnly,
     Conflict,
     Failed(String),
+    ListenerUnavailable,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -37,11 +38,19 @@ pub struct Discovery {
     pub lan: Option<Ipv4Addr>,
     pub mapping: Mapping,
     pub nat: NatState,
+    pub(crate) gateway: Option<Gateway<Tokio>>,
 }
 
 #[async_trait]
 pub trait Network: Send + Sync {
     async fn discover(&self, check_echo: bool) -> Discovery;
+    async fn maintain(&self, discovery: &Discovery, bound: Option<SocketAddr>) -> Mapping {
+        if bound.is_some() {
+            discovery.mapping.clone()
+        } else {
+            Mapping::ListenerUnavailable
+        }
+    }
     async fn release(&self);
 }
 
@@ -257,7 +266,6 @@ impl Network for Igd {
                 ..Default::default()
             };
         }
-        let mut owned = self.attempt.lock().await;
         let direct = direct_ip(
             if_addrs::get_if_addrs()
                 .unwrap_or_default()
@@ -271,15 +279,16 @@ impl Network for Igd {
             IpAddr::V4(ip) => Some(ip),
             _ => None,
         });
-        let (wan, mapping) = if let Some(ip) = direct {
-            (Some(ip), Mapping::Direct)
+        let (wan, mapping, gateway) = if let Some(ip) = direct {
+            lan = Some(ip);
+            (Some(ip), Mapping::Direct, None)
         } else {
             let options = SearchOptions {
                 timeout: Some(Duration::from_secs(3)),
                 ..Default::default()
             };
             match search_gateway(options).await {
-                Err(_) => (None, Mapping::NoGateway),
+                Err(_) => (None, Mapping::NoGateway, None),
                 Ok(gateway) => {
                     let wan = gateway_request(gateway.get_external_ip())
                         .await
@@ -300,12 +309,11 @@ impl Network for Igd {
                             _ => None,
                         });
                     lan = route_lan.or(lan);
-                    let mapping = if let Some(ip) = route_lan {
-                        self.map_port(&mut owned, gateway, ip).await
+                    if route_lan.is_some() {
+                        (wan, Mapping::Unknown, Some(gateway))
                     } else {
-                        Mapping::Failed("Cannot determine gateway LAN address".into())
-                    };
-                    (wan, mapping)
+                        (wan, Mapping::ListenerUnavailable, None)
+                    }
                 }
             }
         };
@@ -320,6 +328,31 @@ impl Network for Igd {
             lan,
             mapping,
             nat,
+            gateway,
+        }
+    }
+
+    async fn maintain(&self, discovery: &Discovery, bound: Option<SocketAddr>) -> Mapping {
+        let compatible = bound.is_some_and(|addr| {
+            addr.is_ipv4()
+                && addr.port() == self.local_port
+                && !(8400..=8403).contains(&addr.port())
+                && discovery
+                    .lan
+                    .is_none_or(|ip| addr.ip().is_unspecified() || addr.ip() == ip)
+        });
+        if compatible {
+            if let (Some(gateway), Some(ip)) = (&discovery.gateway, discovery.lan) {
+                return self
+                    .map_port(&mut *self.attempt.lock().await, gateway.clone(), ip)
+                    .await;
+            }
+        }
+        self.release().await;
+        if compatible {
+            discovery.mapping.clone()
+        } else {
+            Mapping::ListenerUnavailable
         }
     }
 
@@ -390,7 +423,7 @@ impl Network for FakeNetwork {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
@@ -418,13 +451,27 @@ mod tests {
         }
     }
 
-    type RouterRule = Option<(Ipv4Addr, &'static str)>;
-    type RouterState = std::sync::Arc<std::sync::Mutex<RouterRule>>;
+    pub(crate) type RouterRule = Option<(Ipv4Addr, &'static str)>;
+    pub(crate) type RouterState = std::sync::Arc<std::sync::Mutex<RouterRule>>;
 
     async fn mock_gateway(
         initial: RouterRule,
         stall_add: bool,
     ) -> (Gateway<Tokio>, RouterState, tokio::task::JoinHandle<()>) {
+        let (gateway, state, _, server) = mock_gateway_at(initial, stall_add, 8443).await;
+        (gateway, state, server)
+    }
+
+    pub(crate) async fn mock_gateway_at(
+        initial: RouterRule,
+        stall_add: bool,
+        port: u16,
+    ) -> (
+        Gateway<Tokio>,
+        RouterState,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use axum::{
             http::{HeaderMap, StatusCode},
             routing::post,
@@ -434,8 +481,11 @@ mod tests {
         let state: RouterState = Default::default();
         *state.lock().unwrap() = initial;
         let rule = state.clone();
+        let adds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = adds.clone();
         let app = Router::new().route("/", post(move |headers: HeaderMap, body: String| {
             let rule = rule.clone();
+            let count = count.clone();
             async move {
                 assert!(body.contains("<NewExternalPort>443</NewExternalPort>"));
                 assert!(body.contains("<NewProtocol>TCP</NewProtocol>"));
@@ -444,7 +494,7 @@ mod tests {
                     "GetSpecificPortMappingEntry" => match *rule.lock().unwrap() {
                         Some((ip, description)) => (StatusCode::OK, format!(
                             "<u:GetSpecificPortMappingEntryResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">\
-                             <NewInternalPort>8443</NewInternalPort><NewInternalClient>{ip}</NewInternalClient>\
+                             <NewInternalPort>{port}</NewInternalPort><NewInternalClient>{ip}</NewInternalClient>\
                              <NewEnabled>1</NewEnabled><NewPortMappingDescription>{description}</NewPortMappingDescription>\
                              <NewLeaseDuration>3600</NewLeaseDuration></u:GetSpecificPortMappingEntryResponse>"
                         )),
@@ -453,6 +503,8 @@ mod tests {
                             </UPnPError></detail></s:Fault>".into()),
                     },
                     "AddPortMapping" => {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        assert!(body.contains(&format!("<NewInternalPort>{port}</NewInternalPort>")));
                         assert!(body.contains("<NewLeaseDuration>3600</NewLeaseDuration>"));
                         assert!(body.contains("<NewPortMappingDescription>Tube2Pod</NewPortMappingDescription>"));
                         let ip = body.split_once("<NewInternalClient>").unwrap().1
@@ -523,7 +575,31 @@ mod tests {
             provider: Tokio,
         };
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (gateway, state, server)
+        (gateway, state, adds, server)
+    }
+
+    pub(crate) struct GatewayNetwork {
+        pub gateway: Gateway<Tokio>,
+        pub igd: Igd,
+        pub lan: Ipv4Addr,
+    }
+
+    #[async_trait]
+    impl Network for GatewayNetwork {
+        async fn discover(&self, _: bool) -> Discovery {
+            Discovery {
+                ip: Some(Ipv4Addr::new(1, 1, 1, 1)),
+                lan: Some(self.lan),
+                gateway: Some(self.gateway.clone()),
+                ..Default::default()
+            }
+        }
+        async fn maintain(&self, discovery: &Discovery, bound: Option<SocketAddr>) -> Mapping {
+            self.igd.maintain(discovery, bound).await
+        }
+        async fn release(&self) {
+            self.igd.release().await;
+        }
     }
 
     #[tokio::test]

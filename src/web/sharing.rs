@@ -142,6 +142,7 @@ pub(super) fn change_message(change: &AddressChange) -> String {
 
 fn mapping_message(mapping: &Mapping, port: u16) -> (String, bool) {
     let (message, manual) = match mapping {
+        Mapping::ListenerUnavailable => ("Không thể chuyển tiếp tới cổng chia sẻ HTTPS đang dùng cấu hình này.".into(), false),
         Mapping::Unknown => ("Đang chờ kiểm tra router.".into(), false),
         Mapping::Mapped => ("Đã tự mở cổng 443 trên router.".into(), false),
         Mapping::Direct => (format!("Máy có IP công khai trực tiếp. Mở cổng 443 trên tường lửa của máy và chuyển về cổng {port}."), false),
@@ -538,15 +539,15 @@ mod tests {
                 let mut state = fixture(dir.path(), bind, None).await;
                 state.sharing = Default::default();
                 state.sharing.set_network(FakeNetwork::new(vec![Discovery {
-                    ip: None,
+                    ip: Some([1, 1, 1, 1].into()),
                     lan: Some([192, 168, 7, 9].into()),
                     mapping: mapping.clone(),
                     nat: nat.clone(),
+                    ..Default::default()
                 }]));
                 state.sharing.enable(state.clone()).await.unwrap();
                 let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
                 assert!(html.contains(message), "{mapping:?}: {html}");
-                assert!(html.contains("Chưa xác định được IP công khai của mạng nhà."));
                 assert_eq!(html.contains("Mở cổng trên router"), manual);
                 if manual {
                     let expected = if bind.starts_with("127") {

@@ -25,7 +25,10 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr, TcpListener},
     path::Path,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock, RwLock,
+    },
     time::Duration,
 };
 use tokio::{
@@ -135,6 +138,10 @@ struct NetworkRefresh {
     // Order check publication against address commits without holding up discovery I/O.
     publication: Mutex<()>,
     stop: Notify,
+    retiring: AtomicBool,
+    // Serialize lease writes with listener failure reconciliation.
+    bound: Mutex<Option<SocketAddr>>,
+    latest_probe: RwLock<Option<Discovery>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -187,6 +194,7 @@ struct Workers {
     network: JoinHandle<()>,
     recheck_network: Arc<NetworkRefresh>,
     https: Option<Https>,
+    socket: Option<TcpListener>,
 }
 
 struct Https {
@@ -363,7 +371,9 @@ impl Runtime {
                 Self::migrate_legacy(&state.pool, &state.cfg.data_dir).await?;
                 settings::set_many(&state.pool, &[(ENABLED, "1")]).await?;
             }
-            Self::stop_workers(&mut workers).await;
+            if workers.is_some() {
+                runtime.stop_workers(&mut workers, false).await;
+            }
             // Same-IP events queued by the retiring worker remain authoritative.
             let metadata = read_metadata(&state.pool).await?;
             *workers = Some(runtime.activate(&state, metadata, true, false).await);
@@ -386,8 +396,9 @@ impl Runtime {
                 state.cfg.bind_sharing.port(),
             ))
         });
-        let (ip, network_state) = discover(&**network, check_echo).await;
-        metadata.status.network = network_state;
+        let discovery = network.discover(check_echo).await;
+        let ip = discovery.ip;
+        metadata.status.network = network_state(&discovery, Mapping::Unknown);
         if let Some(ip) = ip.filter(|_| metadata.status.address.is_none()) {
             match save_address(
                 &state.pool,
@@ -398,31 +409,59 @@ impl Runtime {
             .await
             {
                 Ok(saved) => metadata = saved,
-                // Enable is already durable. Keep renewing the mapping and retry the write
-                // at the next check, without starting HTTPS or publishing an unsaved address.
+                // Enable is already durable. Retry the write at the next check without
+                // opening the router, starting HTTPS, or publishing an unsaved address.
                 Err(error) => tracing::error!(%error, "Không lưu được địa chỉ chia sẻ mới."),
             }
         }
         let address = metadata.status.address;
         *self.meta.write().unwrap() = metadata;
         *self.accept_certificates.lock().await = true;
-        self.start(state, address, ip, check_now)
+        self.start(state, address, ip, check_now, None, Some(discovery))
+            .await
     }
 
-    fn start(
+    async fn start(
+        self: &Arc<Self>,
+        state: &AppState,
+        address: Option<Ipv4Addr>,
+        pending: Option<Ipv4Addr>,
+        check_now: bool,
+        mut socket: Option<TcpListener>,
+        initial: Option<Discovery>,
+    ) -> Workers {
+        let recheck_network = Arc::new(NetworkRefresh::default());
+        let listener = address.and_then(|_| self.prepare_listener(state, &mut socket));
+        *recheck_network.bound.lock().await = listener
+            .as_ref()
+            .and_then(|socket| socket.local_addr().ok());
+        if let Some(discovery) = initial {
+            self.update_network(&recheck_network, discovery).await;
+        }
+        let https = address.zip(listener).map(|(ip, listener)| {
+            self.start_https(state, ip, check_now, listener, recheck_network.clone())
+        });
+        let network = self.start_network(state, address, pending, recheck_network.clone());
+        Workers {
+            network,
+            recheck_network,
+            https,
+            socket,
+        }
+    }
+
+    fn start_network(
         self: &Arc<Self>,
         state: &AppState,
         address: Option<Ipv4Addr>,
         mut pending: Option<Ipv4Addr>,
-        check_now: bool,
-    ) -> Workers {
-        let recheck_network = Arc::new(NetworkRefresh::default());
-        let refresh = recheck_network.clone();
+        refresh: Arc<NetworkRefresh>,
+    ) -> JoinHandle<()> {
         let runtime = self.clone();
         let app = state.clone();
         let network = self.network.get().expect("network initialized").clone();
         let mut next_check = Instant::now() + CHECK_INTERVAL;
-        let network = tokio::spawn(async move {
+        tokio::spawn(async move {
             let mut last = 0;
             loop {
                 tokio::select! {
@@ -435,8 +474,9 @@ impl Runtime {
                 }
                 let covered = refresh.begin();
                 let manual = covered > last;
-                let (ip, network) = discover(&*network, manual).await;
-                runtime.meta.write().unwrap().status.network = network;
+                let discovery = network.discover(manual).await;
+                let ip = discovery.ip;
+                runtime.update_network(&refresh, discovery).await;
                 let previous = std::mem::replace(&mut pending, ip);
                 let candidate = ip.filter(|ip| {
                     address != Some(*ip) && (address.is_none() || previous == Some(*ip))
@@ -457,13 +497,7 @@ impl Runtime {
                 last = covered;
                 next_check = Instant::now() + CHECK_INTERVAL;
             }
-        });
-        let https = address.and_then(|ip| self.start_https(state, ip, check_now));
-        Workers {
-            network,
-            recheck_network,
-            https,
-        }
+        })
     }
 
     async fn readdress(
@@ -510,26 +544,40 @@ impl Runtime {
         *accepting = false;
         drop(publication);
         drop(accepting);
-        Self::stop_workers(workers).await;
+        let socket = self.stop_workers(workers, true).await;
         metadata.status.network = self.status().network;
+        let probe = if metadata.status.network.mapping == Mapping::ListenerUnavailable {
+            generation.latest_probe.read().unwrap().clone()
+        } else {
+            None
+        };
         *self.meta.write().unwrap() = metadata;
         *self.accept_certificates.lock().await = true;
-        *workers = Some(self.start(state, Some(ip), None, false));
+        *workers = Some(
+            self.start(state, Some(ip), None, false, socket, probe)
+                .await,
+        );
         Ok(())
     }
 
-    fn start_https(
-        self: &Arc<Self>,
+    fn prepare_listener(
+        &self,
         state: &AppState,
-        ip: Ipv4Addr,
-        check_now: bool,
-    ) -> Option<Https> {
-        let listener = TcpListener::bind(state.cfg.bind_sharing).and_then(|listener| {
-            listener.set_nonblocking(true)?;
-            Ok(listener)
-        });
-        let listener = match listener {
-            Ok(listener) => listener,
+        reservation: &mut Option<TcpListener>,
+    ) -> Option<TcpListener> {
+        let listener = (|| {
+            if reservation.is_none() {
+                let listener = TcpListener::bind(state.cfg.bind_sharing)?;
+                listener.set_nonblocking(true)?;
+                *reservation = Some(listener);
+            }
+            reservation.as_ref().unwrap().try_clone()
+        })();
+        match listener {
+            Ok(listener) => {
+                self.meta.write().unwrap().status.port_in_use = false;
+                Some(listener)
+            }
             Err(error) => {
                 let busy = error.kind() == io::ErrorKind::AddrInUse;
                 self.meta.write().unwrap().status.port_in_use = busy;
@@ -537,10 +585,19 @@ impl Runtime {
                     tracing::warn!(%error, "Không mở được cổng chia sẻ HTTPS.");
                     self.listener_failed();
                 }
-                return None;
+                None
             }
-        };
-        self.meta.write().unwrap().status.port_in_use = false;
+        }
+    }
+
+    fn start_https(
+        self: &Arc<Self>,
+        state: &AppState,
+        ip: Ipv4Addr,
+        check_now: bool,
+        listener: TcpListener,
+        generation: Arc<NetworkRefresh>,
+    ) -> Https {
         let handle = Handle::new();
         let (tx, mut rx) = mpsc::channel(4);
         let (retry_at, failures, cooldown) = {
@@ -584,14 +641,20 @@ impl Runtime {
             }
             if let Err(error) = outcome {
                 tracing::warn!(%error, "Không chạy được máy chủ chia sẻ HTTPS.");
+            }
+            if !generation.retiring.load(Ordering::Acquire) {
+                let mut bound = generation.bound.lock().await;
+                *bound = None;
                 runtime.listener_failed();
+                runtime.release_mapping().await;
+                runtime.meta.write().unwrap().status.network.mapping = Mapping::ListenerUnavailable;
             }
         });
-        Some(Https {
+        Https {
             handle,
             task: worker,
             recheck,
-        })
+        }
     }
 
     fn listener_failed(&self) {
@@ -707,9 +770,27 @@ impl Runtime {
             .as_ref()
             .map(|active| active.recheck_network.clone())
         {
+            let mut restart = None;
+            let active = workers.as_mut().expect("workers still active");
+            if active
+                .https
+                .as_ref()
+                .is_none_or(|https| https.task.is_finished())
+            {
+                if let Some(ip) = self.status().address {
+                    if let Some(listener) = self.prepare_listener(state, &mut active.socket) {
+                        *refresh.bound.lock().await = listener.local_addr().ok();
+                        restart = Some((ip, listener));
+                    }
+                }
+            }
             // Finish network discovery before asking ACME to validate.
             let refreshed = refresh.refresh().await;
             if let Some(decision) = refreshed.filter(|decision| decision.candidate.is_some()) {
+                if let Some((ip, listener)) = restart.take() {
+                    workers.as_mut().unwrap().https =
+                        Some(self.start_https(state, ip, false, listener, refresh.clone()));
+                }
                 if let Err(error) = self
                     .readdress_locked(state, workers, &refresh, decision)
                     .await
@@ -721,6 +802,10 @@ impl Runtime {
             let workers = workers.as_mut().expect("workers still active");
             let (cooldown, backoff) = certificate_wait();
             if refreshed.is_none() {
+                if let Some((ip, listener)) = restart {
+                    workers.https =
+                        Some(self.start_https(state, ip, false, listener, refresh.clone()));
+                }
                 tracing::warn!("Chưa kiểm tra được mạng; tạm chưa xin chứng chỉ.");
                 // The live worker's own deadline is exact; the saved one is in whole seconds.
                 let worker_wait = workers
@@ -744,8 +829,9 @@ impl Runtime {
             }
             // A wait gates certificate attempts, not serving the cached certificate.
             let wait = cooldown.max(backoff);
-            if let Some(ip) = self.status().address {
-                workers.https = self.start_https(state, ip, wait.is_zero());
+            if let Some((ip, listener)) = restart {
+                workers.https =
+                    Some(self.start_https(state, ip, wait.is_zero(), listener, refresh));
             }
             if !wait.is_zero() {
                 return Err(wait);
@@ -780,8 +866,7 @@ impl Runtime {
     ) -> AppResult<()> {
         settings::set_many(pool, &[(ENABLED, "0")]).await?;
         self.meta.write().unwrap().status.enabled = false;
-        Self::stop_workers(workers).await;
-        self.release_mapping().await;
+        self.stop_workers(workers, false).await;
         Ok(())
     }
 
@@ -819,8 +904,7 @@ impl Runtime {
         if let Err(error) = self
             .transition(|runtime, mut workers| async move {
                 runtime.meta.write().unwrap().status.enabled = false;
-                Self::stop_workers(&mut workers).await;
-                runtime.release_mapping().await;
+                runtime.stop_workers(&mut workers, false).await;
             })
             .await
         {
@@ -834,35 +918,54 @@ impl Runtime {
         }
     }
 
-    async fn stop_workers(workers: &mut Option<Workers>) {
-        if let Some(workers) = workers.take() {
-            // Drain discovery so release cannot race a mapping request in flight.
+    async fn update_network(&self, refresh: &NetworkRefresh, discovery: Discovery) {
+        let bound = refresh.bound.lock().await;
+        let network = self.network.get().expect("network initialized");
+        if !refresh.retiring.load(Ordering::Acquire) {
+            let mapping = network.maintain(&discovery, *bound).await;
+            self.meta.write().unwrap().status.network = network_state(&discovery, mapping);
+        }
+        *refresh.latest_probe.write().unwrap() = Some(discovery);
+    }
+
+    async fn stop_workers(
+        &self,
+        workers: &mut Option<Workers>,
+        keep_socket: bool,
+    ) -> Option<TcpListener> {
+        if let Some(mut workers) = workers.take() {
+            workers
+                .recheck_network
+                .retiring
+                .store(true, Ordering::Release);
             workers.recheck_network.stop.notify_one();
+            // Keep our exact TCP socket reserved until reconciled, or hand it to the next IP.
+            let _ = workers.network.await;
+            if !keep_socket {
+                self.release_mapping().await;
+                workers.socket = None;
+            }
             if let Some(https) = workers.https {
                 https.handle.shutdown();
                 let _ = https.task.await;
             }
-            let _ = workers.network.await;
+            workers.socket
+        } else {
+            if !keep_socket {
+                self.release_mapping().await;
+            }
+            None
         }
     }
 }
 
-async fn discover(network: &dyn Network, check_echo: bool) -> (Option<Ipv4Addr>, NetworkState) {
-    let Discovery {
-        ip,
-        lan,
+fn network_state(discovery: &Discovery, mapping: Mapping) -> NetworkState {
+    NetworkState {
+        checked_at: now_ts(),
+        lan: discovery.lan,
         mapping,
-        nat,
-    } = network.discover(check_echo).await;
-    (
-        ip,
-        NetworkState {
-            checked_at: now_ts(),
-            lan,
-            mapping,
-            nat,
-        },
-    )
+        nat: discovery.nat.clone(),
+    }
 }
 
 async fn save_address(
@@ -1208,6 +1311,74 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn c1_busy_or_mismatched_listener_never_writes_a_router_rule() {
+        use super::super::network::tests::{mock_gateway_at, GatewayNetwork};
+        use std::sync::atomic::Ordering::SeqCst;
+        for occupied in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = socket.local_addr().unwrap();
+            let lan = if occupied {
+                Ipv4Addr::LOCALHOST
+            } else {
+                Ipv4Addr::new(127, 0, 0, 2)
+            };
+            let (gateway, rule, adds, server) = mock_gateway_at(None, false, addr.port()).await;
+            let network = Arc::new(GatewayNetwork {
+                gateway,
+                igd: Igd::new("http://127.0.0.1:9".parse().unwrap(), addr.port()),
+                lan,
+            });
+            let state = setup(dir.path(), &addr.to_string(), None, network).await;
+            let socket = occupied.then_some(socket);
+            state.sharing.enable(state.clone()).await.unwrap();
+            next_check(&state).await;
+            assert_eq!(state.sharing.status().port_in_use, occupied);
+            assert_eq!(adds.load(SeqCst), 0, "occupied: {occupied}");
+            assert_eq!(*rule.lock().unwrap(), None);
+            state.sharing.shutdown().await;
+            drop(socket);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn c1_listener_exit_reconciles_owned_rule_without_renewing() {
+        use super::super::network::tests::{mock_gateway_at, GatewayNetwork};
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (gateway, rule, adds, server) = mock_gateway_at(None, false, addr.port()).await;
+        let network = Arc::new(GatewayNetwork {
+            gateway,
+            igd: Igd::new("http://127.0.0.1:9".parse().unwrap(), addr.port()),
+            lan: Ipv4Addr::LOCALHOST,
+        });
+        let state = setup(dir.path(), &addr.to_string(), None, network).await;
+        drop(socket);
+        state.sharing.enable(state.clone()).await.unwrap();
+        assert!(!state.sharing.status().port_in_use);
+        assert_eq!(adds.load(SeqCst), 1);
+        {
+            let mut workers = state.sharing.workers.lock().await;
+            let https = workers.as_mut().unwrap().https.as_mut().unwrap();
+            https.handle.shutdown();
+            (&mut https.task).await.unwrap();
+            assert_eq!(
+                *rule.lock().unwrap(),
+                None,
+                "listener exit must reconcile the lease"
+            );
+            workers.as_mut().unwrap().https = None;
+        }
+        next_check(&state).await;
+        assert_eq!(adds.load(SeqCst), 1, "must not renew after listener exit");
+        state.sharing.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn port_in_use_is_reported_not_fatal() {
         let dir = tempfile::tempdir().unwrap();
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1216,7 +1387,7 @@ pub(crate) mod tests {
         state.sharing.enable(state.clone()).await.unwrap();
         let status = state.sharing.status();
         assert!(status.port_in_use);
-        assert_eq!(status.network.mapping, Mapping::Mapped);
+        assert_eq!(status.network.mapping, Mapping::ListenerUnavailable);
         state.sharing.forget(&state.pool, dir.path()).await.unwrap();
         assert!(!dir.path().join("sharing").exists());
         assert!(!state.sharing.status().enabled);
@@ -1407,6 +1578,7 @@ pub(crate) mod tests {
                 retiring.stop.notified().await;
             }),
             recheck_network,
+            socket: None,
             https: Some(Https {
                 handle: Handle::new(),
                 task: tokio::spawn(async {
@@ -2107,6 +2279,7 @@ pub(crate) mod tests {
         *runtime.workers.lock().await = Some(Workers {
             network: tokio::spawn(async move { retiring.stop.notified().await }),
             recheck_network,
+            socket: None,
             https: Some(Https {
                 handle: Handle::new(),
                 task: cert_worker,
@@ -2383,7 +2556,11 @@ pub(crate) mod tests {
         let state = setup(dir.path(), &addr.to_string(), None, network).await;
         state.sharing.enable(state.clone()).await.unwrap();
         assert!(state.sharing.status().enabled);
-        assert_eq!(state.sharing.status().network.mapping, Mapping::NoGateway);
+        assert_eq!(
+            state.sharing.status().network.mapping,
+            Mapping::ListenerUnavailable
+        );
+        assert!(state.sharing.status().network.checked_at > 0);
         assert!(state.sharing.public_origin().is_none());
         assert!(TcpListener::bind(addr).is_ok());
         state.sharing.shutdown().await;
@@ -2582,7 +2759,10 @@ pub(crate) mod tests {
             .unwrap()
             .is_none());
         assert!(state.sharing.status().enabled);
-        assert_eq!(state.sharing.status().network.mapping, Mapping::Mapped);
+        assert_eq!(
+            state.sharing.status().network.mapping,
+            Mapping::ListenerUnavailable
+        );
         assert!(state.sharing.public_origin().is_none());
         assert!(state
             .sharing
