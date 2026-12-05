@@ -5,13 +5,24 @@ use ring::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
+    fs,
+    io::{self, BufReader},
     path::{Path, PathBuf},
 };
 use url::Url;
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::{
+    fs::{MetadataExt, OpenOptionsExt},
+    io::AsRawHandle,
+};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT,
+};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
@@ -52,28 +63,87 @@ fn channel_path(data_dir: &Path, device_id: &str) -> io::Result<PathBuf> {
     Ok(data_dir.join("notify").join(format!("{device_id}.json")))
 }
 
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(dir)?;
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return true;
+    }
+    metadata.file_type().is_symlink()
+}
+
+fn check_private_dir(dir: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(dir)?;
-    if !metadata.is_dir() {
+    if !metadata.is_dir() || is_link(&metadata) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid notify directory",
         ));
     }
     #[cfg(unix)]
-    if metadata.permissions().mode() & 0o777 != 0o700 {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    if metadata.permissions().mode() & 0o7777 != 0o700 {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)?
+            .set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
 
+fn check_regular_file(metadata: &fs::Metadata) -> io::Result<()> {
+    if !metadata.is_file() || is_link(metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid notify channel file",
+        ));
+    }
+    #[cfg(unix)]
+    if metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "linked notify channel file",
+        ));
+    }
+    Ok(())
+}
+
+fn open_channel_file(path: &Path) -> io::Result<fs::File> {
+    check_regular_file(&fs::symlink_metadata(path)?)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options.open(path)?;
+    check_regular_file(&file.metadata()?)?;
+    #[cfg(windows)]
+    {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file handle is live and the output buffer has the required type.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.nNumberOfLinks != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "linked notify channel file",
+            ));
+        }
+    }
+    Ok(file)
+}
+
 fn read_channel(path: &Path) -> io::Result<Channel> {
-    let channel: Channel = serde_json::from_slice(&fs::read(path)?)?;
+    let file = open_channel_file(path)?;
+    #[cfg(unix)]
+    if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "notify channel file must have mode 0600",
+        ));
+    }
+    let channel: Channel = serde_json::from_reader(BufReader::new(file))?;
     if !channel
         .topic
         .strip_prefix("t2p-")
@@ -90,7 +160,12 @@ fn read_channel(path: &Path) -> io::Result<Channel> {
 pub fn channel_for(data_dir: &Path, device_id: &str) -> io::Result<Channel> {
     let path = channel_path(data_dir, device_id)?;
     let dir = path.parent().expect("channel file is under notify");
-    create_private_dir(dir)?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir)?;
+    check_private_dir(dir)?;
     match read_channel(&path) {
         Ok(channel) => return Ok(channel),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -117,14 +192,20 @@ pub fn channel_for(data_dir: &Path, device_id: &str) -> io::Result<Channel> {
 }
 
 pub fn remove_channel(data_dir: &Path, device_id: &str) -> io::Result<()> {
-    match fs::remove_file(channel_path(data_dir, device_id)?) {
+    let path = channel_path(data_dir, device_id)?;
+    let result = check_private_dir(&data_dir.join("notify")).and_then(|()| {
+        drop(open_channel_file(&path)?);
+        fs::remove_file(path)
+    });
+    match result {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
 }
 
 pub fn channels(data_dir: &Path) -> io::Result<Vec<(String, Channel)>> {
-    let entries = match fs::read_dir(data_dir.join("notify")) {
+    let dir = data_dir.join("notify");
+    let entries = match check_private_dir(&dir).and_then(|()| fs::read_dir(dir)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -136,7 +217,7 @@ pub fn channels(data_dir: &Path) -> io::Result<Vec<(String, Channel)>> {
         let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
             continue;
         };
-        if !valid_device_id(id) || !entry.file_type()?.is_file() {
+        if !valid_device_id(id) {
             continue;
         }
         match read_channel(&entry.path()) {
@@ -193,6 +274,13 @@ pub fn open(channel: &Channel, message: &str) -> Option<Payload> {
     serde_json::from_slice(plaintext).ok()
 }
 
+/// Builds the dedicated ntfy client, overriding any redirect policy on the builder.
+pub fn publisher_client(builder: reqwest::ClientBuilder) -> reqwest::Result<reqwest::Client> {
+    builder.redirect(reqwest::redirect::Policy::none()).build()
+}
+
+/// Sends directly to each topic. `client` must be built by [`publisher_client`]:
+/// reqwest configures redirects per client, not per request.
 pub async fn publish(
     client: &reqwest::Client,
     ntfy: &Url,
@@ -214,13 +302,12 @@ pub async fn publish(
             Err(()) => return Delivery::Failed("invalid ntfy base URL".into()),
         }
         let error = match client
-            .post(url.clone())
+            .post(url)
             .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
             .body(seal(&channel, payload))
             .send()
             .await
         {
-            Ok(response) if response.url() != &url => "ntfy redirected the POST".into(),
             Ok(response) if response.status().is_success() => continue,
             Ok(response) => format!("ntfy returned HTTP {}", response.status().as_u16()),
             // A reqwest error can include the URL, which contains the secret topic.
@@ -398,6 +485,55 @@ mod tests {
         assert_eq!(fs::read(outside).unwrap(), b"keep me");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn linked_store_is_rejected_by_all_operations() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        channel_for(outside.path(), "phone").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        symlink(outside.path().join("notify"), dir.path().join("notify")).unwrap();
+        assert!(channel_for(dir.path(), "phone").is_err());
+        assert!(channels(dir.path()).is_err());
+        assert!(remove_channel(dir.path(), "phone").is_err());
+        assert!(outside.path().join("notify/phone.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_channel_files_are_not_used_or_removed() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        channel_for(outside.path(), "phone").unwrap();
+        let target = outside.path().join("notify/phone.json");
+        let dir = tempfile::tempdir().unwrap();
+        channel_for(dir.path(), "active").unwrap();
+        let linked = dir.path().join("notify/linked.json");
+        symlink(&target, &linked).unwrap();
+        assert!(channel_for(dir.path(), "linked").is_err());
+        assert!(channels(dir.path()).is_err());
+        assert!(remove_channel(dir.path(), "linked").is_err());
+        fs::remove_file(&linked).unwrap();
+        fs::hard_link(&target, &linked).unwrap();
+        assert!(channel_for(dir.path(), "linked").is_err());
+        assert!(channels(dir.path()).is_err());
+        assert!(remove_channel(dir.path(), "linked").is_err());
+        assert!(target.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_private_existing_channel_is_never_read() {
+        let dir = tempfile::tempdir().unwrap();
+        channel_for(dir.path(), "phone").unwrap();
+        let path = dir.path().join("notify/phone.json");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(channel_for(dir.path(), "phone").is_err());
+        assert!(channels(dir.path()).is_err());
+        remove_channel(dir.path(), "phone").unwrap();
+        assert!(!path.exists());
+    }
+
     type Posts = Arc<Mutex<Vec<(String, String)>>>;
 
     async fn fake_ntfy(first_status: StatusCode) -> (Url, Posts, tokio::task::JoinHandle<()>) {
@@ -425,11 +561,12 @@ mod tests {
     }
 
     fn local_client() -> reqwest::Client {
-        reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap()
+        publisher_client(
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(5)),
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -475,11 +612,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redirect_to_success_is_not_delivery() {
+    async fn redirect_is_not_followed() {
         use axum::{response::Redirect, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let redirected = requests.clone();
         let app = Router::new()
             .route("/{topic}", post(|| async { Redirect::to("/accepted") }))
-            .route("/accepted", get(|| async { StatusCode::NO_CONTENT }));
+            .route(
+                "/accepted",
+                get(move || async move {
+                    redirected.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::NO_CONTENT
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -487,7 +633,8 @@ mod tests {
         channel_for(dir.path(), "phone").unwrap();
         let result = publish(&local_client(), &url, dir.path(), &payload()).await;
         server.abort();
-        assert!(matches!(result, Delivery::Failed(_)), "got {result:?}");
+        assert_eq!(result, Delivery::Failed("ntfy returned HTTP 303".into()));
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
