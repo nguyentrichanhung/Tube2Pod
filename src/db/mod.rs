@@ -129,3 +129,6 @@ mod tests {
         assert_eq!(table, 0);
     }
 }
+
+#[allow(dead_code, reason = "wired in Task 5")]
+pub mod publish_events;

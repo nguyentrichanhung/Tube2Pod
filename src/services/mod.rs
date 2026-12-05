@@ -32,3 +32,6 @@ mod tests {
         assert_eq!(source_timeout(Some(41_099), 2), Duration::from_secs(20_549));
     }
 }
+
+#[allow(dead_code, reason = "wired in Task 5")]
+pub mod tunnel;
