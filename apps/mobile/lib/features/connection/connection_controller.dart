@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -88,7 +89,22 @@ class ConnectionController extends ChangeNotifier {
     return jsonDecode(utf8.decode(result.body));
   }
 
-  Future<void> pair(PairEnvelopeV1 envelope) async {
+  Future<void> _operationTail = Future.value();
+  Future<T> synchronize<T>(Future<T> Function() action) async {
+    final previous = _operationTail;
+    final done = Completer<void>();
+    _operationTail = done.future;
+    try {
+      await previous;
+      return await action();
+    } finally {
+      done.complete();
+    }
+  }
+
+  Future<void> pair(PairEnvelopeV1 envelope) =>
+      synchronize(() => _pair(envelope));
+  Future<void> _pair(PairEnvelopeV1 envelope) async {
     final response = await transport.request(
       HomeEndpoint(
         uri: envelope.lanUri.resolve('/v1/pair'),
@@ -124,6 +140,7 @@ class ConnectionController extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('notify_rev');
     await prefs.remove('home_public_origin');
+    await prefs.remove('notify_pending');
     serverId = envelope.serverId;
     serverKey = envelope.serverKey;
     lanUri = envelope.lanUri;
@@ -168,6 +185,9 @@ class ConnectionController extends ChangeNotifier {
       await prefs.reload();
       rethrow;
     }
+    if (publicOrigin != null && prefs.getString('home_public_origin') == null) {
+      await prefs.setString('home_public_origin', publicOrigin!);
+    }
     await _save();
     if (!remote) await _enrollNotifications();
     status = remote ? ConnectionStatus.remote : ConnectionStatus.lan;
@@ -185,7 +205,7 @@ class ConnectionController extends ChangeNotifier {
         jsonDecode(utf8.decode(response.body)) as Map<String, dynamic>,
       );
       if (channel.key.length != 32 ||
-          !RegExp(r'^t2p-[A-Za-z0-9_-]+$').hasMatch(channel.topic) ||
+          !RegExp(r'^t2p-[A-Za-z0-9_-]{21}[AQgw]$').hasMatch(channel.topic) ||
           !channel.url.hasAuthority ||
           !['http', 'https'].contains(channel.url.scheme) ||
           channel.url.userInfo.isNotEmpty ||
@@ -202,7 +222,8 @@ class ConnectionController extends ChangeNotifier {
     }
   }
 
-  Future<void> reconnect() async {
+  Future<void> reconnect() => synchronize(_reconnect);
+  Future<void> _reconnect() async {
     if (credential == null) {
       final saved = await storage.read(key: 'home');
       if (saved == null) return;

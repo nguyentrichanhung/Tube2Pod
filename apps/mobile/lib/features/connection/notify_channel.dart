@@ -108,6 +108,8 @@ Future<NotifyPayload?> latestPayload(
       final response = await request!.close();
       if (result.isCompleted) return;
       if (response.statusCode != 200) {
+        await response.listen((_) {}).cancel();
+        if (result.isCompleted) return;
         result.complete(null);
         return;
       }

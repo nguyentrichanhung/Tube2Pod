@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../features/connection/connection_controller.dart';
+import '../features/connection/notify_channel.dart';
+import '../features/listen/address_changed_screen.dart';
 import '../platform/home_transport.dart';
 import '../features/admin/admin_screen.dart';
 import '../features/listen/listen_screen.dart';
@@ -63,15 +65,23 @@ class _Tube2PodAppState extends State<Tube2PodApp> {
 }
 
 class Home extends StatefulWidget {
-  const Home({super.key, required this.mode, required this.onMode});
+  const Home({
+    super.key,
+    required this.mode,
+    required this.onMode,
+    this.connection,
+    this.pollNotifications,
+  });
+  final ConnectionController? connection;
+  final Future<NotifyPayload?> Function(NotifyChannel, int)? pollNotifications;
   final ThemeMode mode;
   final ValueChanged<ThemeMode> onMode;
   @override
   State<Home> createState() => _HomeState();
 }
 
-class _HomeState extends State<Home> {
-  final connection = ConnectionController();
+class _HomeState extends State<Home> with WidgetsBindingObserver {
+  late final connection = widget.connection ?? ConnectionController();
   final player = HomePlayer();
   int tab = 0;
   List<dynamic> shows = [];
@@ -103,12 +113,20 @@ class _HomeState extends State<Home> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(checkNotifications());
     connection.addListener(changed);
     loadSubscriptions();
-    connection.reconnect().then((_) => refresh()).catchError((Object e) {
-      message(e);
-      loadPublic();
-    });
+    connection
+        .reconnect()
+        .then((_) async {
+          await refresh();
+          unawaited(checkNotifications());
+        })
+        .catchError((Object e) {
+          message(e);
+          loadPublic();
+        });
     timer = Timer.periodic(const Duration(seconds: 1), (_) async {
       if (!playing) return;
       try {
@@ -130,11 +148,154 @@ class _HomeState extends State<Home> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     timer?.cancel();
     player.close();
     connection.removeListener(changed);
     connection.dispose();
     super.dispose();
+  }
+
+  bool pollingNotifications = false;
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) unawaited(checkNotifications());
+  }
+
+  Future<void> checkNotifications() async {
+    if (pollingNotifications) return;
+    pollingNotifications = true;
+    try {
+      final changed = await connection.synchronize(() async {
+        final prefs = await SharedPreferences.getInstance();
+        var pending = prefs.getString('notify_pending');
+        if (pending == null) {
+          final saved = await connection.storage.read(key: 'notify_channel');
+          if (saved == null) return null;
+          final channel = NotifyChannel.fromJson(
+            jsonDecode(saved) as Map<String, dynamic>,
+          );
+          final rev = prefs.getInt('notify_rev') ?? 0;
+          final payload =
+              await (widget.pollNotifications?.call(channel, rev) ??
+                  latestPayload(channel, rev));
+          if (payload == null || payload.rev <= rev) return null;
+          final old =
+              prefs.getString('home_public_origin') ??
+              (prefs.getStringList('home_feed_origins') ?? []).firstOrNull;
+          pending = jsonEncode({
+            'old': old,
+            'origin': payload.origin,
+            'rev': payload.rev,
+          });
+          if (!await prefs.setString('notify_pending', pending)) {
+            await prefs.reload();
+            throw StateError('Không lưu được thay đổi');
+          }
+        }
+        final data = jsonDecode(pending) as Map<String, dynamic>;
+        final old = data['old'] as String?;
+        final origin = data['origin'] as String;
+        final rev = data['rev'] as int;
+        final previous = rewriteTail;
+        final done = Completer<void>();
+        rewriteTail = done.future;
+        try {
+          await previous;
+          final cached =
+              jsonDecode(prefs.getString('public_shows') ?? '[]') as List;
+          final changedShows = <AddressChangedShow>[];
+          for (final show in cached) {
+            if (show is! Map || show['public_feed_url'] is! String) continue;
+            final feed = show['public_feed_url'] as String;
+            final result = rewriteFeedOrigins([feed], [?old], origin);
+            if (result.changed > 0 ||
+                (Uri.tryParse(feed)?.hasAuthority == true &&
+                    Uri.parse(feed).origin == origin)) {
+              show['public_feed_url'] = result.urls.single;
+              changedShows.add(
+                AddressChangedShow(
+                  show['title']?.toString() ?? '',
+                  result.urls.single,
+                ),
+              );
+            }
+          }
+          final oldUrls = prefs.getStringList('subscribed_feed_urls') ?? [];
+          final result = rewriteFeedOrigins(oldUrls, [?old], origin);
+          for (final feed in oldUrls) {
+            final updated = rewriteFeedOrigins([feed], [?old], origin);
+            final uri = Uri.tryParse(feed);
+            if (updated.changed == 0 &&
+                !(uri?.hasAuthority == true && uri!.origin == origin)) {
+              continue;
+            }
+            final url = updated.urls.single;
+            if (changedShows.any((show) => show.url == url)) continue;
+            final matches = subscriptions.where(
+              (show) => show['public_feed_url'] == feed,
+            );
+            final title = matches.isEmpty
+                ? ''
+                : matches.first['title']?.toString() ?? '';
+            changedShows.add(AddressChangedShow(title, url));
+          }
+          if (!await prefs.setStringList('subscribed_feed_urls', result.urls)) {
+            throw StateError('Không lưu được link feed');
+          }
+          if (!await prefs.setString('public_shows', jsonEncode(cached))) {
+            throw StateError('Không lưu được show');
+          }
+          if (!await prefs.setStringList(
+            'home_feed_origins',
+            {
+              origin,
+              ?old,
+              ...?prefs.getStringList('home_feed_origins'),
+            }.toList(),
+          )) {
+            throw StateError('Không lưu được địa chỉ feed');
+          }
+          if (!await prefs.setString('home_public_origin', origin)) {
+            throw StateError('Không lưu được địa chỉ');
+          }
+          if (!await prefs.setInt('notify_rev', rev)) {
+            throw StateError('Không lưu được phiên bản');
+          }
+          if (!await prefs.remove('notify_pending')) {
+            throw StateError('Không xoá được thay đổi');
+          }
+          connection.previousOrigins = [?old, ...connection.previousOrigins];
+          connection.publicOrigin = origin;
+          subscriptionVersion++;
+          unawaited(
+            loadSubscriptions().catchError((Object error) {
+              message(error);
+            }),
+          );
+          return changedShows;
+        } catch (_) {
+          await prefs.reload();
+          rethrow;
+        } finally {
+          done.complete();
+        }
+      });
+      if (changed != null && mounted) {
+        unawaited(
+          Navigator.push(
+            context,
+            MaterialPageRoute<void>(
+              builder: (_) => AddressChangedScreen(shows: changed),
+            ),
+          ),
+        );
+      }
+    } catch (_) {
+      // Retry the persisted update on the next foreground transition.
+    } finally {
+      pollingNotifications = false;
+    }
   }
 
   Future<void> refresh() async {
@@ -176,7 +337,19 @@ class _HomeState extends State<Home> {
             },
           )
           .toList();
-      await prefs.setString('public_shows', jsonEncode(publicShows));
+      await withRewriteLock(() async {
+        for (final show in publicShows) {
+          final feed = show['public_feed_url'];
+          if (feed is String) {
+            show['public_feed_url'] = rewriteFeedOrigins(
+              [feed],
+              connection.previousOrigins,
+              connection.publicOrigin,
+            ).urls.single;
+          }
+        }
+        await prefs.setString('public_shows', jsonEncode(publicShows));
+      });
       if (mounted) {
         setState(() {
           shows = result;
@@ -186,6 +359,18 @@ class _HomeState extends State<Home> {
     } catch (e) {
       message(e);
       await loadPublic();
+    }
+  }
+
+  Future<T> withRewriteLock<T>(Future<T> Function() action) async {
+    final previous = rewriteTail;
+    final done = Completer<void>();
+    rewriteTail = done.future;
+    try {
+      await previous;
+      return await action();
+    } finally {
+      done.complete();
     }
   }
 
@@ -315,12 +500,34 @@ class _HomeState extends State<Home> {
       'public_feed_url': url,
     };
     final items = await readFeed(url, show);
-    final current = prefs.getStringList('subscribed_feed_urls') ?? [];
-    if (current.contains(url)) {
-      throw const FormatException('Show đã được thêm');
+    var effectiveUrl = url;
+    await withRewriteLock(() async {
+      final origins = prefs.getStringList('home_feed_origins') ?? [];
+      effectiveUrl = rewriteFeedOrigins(
+        [url],
+        origins,
+        prefs.getString('home_public_origin'),
+      ).urls.single;
+      final current = prefs.getStringList('subscribed_feed_urls') ?? [];
+      if (current.contains(effectiveUrl)) {
+        throw const FormatException('Show đã được thêm');
+      }
+      if (!await prefs.setStringList('subscribed_feed_urls', [
+        ...current,
+        url,
+      ])) {
+        await prefs.reload();
+        throw StateError('Không lưu được link feed');
+      }
+      subscriptionVersion++;
+    });
+    if (effectiveUrl != url) {
+      show['id'] = effectiveUrl;
+      show['public_feed_url'] = effectiveUrl;
+      for (final item in items) {
+        if (item['show_id'] == url) item['show_id'] = effectiveUrl;
+      }
     }
-    await prefs.setStringList('subscribed_feed_urls', [...current, url]);
-    subscriptionVersion++;
     if (mounted) {
       setState(() {
         subscriptions.add(show);
@@ -376,6 +583,7 @@ class _HomeState extends State<Home> {
     try {
       await connection.pair(PairEnvelopeV1.parse(raw));
       await refresh();
+      unawaited(checkNotifications());
     } catch (e) {
       message(e);
     }
@@ -559,6 +767,7 @@ class _HomeState extends State<Home> {
                               try {
                                 await connection.reconnect();
                                 await refresh();
+                                unawaited(checkNotifications());
                               } catch (e) {
                                 message(e);
                               }
@@ -686,18 +895,32 @@ class _HomeState extends State<Home> {
                   onPressed: () async {
                     if (subscriptionUrl != null) {
                       if (following) {
-                        final urls =
-                            prefs.getStringList('subscribed_feed_urls') ?? [];
-                        urls.remove(subscriptionUrl);
-                        await prefs.setStringList('subscribed_feed_urls', urls);
-                        subscriptionVersion++;
+                        var effectiveUrl = subscriptionUrl;
+                        await withRewriteLock(() async {
+                          effectiveUrl = rewriteFeedOrigins(
+                            [subscriptionUrl],
+                            prefs.getStringList('home_feed_origins') ?? [],
+                            prefs.getString('home_public_origin'),
+                          ).urls.single;
+                          final urls =
+                              prefs.getStringList('subscribed_feed_urls') ?? [];
+                          urls.remove(effectiveUrl);
+                          if (!await prefs.setStringList(
+                            'subscribed_feed_urls',
+                            urls,
+                          )) {
+                            await prefs.reload();
+                            throw StateError('Không lưu được link feed');
+                          }
+                          subscriptionVersion++;
+                        });
                         if (mounted) {
                           setState(() {
                             subscriptions.removeWhere(
-                              (s) => s['id'] == subscriptionUrl,
+                              (s) => s['id'] == effectiveUrl,
                             );
                             subscriptionEpisodes.removeWhere(
-                              (e) => e['show_id'] == subscriptionUrl,
+                              (e) => e['show_id'] == effectiveUrl,
                             );
                           });
                         }
