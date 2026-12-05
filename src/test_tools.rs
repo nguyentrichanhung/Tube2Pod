@@ -25,9 +25,10 @@ pub fn tool(dir: &Path, name: &str, scenario: &str) -> PathBuf {
         dir
     });
     let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    // Reconfigure existing fixtures without overwriting a recently running executable on Windows.
+    // Link the finished binary: a sibling fork can retain a writable copy FD until exec.
+    // The cache and fixture directories both live under the test temp directory.
     if !path.exists() {
-        std::fs::copy(
+        std::fs::hard_link(
             cache
                 .path()
                 .join(format!("media-tool{}", std::env::consts::EXE_SUFFIX)),
@@ -43,6 +44,10 @@ pub fn tool(dir: &Path, name: &str, scenario: &str) -> PathBuf {
 mod tests {
     use super::*;
     #[test]
+    #[allow(
+        dead_code,
+        reason = "also included inside an integration test function"
+    )]
     fn native_fixture_copies_records_arguments_and_fails() {
         let dir = tempfile::Builder::new()
             .prefix("fixture space ")
@@ -67,6 +72,18 @@ mod tests {
         assert!(std::fs::read_to_string(executable.with_extension("args"))
             .unwrap()
             .contains(&format!("-i\n{}\n", source.display())));
+        let other = tool(dir.path(), "other tool", "fail");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |path: &Path| {
+                let metadata = std::fs::metadata(path).unwrap();
+                (metadata.dev(), metadata.ino())
+            };
+            // The executable must be linked, not opened for writing in this test process.
+            assert_eq!(identity(&executable), identity(&other));
+        }
+        assert_eq!(Command::new(&other).status().unwrap().code(), Some(7));
         tool(dir.path(), "media tool", "fail");
         assert_eq!(Command::new(&executable).status().unwrap().code(), Some(7));
     }

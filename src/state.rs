@@ -8,23 +8,92 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub cfg: Arc<Config>,
     pub notify: Arc<Notify>,
+    pub tunnel: Arc<crate::services::tunnel::Runtime>,
     pub sharing: Arc<crate::services::sharing::Runtime>,
     pub relay: Arc<crate::relay::client::Runtime>,
 }
 
+pub enum Source {
+    Tunnel,
+    Direct,
+}
+
+pub(crate) struct MobilePublicOrigin {
+    pub origin: Option<url::Url>,
+    pub previous: Vec<String>,
+    pub tunnel_rev: Option<u64>,
+    pub tunnel_notify_floor: Option<u64>,
+    pub tunnel_notifications_enabled: bool,
+}
+
 impl AppState {
-    pub fn effective_public_base_url(&self) -> crate::error::AppResult<Option<url::Url>> {
-        Ok(self.resolve_public_base_url(|| self.sharing.public_origin()))
+    pub fn address_change(
+        &self,
+    ) -> Option<(Source, crate::services::sharing::runtime::AddressChange)> {
+        if self.cfg.public_base_url.is_some() {
+            return self
+                .sharing
+                .status()
+                .change
+                .map(|change| (Source::Direct, change));
+        }
+        let tunnel = self.tunnel.status();
+        if tunnel.origin.is_some() {
+            return tunnel.change.map(|change| (Source::Tunnel, change));
+        }
+        let direct = self.sharing.status();
+        if direct.enabled && direct.address.is_some() {
+            return direct.change.map(|change| (Source::Direct, change));
+        }
+        tunnel
+            .change
+            .map(|change| (Source::Tunnel, change))
+            .or_else(|| direct.change.map(|change| (Source::Direct, change)))
     }
 
-    pub(crate) fn mobile_public_origin(&self) -> (Option<url::Url>, Vec<String>) {
+    pub fn effective_public_base_url(&self) -> crate::error::AppResult<Option<url::Url>> {
+        Ok(self.public_base_url(None))
+    }
+
+    pub(crate) fn public_base_url(&self, verification_host: Option<&str>) -> Option<url::Url> {
+        self.resolve_public_base_url(|| {
+            verification_host
+                .and_then(|host| self.tunnel.verification_origin_for_host(host))
+                .or_else(|| self.tunnel.public_origin())
+                .or_else(|| self.sharing.public_origin())
+        })
+    }
+
+    pub(crate) fn mobile_public_origin(&self) -> MobilePublicOrigin {
+        let publication = self.tunnel.publication();
         let mut previous = Vec::new();
+        let mut tunnel_rev = None;
         let origin = self.resolve_public_base_url(|| {
+            if let Some((origin, history, rev)) = publication.active {
+                previous = history;
+                tunnel_rev = Some(rev);
+                for item in self.sharing.retired_and_previous_origins() {
+                    if !previous.contains(&item) {
+                        previous.push(item);
+                    }
+                }
+                return Some(origin);
+            }
             let (origin, history) = self.sharing.public_origin_with_history()?;
             previous = history;
             Some(origin)
         });
-        (origin, previous)
+        MobilePublicOrigin {
+            origin,
+            previous,
+            tunnel_rev,
+            tunnel_notifications_enabled: self.cfg.public_base_url.is_none() && publication.enabled,
+            tunnel_notify_floor: if tunnel_rev.is_none() {
+                publication.notify_floor
+            } else {
+                None
+            },
+        }
     }
 
     fn resolve_public_base_url(

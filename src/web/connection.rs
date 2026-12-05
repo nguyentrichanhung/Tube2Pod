@@ -158,6 +158,123 @@ pub async fn revoke(
     Form(form): Form<CsrfForm>,
 ) -> AppResult<Json<serde_json::Value>> {
     csrf::verify(&token, &headers, &form._csrf)?;
+    let _guard = crate::services::notify::DEVICE_CHANNEL_LOCK.lock().await;
     devices::revoke(&state.pool, &id).await?;
+    // Sends check the live device row under this lock even if the file remains.
+    if let Err(error) = crate::services::notify::remove_channel(&state.cfg.data_dir, &id) {
+        tracing::warn!(kind = ?error.kind(), "could not remove revoked device's notification channel");
+    }
     Ok(Json(serde_json::json!({"ok":true})))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        services::{notify, sharing::runtime::tests::fixture},
+        web::owner_connection_router,
+    };
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn failed_channel_deletion_does_not_prevent_credential_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        sqlx::query(
+            "INSERT INTO devices (id, label, credential) VALUES ('phone', 'Phone', 'credential')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        notify::channel_for(dir.path(), "phone").unwrap();
+        let channel = dir.path().join("notify/phone.json");
+        let backup = dir.path().join("channel-backup");
+        std::fs::rename(&channel, &backup).unwrap();
+        std::fs::create_dir(&channel).unwrap();
+        let identity = crate::device::identity::Identity {
+            server_id: "server".into(),
+            server_key: "key".into(),
+            cert: Default::default(),
+            key: Default::default(),
+        };
+        let router = owner_connection_router(
+            state.clone(),
+            identity,
+            "127.0.0.1:8403".parse().unwrap(),
+            url::Url::parse("http://localhost:8402").unwrap(),
+        );
+        let csrf = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let make_request = || {
+            Request::post("/connection/devices/phone/revoke")
+                .header("host", "localhost:8402")
+                .header("cookie", format!("t2p_csrf={csrf}"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}")))
+                .unwrap()
+        };
+        assert!(!state.tunnel.status().enabled);
+        assert!(crate::db::devices::authorized(&state.pool, "credential")
+            .await
+            .unwrap());
+        let response = router.clone().oneshot(make_request()).await.unwrap();
+        assert!(
+            !crate::db::devices::authorized(&state.pool, "credential")
+                .await
+                .unwrap(),
+            "notification cleanup failure must not leave a revoked credential usable"
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(channel.is_dir());
+        std::fs::remove_dir(&channel).unwrap();
+        std::fs::rename(&backup, &channel).unwrap();
+        assert_eq!(
+            router.oneshot(make_request()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(!crate::db::devices::authorized(&state.pool, "credential")
+            .await
+            .unwrap());
+        assert!(notify::channels(dir.path()).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn revoking_device_removes_notify_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        sqlx::query(
+            "INSERT INTO devices (id, label, credential) VALUES ('phone', 'Phone', 'credential')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        notify::channel_for(dir.path(), "phone").unwrap();
+        let csrf = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let identity = crate::device::identity::Identity {
+            server_id: "server".into(),
+            server_key: "key".into(),
+            cert: Default::default(),
+            key: Default::default(),
+        };
+        let res = owner_connection_router(
+            state.clone(),
+            identity,
+            "127.0.0.1:8403".parse().unwrap(),
+            url::Url::parse("http://localhost:8402").unwrap(),
+        )
+        .oneshot(
+            Request::post("/connection/devices/phone/revoke")
+                .header("host", "localhost:8402")
+                .header("cookie", format!("t2p_csrf={csrf}"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(notify::channels(dir.path()).unwrap().is_empty());
+    }
 }

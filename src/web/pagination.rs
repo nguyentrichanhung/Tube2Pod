@@ -35,6 +35,7 @@ impl Pagination {
         }
     }
 
+    #[allow(dead_code, reason = "single-page pagination API")]
     pub fn single(total: i64, unit: &'static str) -> Self {
         Self {
             page: 1,

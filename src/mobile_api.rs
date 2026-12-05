@@ -1,5 +1,5 @@
 use crate::{
-    db::{devices, episodes, shows},
+    db::{devices, episodes, settings, shows},
     error::{AppError, AppResult},
     models::{Episode, Show},
     services::shows as show_service,
@@ -8,7 +8,7 @@ use crate::{
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -44,8 +44,12 @@ pub fn router(state: MobileState, kind: RouteKind) -> Router {
         .route("/v1/shows/{id}/episodes", get(list_episodes))
         .route("/v1/episodes/{uuid}", get(get_episode))
         .route("/v1/episodes/{uuid}/publish", post(publish))
-        .route("/v1/episodes/{uuid}/audio", get(audio))
-        .layer(middleware::from_fn_with_state(state.clone(), authenticate));
+        .route("/v1/episodes/{uuid}/audio", get(audio));
+    let secured = match kind {
+        RouteKind::Lan => secured.route("/v1/notify", get(notify)),
+        RouteKind::Relay => secured,
+    }
+    .layer(middleware::from_fn_with_state(state.clone(), authenticate));
     let routes = match kind {
         RouteKind::Lan => secured.route("/v1/pair", post(pair)),
         RouteKind::Relay => secured,
@@ -85,20 +89,49 @@ async fn pair(State(state): State<MobileState>, Json(req): Json<Pair>) -> AppRes
         json!({"device_id":grant.device_id, "credential":grant.credential, "server_id": state.server_id.as_str()}),
     ))
 }
-async fn connection(State(state): State<MobileState>) -> Json<Value> {
-    let (origin, previous) = state.app.mobile_public_origin();
+async fn notify(State(state): State<MobileState>, headers: HeaderMap) -> AppResult<Response> {
+    let credential = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let Some(credential) = credential else {
+        return Ok(StatusCode::UNAUTHORIZED.into_response());
+    };
+    let _guard = crate::services::notify::DEVICE_CHANNEL_LOCK.lock().await;
+    let Some(device_id) = devices::device_for_credential(&state.app.pool, credential).await? else {
+        return Ok(StatusCode::UNAUTHORIZED.into_response());
+    };
+    if state.app.cfg.public_base_url.is_some()
+        || settings::get(&state.app.pool, "tunnel_enabled")
+            .await?
+            .as_deref()
+            != Some("1")
+    {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    let channel = crate::services::notify::channel_for(&state.app.cfg.data_dir, &device_id)?;
+    let mut result = serde_json::to_value(channel)?;
+    result["url"] = json!(state.app.cfg.ntfy_url.as_str());
+    Ok(Json(result).into_response())
+}
+
+async fn connection(State(state): State<MobileState>) -> AppResult<Json<Value>> {
+    let publication = state.app.mobile_public_origin();
     let relay = state
         .app
         .relay
         .enabled()
         .then(|| state.app.relay.registration())
         .flatten();
-    Json(json!({
+    Ok(Json(json!({
+        "tunnel_rev": publication.tunnel_rev,
+        "tunnel_notify_floor": publication.tunnel_notify_floor,
+        "tunnel_notifications_enabled": publication.tunnel_notifications_enabled,
         "server_id": state.server_id.as_str(),
-        "previous_public_origins": previous,
+        "previous_public_origins": publication.previous,
         "admin_uri": relay.map(|r| r.admin_uri),
-        "public_origin": origin.map(|u| u.origin().ascii_serialization()),
-    }))
+        "public_origin": publication.origin.map(|u| u.origin().ascii_serialization()),
+    })))
 }
 async fn show_json(state: &AppState, show: Show) -> AppResult<Value> {
     let count: i64 =
@@ -308,6 +341,7 @@ mod tests {
             notify: Arc::new(tokio::sync::Notify::new()),
             relay: Default::default(),
             sharing: Default::default(),
+            tunnel: Default::default(),
         };
         let (ticket, _) = devices::issue(&app.pool, 0).await.unwrap();
         let grant = devices::redeem(&app.pool, &ticket, "phone", 1)
@@ -398,6 +432,11 @@ mod tests {
         };
 
         let on_relay = connection_response(&state, &token).await;
+        assert!(on_relay.get("tunnel_rev").unwrap().is_null());
+        settings::set_many(&state.app.pool, &[("tunnel_rev", "8")])
+            .await
+            .unwrap();
+        assert!(connection_response(&state, &token).await["tunnel_rev"].is_null());
         assert_eq!(on_relay["public_origin"], "https://relay.example");
         assert_eq!(on_relay["admin_uri"], "https://relay-admin.example/");
         assert_eq!(on_relay["previous_public_origins"], json!([]));
@@ -456,6 +495,255 @@ mod tests {
         show.feed_enabled = false;
         assert!(show_json(&state.app, show).await.unwrap()["public_feed_url"].is_null());
     }
+    #[tokio::test]
+    async fn notify_requires_tunnel_opt_in() {
+        let (dir, state, token) = fixture().await;
+        let response = router(state.clone(), RouteKind::Lan)
+            .oneshot(request("GET", "/v1/notify", &token, ""))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!dir.path().join("notify").exists());
+        let connection = connection_response(&state, &token).await;
+        assert_eq!(connection["tunnel_notifications_enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn notify_route_is_lan_only() {
+        let (_dir, state, token) = fixture().await;
+        settings::set(&state.app.pool, "tunnel_enabled", "1")
+            .await
+            .unwrap();
+        let response = router(state, RouteKind::Relay)
+            .oneshot(request("GET", "/v1/notify", &token, ""))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn notify_returns_stable_channel_per_device() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let (_dir, mut state, token) = fixture().await;
+        settings::set(&state.app.pool, "tunnel_enabled", "1")
+            .await
+            .unwrap();
+        Arc::make_mut(&mut state.app.cfg).ntfy_url = "http://127.0.0.1:1234/".parse().unwrap();
+        let (ticket, _) = devices::issue(&state.app.pool, 2).await.unwrap();
+        let other = devices::redeem(&state.app.pool, &ticket, "tablet", 3)
+            .await
+            .unwrap();
+        async fn get_channel(state: &MobileState, token: &str) -> Value {
+            let response = router(state.clone(), RouteKind::Lan)
+                .oneshot(request("GET", "/v1/notify", token, ""))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+        let first = get_channel(&state, &token).await;
+        assert_eq!(first, get_channel(&state, &token).await);
+        let second = get_channel(&state, &other.credential).await;
+        assert_ne!(first["topic"], second["topic"]);
+        assert_eq!(first["url"], "http://127.0.0.1:1234/");
+        assert!(first["topic"].as_str().unwrap().starts_with("t2p-"));
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(first["key"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            32
+        );
+    }
+
+    async fn revoke_device(state: &MobileState, id: &str) -> Response {
+        let app = Router::new()
+            .route("/revoke/{id}", post(crate::web::connection::revoke))
+            .layer(axum::Extension(crate::web::csrf::CsrfToken(
+                "token".into(),
+                None,
+            )))
+            .with_state(state.app.clone());
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/revoke/{id}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("_csrf=token"))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn owner_revocation_during_publish_skips_the_queued_device_even_with_its_channel() {
+        use crate::services::notify::{self, Delivery, Payload};
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+        use tokio::sync::{mpsc, Notify};
+
+        let (dir, state, token) = fixture().await;
+        let (ticket, _) = devices::issue(&state.app.pool, 2).await.unwrap();
+        let tablet = devices::redeem(&state.app.pool, &ticket, "tablet", 3)
+            .await
+            .unwrap();
+        let phone = devices::device_for_credential(&state.app.pool, &token)
+            .await
+            .unwrap()
+            .unwrap();
+        let devices = [phone, tablet.device_id].map(|id| {
+            let channel = notify::channel_for(dir.path(), &id).unwrap();
+            (channel.topic, id)
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let release = Arc::new(Notify::new());
+        let server_release = release.clone();
+        let first = Arc::new(AtomicBool::new(true));
+        let app = Router::new().route(
+            "/{topic}",
+            post(move |Path(topic): Path<String>| {
+                let tx = tx.clone();
+                let release = server_release.clone();
+                let hold = first.swap(false, Ordering::Relaxed);
+                async move {
+                    tx.send(topic).unwrap();
+                    if hold {
+                        release.notified().await;
+                    }
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let path = dir.path().to_owned();
+        let pool = state.app.pool.clone();
+        let send = tokio::spawn(async move {
+            let client = notify::publisher_client(reqwest::Client::builder().no_proxy()).unwrap();
+            notify::publish(
+                &client,
+                &url,
+                &path,
+                &pool,
+                &Payload {
+                    v: 1,
+                    rev: 1,
+                    origin: "https://example.test".into(),
+                    issued_at: 0,
+                },
+            )
+            .await
+        });
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, id) = devices.iter().find(|(topic, _)| topic != &first).unwrap();
+        let channel = dir.path().join("notify").join(format!("{id}.json"));
+        let backup = dir.path().join("channel-backup");
+        std::fs::copy(&channel, &backup).unwrap();
+
+        let mut revoke = std::pin::pin!(revoke_device(&state, id));
+        assert!(futures_util::poll!(&mut revoke).is_pending()); // Queue behind the first POST.
+        release.notify_one();
+        assert_eq!(revoke.await.status(), StatusCode::OK);
+        assert!(!channel.exists());
+        // Restore the identical file before the queued send gets another poll.
+        std::fs::rename(backup, &channel).unwrap();
+
+        assert_eq!(send.await.unwrap(), Delivery::Delivered);
+        server.abort();
+        assert!(rx.try_recv().is_err());
+        assert!(!channel.exists());
+        assert!(!devices::is_active(&state.app.pool, id).await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn notify_overlapping_revoke_cannot_leave_channel_behind() {
+        use fs2::FileExt;
+        let (dir, state, token) = fixture().await;
+        settings::set(&state.app.pool, "tunnel_enabled", "1")
+            .await
+            .unwrap();
+        crate::services::notify::channel_for(dir.path(), "seed").unwrap();
+        crate::services::notify::remove_channel(dir.path(), "seed").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("notify/.create.lock"))
+            .unwrap();
+        lock.lock_exclusive().unwrap();
+        let id: String = sqlx::query_scalar("SELECT id FROM devices WHERE credential = ?")
+            .bind(&token)
+            .fetch_one(&state.app.pool)
+            .await
+            .unwrap();
+        let task_state = state.clone();
+        let task_token = token.clone();
+        let provisioning = tokio::spawn(async move {
+            router(task_state, RouteKind::Lan)
+                .oneshot(request("GET", "/v1/notify", &task_token, ""))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!provisioning.is_finished());
+        let task_state = state.clone();
+        let task_id = id.clone();
+        let revocation = tokio::spawn(async move { revoke_device(&task_state, &task_id).await });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        FileExt::unlock(&lock).unwrap();
+        assert_eq!(provisioning.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(revocation.await.unwrap().status(), StatusCode::OK);
+        assert!(!dir
+            .path()
+            .join("notify")
+            .join(format!("{id}.json"))
+            .exists());
+        let after = router(state, RouteKind::Lan)
+            .oneshot(request("GET", "/v1/notify", &token, ""))
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn notify_requires_valid_device() {
+        let (_dir, state, token) = fixture().await;
+        settings::set(&state.app.pool, "tunnel_enabled", "1")
+            .await
+            .unwrap();
+        let missing = Request::builder()
+            .uri("/v1/notify")
+            .body(Body::empty())
+            .unwrap();
+        let response = router(state.clone(), RouteKind::Lan)
+            .oneshot(missing)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let id: String = sqlx::query_scalar("SELECT id FROM devices WHERE credential = ?")
+            .bind(&token)
+            .fetch_one(&state.app.pool)
+            .await
+            .unwrap();
+        devices::revoke(&state.app.pool, &id).await.unwrap();
+        let response = router(state, RouteKind::Lan)
+            .oneshot(request("GET", "/v1/notify", &token, ""))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn pair_route_is_lan_only() {
         let (_dir, state, token) = fixture().await;

@@ -129,3 +129,5 @@ mod tests {
         assert_eq!(table, 0);
     }
 }
+
+pub mod publish_events;

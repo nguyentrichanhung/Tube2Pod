@@ -100,6 +100,16 @@ The Windows and macOS installers are unsigned. [Manual installation and portable
 
 To pair a phone on the same Wi-Fi, open **Connection / Kết nối → Tạo mã ghép cặp** and scan with Tube2Pod's mobile app. Generate a new QR per device; codes expire and are single-use. Revoke devices on the same page. See the [mobile app README](apps/mobile/README.md).
 
+## Sharing via tunnel
+
+Under **Cài đặt → Chia sẻ ra Internet**, choose **Qua tunnel — không cần cấu hình router**, confirm and enable sharing. Only one mode can be active: tunnel, direct IP or off; enabling one disables the other. Tube2Pod downloads and monitors cloudflared and forwards only to the public router `http://<BIND_PUBLIC>` (default `127.0.0.1:8401`); admin, owner and mobile APIs never go through the tunnel.
+
+Encrypted address-change notifications via ntfy require an updated Tube2Pod mobile app, coming in a separate release. To receive them, pair the phone on the same Wi-Fi/LAN: open **Kết nối → Tạo mã ghép cặp** and scan the QR with the app (create a new QR for each device). Notifications are not guaranteed to be immediate.
+
+Every URL change requires following the feed again in Apple Podcasts and loses listening history. Cloudflare makes no guarantees for Quick Tunnel; its Free CDN terms allow it to limit audio serving. All content passes through Cloudflare unencrypted because TLS terminates at Cloudflare's edge.
+
+Optional settings: `NTFY_URL` defaults to `https://ntfy.sh`; `CLOUDFLARED_PATH` defaults to `<DATA_DIR>/tools/cloudflared` (add `.exe` on Windows); `TUNNEL_HEALTH_FAIL_MINUTES` defaults to `5` minutes. Origin precedence: `PUBLIC_BASE_URL` > tunnel > direct IP sharing > relay.
+
 <a id="https"></a>
 ## Home HTTPS sharing by IP
 

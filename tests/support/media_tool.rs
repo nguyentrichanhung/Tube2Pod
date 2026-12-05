@@ -23,6 +23,49 @@ fn main() {
         "ok" => println!("fixture 1"),
         "fail" => std::process::exit(7),
         "probe" | "metadata" | "print" => println!("{}", get("output").unwrap()),
+        "quicktunnel-fail" => {
+            use std::io::Write;
+            let output = fs::read(executable.with_extension("stderr")).unwrap();
+            std::io::stderr().write_all(&output).unwrap();
+            std::process::exit(1);
+        }
+        "quicktunnel" => {
+            use std::io::{BufRead, BufReader, Write};
+            let environment =
+                ["HOME", "USERPROFILE", "XDG_CONFIG_HOME"].map(|key| env::var(key).unwrap());
+            fs::write(
+                executable.with_extension("env"),
+                format!(
+                    "{}\n{}",
+                    environment.join("\n"),
+                    env::current_dir().unwrap().display()
+                ),
+            )
+            .unwrap();
+            let metrics = &args[args.iter().position(|a| a == "--metrics").unwrap() + 1];
+            let listener = std::net::TcpListener::bind(metrics).unwrap();
+            for (i, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let mut request = BufReader::new(&mut stream).lines();
+                assert!(request
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .starts_with("GET /quicktunnel "));
+                while request.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+                let body = if i == 0 {
+                    r#"{"hostname":""}"#
+                } else {
+                    r#"{"hostname":"https://fixture.trycloudflare.com"}"#
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        }
         "delayed-write" => {
             fs::write(get("started").unwrap(), b"started").unwrap();
             thread::sleep(Duration::from_millis(

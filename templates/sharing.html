@@ -5,7 +5,7 @@
 <div class="stack settings-form">
 {% if let Some(change) = change %}
   <section class="card stack" role="status"><p>{{ change.message }}</p>
-    <form method="post" action="/settings/sharing/dismiss-change"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="change" value="{{ change.identity }}"><input type="hidden" name="back" value="/settings/sharing"><button class="btn" type="submit">Đã hiểu</button></form>
+    <form method="post" action="{{ change.action }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="change" value="{{ change.identity }}"><input type="hidden" name="back" value="/settings/sharing"><button class="btn" type="submit">Đã hiểu</button></form>
   </section>
 {% endif %}
 {% if let Some(origin) = configured_origin %}
@@ -16,6 +16,20 @@
     </div>
   </section>
 {% else %}
+  <section class="card settings-section">
+    <div class="stack">
+      <h2>Qua tunnel — không cần cấu hình router</h2>
+      <p>{{ tunnel_state }}</p>
+      {% if let Some(message) = tunnel_notice %}<p role="status">{{ message }}</p>{% endif %}
+      {% if let Some(origin) = tunnel_origin %}<label>Địa chỉ công khai<input readonly value="{{ origin }}" onclick="this.select()"></label>{% endif %}
+      <p>Feed, MP3 và ảnh bìa sẽ đi qua Cloudflare; Cloudflare không cam kết dịch vụ này và có thể giới hạn audio; mỗi lần địa chỉ đổi bạn phải theo dõi lại trong Apple Podcasts</p>
+      {% if tunnel_enabled %}<form method="post" action="/settings/sharing/tunnel/disable"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="btn" type="submit">Tắt tunnel</button></form>
+      {% else %}<form method="post" action="/settings/sharing/tunnel/enable" hx-boost="true" hx-confirm="Feed, MP3 và ảnh bìa sẽ đi qua Cloudflare; Cloudflare không cam kết dịch vụ này và có thể giới hạn audio; mỗi lần địa chỉ đổi bạn phải theo dõi lại trong Apple Podcasts"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="btn" type="submit">Bật tunnel</button></form>{% endif %}
+      <form method="post" action="/settings/sharing/tunnel/forget"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="btn" type="submit">Xoá thông tin tunnel</button></form>
+    </div>
+  </section>
+  {% if !events.is_empty() %}<section class="card stack"><h2>Hoạt động gần đây</h2><ul>{% for event in events %}<li>{{ event }}</li>{% endfor %}</ul></section>{% endif %}
+  <h2>IP trực tiếp — cần UPnP hoặc mở cổng</h2>
   {% if let Some(message) = notice %}<p role="status">{{ message }}</p>{% endif %}
   {% if enabled %}
   <section class="card settings-section">

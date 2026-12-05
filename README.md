@@ -104,6 +104,16 @@ xem [docs/install/macos.md](docs/install/macos.md) để mở bằng Open Anyway
 
 Ghép điện thoại trong cùng Wi-Fi: **Kết nối → Tạo mã ghép cặp**, quét bằng app Tube2Pod; tạo QR mới cho mỗi thiết bị. QR dùng một lần/có hạn; thu hồi thiết bị ở cùng trang. Xem [app mobile](apps/mobile/README.md).
 
+## Chia sẻ qua tunnel
+
+Trong **Cài đặt → Chia sẻ ra Internet**, chọn **Qua tunnel — không cần cấu hình router**, xác nhận và bật chia sẻ. Chỉ một chế độ được bật: tunnel, IP trực tiếp hoặc tắt; bật một chế độ sẽ tắt chế độ kia. Tube2Pod tải và giám sát cloudflared, chỉ chuyển tiếp tới public router `http://<BIND_PUBLIC>` (mặc định `127.0.0.1:8401`), không đưa admin, owner hay API mobile qua tunnel.
+
+Thông báo đổi địa chỉ qua ntfy được mã hoá và cần bản cập nhật app Tube2Pod trên điện thoại (phát hành riêng). Để nhận thông báo, ghép điện thoại cùng Wi-Fi/LAN: vào **Kết nối → Tạo mã ghép cặp**, rồi quét QR bằng app (mỗi thiết bị một QR mới). Thông báo không đảm bảo tức thì.
+
+Mỗi lần URL đổi, bạn phải theo dõi lại feed trong Apple Podcasts và mất lịch sử nghe. Cloudflare không cam kết gì với Quick Tunnel; điều khoản CDN gói Free cho phép họ giới hạn việc phục vụ audio. Toàn bộ nội dung đi qua Cloudflare ở dạng không mã hoá vì TLS kết thúc tại edge của Cloudflare.
+
+Cấu hình tuỳ chọn: `NTFY_URL` mặc định `https://ntfy.sh`; `CLOUDFLARED_PATH` mặc định `<DATA_DIR>/tools/cloudflared` (thêm `.exe` trên Windows); `TUNNEL_HEALTH_FAIL_MINUTES` mặc định `5` phút. Thứ tự ưu tiên origin: `PUBLIC_BASE_URL` > tunnel > chia sẻ IP trực tiếp > relay.
+
 <a id="https"></a>
 ## Chia sẻ HTTPS bằng IP nhà
 

@@ -1,0 +1,12 @@
+{
+  "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "topic": "t2p-AAECAwQFBgcICQoLDA0ODw",
+  "nonce": "AAECAwQFBgcICQoL",
+  "payload": {
+    "v": 1,
+    "rev": 42,
+    "origin": "https://example.trycloudflare.com",
+    "issued_at": 1700000000
+  },
+  "message": "AAECAwQFBgcICQoL8tl-IhMmiWLF5knRoik8T-sfwI42HcOb3LVHsQGw1QbDr0mLh3PB9FIcAqoc9-NMC-DPGJxa3bVx17QlvG33pQoN2am6dVjL_id6jChM7MHq7ndP4dRyLyE7ipay0YZse5sCZQ"
+}

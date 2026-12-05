@@ -1,6 +1,7 @@
 pub mod cover;
 pub mod feed;
 pub mod ffmpeg;
+pub mod notify;
 pub mod observability;
 #[allow(
     dead_code,
@@ -32,3 +33,5 @@ mod tests {
         assert_eq!(source_timeout(Some(41_099), 2), Duration::from_secs(20_549));
     }
 }
+
+pub mod tunnel;

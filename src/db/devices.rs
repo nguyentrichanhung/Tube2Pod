@@ -80,6 +80,27 @@ pub async fn rename(pool: &SqlitePool, device_id: &str, label: &str) -> AppResul
     Ok(())
 }
 
+pub async fn device_for_credential(
+    pool: &SqlitePool,
+    credential: &str,
+) -> AppResult<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT id FROM devices WHERE credential = ? AND revoked = 0")
+            .bind(credential)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
+pub async fn is_active(pool: &SqlitePool, device_id: &str) -> AppResult<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id = ? AND revoked = 0)")
+            .bind(device_id)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
 pub async fn authorized(pool: &SqlitePool, credential: &str) -> AppResult<bool> {
     let found: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM devices WHERE credential = ? AND revoked = 0)",
@@ -131,6 +152,26 @@ mod tests {
         issue(&pool, 312).await.unwrap();
         assert!(
             matches!(redeem(&pool, &old, "a", 313).await, Err(AppError::Conflict(e)) if e == "pair_cancelled")
+        );
+    }
+    #[tokio::test]
+    async fn credential_lookup_excludes_revoked_devices() {
+        let pool = crate::db::test_pool().await;
+        let (ticket, _) = issue(&pool, 10).await.unwrap();
+        let grant = redeem(&pool, &ticket, "phone", 11).await.unwrap();
+        assert_eq!(
+            device_for_credential(&pool, &grant.credential)
+                .await
+                .unwrap(),
+            Some(grant.device_id.clone())
+        );
+        assert_eq!(device_for_credential(&pool, "invalid").await.unwrap(), None);
+        revoke(&pool, &grant.device_id).await.unwrap();
+        assert_eq!(
+            device_for_credential(&pool, &grant.credential)
+                .await
+                .unwrap(),
+            None
         );
     }
     #[tokio::test]

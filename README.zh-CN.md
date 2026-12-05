@@ -100,6 +100,16 @@ Windows 和 macOS 安装程序均未进行发行者签名。 [手动安装与便
 
 手机与服务器连接同一 Wi-Fi 后，打开 **连接 / Kết nối → Tạo mã ghép cặp**，使用 Tube2Pod 手机应用扫码。每台设备生成新二维码；二维码有有效期且只能使用一次。可在同一页面撤销设备。参见[手机应用 README](apps/mobile/README.md)。
 
+## 通过 tunnel 分享
+
+在 **Cài đặt → Chia sẻ ra Internet** 中选择 **Qua tunnel — không cần cấu hình router**，确认并启用分享。同一时间只能启用 tunnel、直接 IP 或关闭；启用一种会关闭另一种。Tube2Pod 下载并监控 cloudflared，仅转发到 public 路由 `http://<BIND_PUBLIC>`（默认 `127.0.0.1:8401`）；admin、owner 和手机 API 不经过 tunnel。
+
+通过 ntfy 接收加密的地址变更通知，需要更新 Tube2Pod 手机应用（新版将单独发布）。要接收通知，请先让手机与服务器连接同一 Wi-Fi/局域网，然后打开 **Kết nối → Tạo mã ghép cặp**，用应用扫码配对（每台设备生成新二维码）。通知不保证即时送达。
+
+每次 URL 变化都必须在 Apple Podcasts 重新关注订阅源，并会失去收听历史。Cloudflare 对 Quick Tunnel 不作保证；其免费 CDN 条款允许限制音频服务。TLS 在 Cloudflare 边缘终止，因此所有内容经过 Cloudflare 时未加密。
+
+可选配置：`NTFY_URL` 默认为 `https://ntfy.sh`；`CLOUDFLARED_PATH` 默认为 `<DATA_DIR>/tools/cloudflared`（Windows 加 `.exe`）；`TUNNEL_HEALTH_FAIL_MINUTES` 默认为 `5` 分钟。origin 优先级：`PUBLIC_BASE_URL` > tunnel > 直接 IP 分享 > relay。
+
 <a id="https"></a>
 ## 使用家庭 IP 进行 HTTPS 分享
 

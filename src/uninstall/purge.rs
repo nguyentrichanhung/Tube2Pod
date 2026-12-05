@@ -22,6 +22,8 @@ pub const ALLOWLIST: &[&str] = &[
     "tmp",
     "tools",
     "sharing",
+    "notify",
+    "tunnel",
     // Remove locks only after all other allowlisted entries.
     "desktop.lock",
     "tube2pod.lock",
@@ -333,7 +335,7 @@ fn allowed_entry(name: &OsStr) -> Option<(usize, Removal)> {
     let index = ALLOWLIST.iter().position(|allowed| name == *allowed)?;
     let removal = match ALLOWLIST[index] {
         "audio" | "transcripts" | "shows" | "backups" | "identity" | "tmp" | "tools"
-        | "sharing" => Removal::DirectoryOnly,
+        | "sharing" | "notify" | "tunnel" => Removal::DirectoryOnly,
         _ => Removal::FileOnly,
     };
     Some((index, removal))
@@ -536,6 +538,10 @@ mod tests {
         fs::write(dir.join("audio/a.mp3"), "audio").unwrap();
         fs::create_dir(dir.join("tools")).unwrap();
         fs::write(dir.join("tools/ffmpeg"), "tool").unwrap();
+        for name in ["notify", "tunnel"] {
+            fs::create_dir(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("secret"), "secret").unwrap();
+        }
         fs::write(dir.join("notes.txt"), "notes").unwrap();
         fs::create_dir(dir.join("Photos")).unwrap();
         fs::write(dir.join("Photos/x.jpg"), "photo").unwrap();
@@ -545,7 +551,7 @@ mod tests {
         assert_eq!(report.kept, [dir.join("Photos"), dir.join("notes.txt")]);
         assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"notes");
         assert_eq!(fs::read(dir.join("Photos/x.jpg")).unwrap(), b"photo");
-        for name in ["tube2pod.db", "audio", "tools"] {
+        for name in ["tube2pod.db", "audio", "tools", "notify", "tunnel"] {
             assert!(!dir.join(name).exists());
             assert!(report.removed.contains(&dir.join(name)));
         }

@@ -18,6 +18,28 @@ const FEED_CACHE: &str = "public, max-age=300";
 const AUDIO_CACHE: &str = "public, max-age=31536000, immutable";
 const COVER_CACHE: &str = "public, max-age=31536000, immutable";
 
+struct CachePolicy {
+    feed: &'static str,
+    audio: &'static str,
+    cover: &'static str,
+}
+
+fn cache_policy(state: &AppState) -> CachePolicy {
+    if state.tunnel.restrict_cache() {
+        CachePolicy {
+            feed: "no-cache",
+            audio: "private, no-store",
+            cover: "private, no-store",
+        }
+    } else {
+        CachePolicy {
+            feed: FEED_CACHE,
+            audio: AUDIO_CACHE,
+            cover: COVER_CACHE,
+        }
+    }
+}
+
 pub fn public_router(state: AppState) -> Router {
     Router::new()
         .route("/feed/{file}", get(feed_xml))
@@ -32,6 +54,7 @@ pub async fn feed_xml(
     Path(file): Path<String>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
+    let policy = cache_policy(&state);
     let token = file.strip_suffix(".xml").ok_or(AppError::NotFound)?;
     let show = shows::get_by_feed_token(&state.pool, token)
         .await?
@@ -40,9 +63,10 @@ pub async fn feed_xml(
         return Err(AppError::NotFound);
     }
 
-    let origin = state
-        .effective_public_base_url()?
-        .ok_or(AppError::NotFound)?;
+    let host = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok());
+    let origin = state.public_base_url(host).ok_or(AppError::NotFound)?;
     let base = origin.as_str().trim_end_matches('/');
     let rows = episodes::list_feed(&state.pool, show.id).await?;
     let mut feed_episodes = Vec::with_capacity(rows.len());
@@ -65,7 +89,7 @@ pub async fn feed_xml(
         let mut response = StatusCode::NOT_MODIFIED.into_response();
         response
             .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static(FEED_CACHE));
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(policy.feed));
         response.headers_mut().insert(
             header::ETAG,
             HeaderValue::from_str(&etag).map_err(|e| AppError::Internal(e.into()))?,
@@ -77,7 +101,7 @@ pub async fn feed_xml(
     Ok((
         [
             (header::CONTENT_TYPE, "application/rss+xml; charset=utf-8"),
-            (header::CACHE_CONTROL, FEED_CACHE),
+            (header::CACHE_CONTROL, policy.feed),
             (header::ETAG, etag.as_str()),
         ],
         xml,
@@ -90,6 +114,7 @@ pub async fn audio(
     Path((token, file)): Path<(String, String)>,
     request: Request<Body>,
 ) -> AppResult<Response> {
+    let policy = cache_policy(&state);
     let (uuid, version) = parse_audio_name(&file).ok_or(AppError::NotFound)?;
     let show = shows::get_by_feed_token(&state.pool, &token)
         .await?
@@ -117,9 +142,10 @@ pub async fn audio(
     let path = state.cfg.data_dir.join("audio").join(&file);
     let mut response = serve_contained(&state, path, request).await?;
     if cacheable(response.status()) {
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static(AUDIO_CACHE));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(policy.audio),
+        );
     }
     Ok(response)
 }
@@ -129,6 +155,7 @@ pub async fn cover(
     Path(file): Path<String>,
     request: Request<Body>,
 ) -> AppResult<Response> {
+    let policy = cache_policy(&state);
     let (token, version) = parse_cover_name(&file).ok_or(AppError::NotFound)?;
     let show = shows::get_by_feed_token(&state.pool, &token)
         .await?
@@ -152,18 +179,20 @@ pub async fn cover(
     if if_none_match(request.headers(), &etag) {
         let mut response = StatusCode::NOT_MODIFIED.into_response();
         response.headers_mut().insert(header::ETAG, etag_value);
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static(COVER_CACHE));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(policy.cover),
+        );
         return Ok(response);
     }
 
     let mut response = serve_file(target, request).await?;
     if cacheable(response.status()) {
         response.headers_mut().insert(header::ETAG, etag_value);
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static(COVER_CACHE));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(policy.cover),
+        );
     }
     Ok(response)
 }
@@ -194,7 +223,7 @@ async fn serve_file(path: PathBuf, request: Request<Body>) -> AppResult<Response
     let response = ServeFile::new(path)
         .oneshot(request)
         .await
-        .map_err(|e| AppError::Internal(e.into()))?;
+        .expect("ServeFile is infallible");
     Ok(response.map(Body::new))
 }
 
@@ -368,6 +397,7 @@ mod tests {
             notify: Arc::new(Notify::new()),
             relay: Default::default(),
             sharing: Default::default(),
+            tunnel: Default::default(),
         };
         install_audio(&state, &episode).await;
         episodes::fixture_finish(
@@ -460,6 +490,111 @@ mod tests {
             .unwrap()
             .to_bytes()
             .is_empty()
+    }
+
+    #[tokio::test]
+    async fn tunnel_requests_are_not_cacheable() {
+        struct WaitingLauncher;
+        #[async_trait::async_trait]
+        impl crate::services::tunnel::launcher::Launcher for WaitingLauncher {
+            async fn start(
+                &self,
+            ) -> anyhow::Result<Box<dyn crate::services::tunnel::launcher::Running>> {
+                std::future::pending().await
+            }
+        }
+        let fx = fixture().await;
+        let paths = [
+            (
+                format!("/feed/{}.xml", fx.token),
+                "public, max-age=300",
+                "no-cache",
+            ),
+            (
+                format!("/audio/{}/{}-1.mp3", fx.token, fx.uuid),
+                "public, max-age=31536000, immutable",
+                "private, no-store",
+            ),
+            (
+                format!("/cover/{}-1.jpg", fx.token),
+                "public, max-age=31536000, immutable",
+                "private, no-store",
+            ),
+        ];
+        for (uri, normal, _) in &paths {
+            let response = get(&fx.state, uri).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], *normal);
+            let response = request(
+                &fx.state,
+                Request::builder().uri(uri).header("cf-ray", "test"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], *normal);
+        }
+        fx.state.tunnel.set_launcher(Arc::new(WaitingLauncher));
+        fx.state.tunnel.enable(fx.state.clone()).await.unwrap();
+        for (uri, _, tunnel) in &paths {
+            let response = get(&fx.state, uri).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], *tunnel);
+        }
+        fx.state.tunnel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tunnel_cache_policy_stays_in_force_until_disable_finishes() {
+        use crate::services::tunnel::launcher::{Launcher, Running};
+        use tokio::sync::{watch, Notify};
+
+        #[derive(Default)]
+        struct DrainingLauncher {
+            started: Notify,
+            draining: Notify,
+            stopped: Notify,
+        }
+        #[async_trait::async_trait]
+        impl Launcher for DrainingLauncher {
+            async fn start(&self) -> anyhow::Result<Box<dyn Running>> {
+                unreachable!("the supervisor uses start_until_cancelled")
+            }
+
+            async fn start_until_cancelled(
+                &self,
+                mut stop: watch::Receiver<bool>,
+            ) -> anyhow::Result<Option<Box<dyn Running>>> {
+                self.started.notify_one();
+                stop.wait_for(|stop| *stop).await.unwrap();
+                self.draining.notify_one();
+                self.stopped.notified().await;
+                Ok(None)
+            }
+        }
+        let fx = fixture().await;
+        let launcher = Arc::new(DrainingLauncher::default());
+        fx.state.tunnel.set_launcher(launcher.clone());
+        fx.state.tunnel.enable(fx.state.clone()).await.unwrap();
+        let wait = std::time::Duration::from_secs(5);
+        tokio::time::timeout(wait, launcher.started.notified())
+            .await
+            .unwrap();
+        let state = fx.state.clone();
+        let disable = tokio::spawn(async move { state.tunnel.disable(&state.pool).await });
+        tokio::time::timeout(wait, launcher.draining.notified())
+            .await
+            .unwrap();
+        let audio_path = format!("/audio/{}/{}-1.mp3", fx.token, fx.uuid);
+        let during = get(&fx.state, &audio_path).await;
+        launcher.stopped.notify_one();
+        tokio::time::timeout(wait, disable)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let after = get(&fx.state, &audio_path).await;
+        assert_eq!(during.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(after.headers()[header::CACHE_CONTROL], AUDIO_CACHE);
     }
 
     #[tokio::test]
@@ -1171,6 +1306,8 @@ mod tests {
             "/v1/episodes/id/audio",
             "/api/v1/connection",
             "/api/v1/shows",
+            "/feed/sai.xml",
+            "/audio/x/..%2F..%2Fetc%2Fpasswd",
         ] {
             assert_eq!(
                 get(&fx.state, uri).await.status(),
