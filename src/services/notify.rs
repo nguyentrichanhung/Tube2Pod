@@ -251,25 +251,32 @@ pub fn remove_channel(data_dir: &Path, device_id: &str) -> io::Result<()> {
     }
 }
 
-pub fn channels(data_dir: &Path) -> io::Result<Vec<(String, Channel)>> {
+fn channel_ids(data_dir: &Path) -> io::Result<Vec<io::Result<String>>> {
     let dir = data_dir.join("notify");
     let entries = match check_private_dir(&dir).and_then(|()| fs::read_dir(dir)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
+    Ok(entries
+        .filter_map(|entry| match entry {
+            Ok(entry) => {
+                let name = entry.file_name();
+                let id = name.to_str()?.strip_suffix(".json")?;
+                valid_device_id(id).then(|| Ok(id.to_owned()))
+            }
+            Err(error) => Some(Err(error)),
+        })
+        .collect())
+}
+
+#[cfg(test)]
+pub fn channels(data_dir: &Path) -> io::Result<Vec<(String, Channel)>> {
     let mut result = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
-            continue;
-        };
-        if !valid_device_id(id) {
-            continue;
-        }
-        if let Some(channel) = existing_channel(&entry.path())? {
-            result.push((id.to_owned(), channel));
+    for id in channel_ids(data_dir)? {
+        let id = id?;
+        if let Some(channel) = existing_channel(&channel_path(data_dir, &id)?)? {
+            result.push((id, channel));
         }
     }
     Ok(result)
@@ -338,14 +345,20 @@ pub async fn publish(
     pool: &SqlitePool,
     payload: &Payload,
 ) -> Delivery {
-    let channels = match channels(data_dir) {
-        Ok(channels) if channels.is_empty() => return Delivery::NoDevices,
-        Ok(channels) => channels,
-        Err(error) => return Delivery::Failed(format!("read notify channels: {}", error.kind())),
+    let ids = match channel_ids(data_dir) {
+        Ok(ids) => ids,
+        Err(error) => return Delivery::Failed(format!("list notify channels: {}", error.kind())),
     };
     let mut failure = None;
     let mut delivered = false;
-    for (id, channel) in channels {
+    for id in ids {
+        let id = match id {
+            Ok(id) => id,
+            Err(error) => {
+                failure.get_or_insert_with(|| format!("list notify channel: {}", error.kind()));
+                continue;
+            }
+        };
         let _guard = DEVICE_CHANNEL_LOCK.lock().await;
         match crate::db::devices::is_active(pool, &id).await {
             Ok(true) => {}
@@ -357,21 +370,19 @@ pub async fn publish(
                 continue;
             }
             Err(_) => {
-                return Delivery::Failed("could not check notify device authorization".into())
+                failure.get_or_insert_with(|| "could not check notify device authorization".into());
+                continue;
             }
         }
-        match existing_channel(&match channel_path(data_dir, &id) {
-            Ok(path) => path,
+        // Read the current channel only after authorizing the device under the send lock.
+        let channel = match channel_path(data_dir, &id).and_then(|path| existing_channel(&path)) {
+            Ok(Some(channel)) => channel,
+            Ok(None) => continue,
             Err(error) => {
-                return Delivery::Failed(format!("read notify channel: {}", error.kind()))
+                failure.get_or_insert_with(|| format!("read notify channel: {}", error.kind()));
+                continue;
             }
-        }) {
-            Ok(Some(current)) if current == channel => {}
-            Ok(_) => continue,
-            Err(error) => {
-                return Delivery::Failed(format!("read notify channel: {}", error.kind()))
-            }
-        }
+        };
         let mut url = ntfy.clone();
         match url.path_segments_mut() {
             Ok(mut path) => {
@@ -753,6 +764,37 @@ mod tests {
         assert_eq!(result, Delivery::NoDevices);
         assert!(posts.lock().unwrap().is_empty());
         assert!(channels(dir.path()).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn publish_delivers_to_healthy_devices_despite_broken_channels() {
+        for revoked in [true, false] {
+            let (url, posts, server) = fake_ntfy(StatusCode::CREATED).await;
+            let dir = tempfile::tempdir().unwrap();
+            let pool = active_devices(&["phone", "tablet"]).await;
+            channel_for(dir.path(), "phone").unwrap();
+            let tablet = channel_for(dir.path(), "tablet").unwrap();
+            let broken = dir.path().join("notify/phone.json");
+            if revoked {
+                crate::db::devices::revoke(&pool, "phone").await.unwrap();
+                fs::remove_file(&broken).unwrap();
+                fs::create_dir(&broken).unwrap();
+            } else {
+                fs::write(&broken, b"invalid channel JSON").unwrap();
+            }
+
+            let result = publish(&local_client(), &url, dir.path(), &pool, &payload()).await;
+            server.abort();
+            let posts = posts.lock().unwrap();
+            assert_eq!(
+                posts.len(),
+                1,
+                "healthy device got no update (revoked={revoked})"
+            );
+            assert_eq!(posts[0].0, tablet.topic);
+            assert_eq!(open(&tablet, &posts[0].1), Some(payload()));
+            assert!(matches!(result, Delivery::Failed(_)), "{result:?}");
+        }
     }
 
     #[tokio::test]
