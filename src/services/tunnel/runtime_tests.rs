@@ -1029,6 +1029,65 @@ async fn child_stderr_is_logged_safely_and_rate_limit_is_explained() {
     f.state.tunnel.shutdown().await;
 }
 
+struct FailingProvisioningLauncher {
+    child: super::launcher::Cloudflared,
+    starts: AtomicUsize,
+}
+
+#[async_trait]
+impl Launcher for FailingProvisioningLauncher {
+    async fn start(&self) -> anyhow::Result<Box<dyn Running>> {
+        self.starts.fetch_add(1, SeqCst);
+        self.child.start().await
+    }
+}
+
+#[tokio::test]
+async fn provisioning_failures_back_off_for_15_30_then_60_minutes() {
+    for stderr in [
+        RATE_LIMIT_STDERR,
+        "ERR failed to request quick Tunnel: Post https://example.test/tunnel: i/o timeout",
+    ] {
+        let mut f = Fixture::new(false).await;
+        let launcher = Arc::new(FailingProvisioningLauncher {
+            child: failing_cloudflared(f.dir.path(), stderr),
+            starts: AtomicUsize::new(0),
+        });
+        f.state.tunnel.set_launcher(launcher.clone());
+        f.pause();
+        f.enable().await;
+
+        let mut last = 0;
+        for (attempt, delay) in [900, 1800, 3600, 3600].into_iter().enumerate() {
+            last = f.event_after("TUNNEL_RECONNECTING", "none", last).await.id;
+            let status = f.state.tunnel.status();
+            let TunnelState::Reconnecting { retry_at } = status.state else {
+                panic!("expected a scheduled provisioning retry");
+            };
+            assert!(retry_at - status.since >= delay - 1, "{status:?}");
+            let events = publish_events::recent(&f.state.pool, 20).await.unwrap();
+            assert_eq!(events[1].kind, "PUBLISHING_UNAVAILABLE");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == "PUBLISHING_UNAVAILABLE")
+                    .count(),
+                attempt + 1,
+            );
+            assert!(!events
+                .iter()
+                .any(|event| event.kind == "TUNNEL_DISCONNECTED"));
+            time::advance(Duration::from_millis(delay as u64 * 1000 - 1)).await;
+            assert_eq!(launcher.starts.load(SeqCst), attempt + 1);
+            advance_past(Duration::from_millis(1)).await;
+            f.wait_for(|| launcher.starts.load(SeqCst) == attempt + 2)
+                .await;
+        }
+        f.state.tunnel.shutdown().await;
+        time::resume();
+    }
+}
+
 #[cfg(unix)]
 fn script_launcher(dir: &std::path::Path, body: &str) -> super::launcher::Cloudflared {
     use std::os::unix::fs::PermissionsExt;

@@ -34,6 +34,9 @@ use url::{Position, Url};
 const ANNOUNCED_REV_KEY: &str = "tunnel_announced_rev";
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+const PROCESS_BACKOFF_CAP: i64 = 5 * 60;
+const PROVISIONING_BACKOFF_MIN: i64 = 15 * 60;
+const PROVISIONING_BACKOFF_CAP: i64 = 60 * 60;
 
 #[derive(Clone, Debug, Default)]
 pub struct TunnelStatus {
@@ -402,11 +405,13 @@ impl Supervisor {
     }
 
     async fn run(self) {
-        let mut backoff = 1;
+        let mut process_backoff = 1;
+        let mut provisioning_backoff = PROVISIONING_BACKOFF_MIN;
         let mut delivery = None;
         loop {
             let (process, failure) = match self.launch().await {
                 Ok(Some(mut process)) => {
+                    provisioning_backoff = PROVISIONING_BACKOFF_MIN;
                     let failure = self.connected(&mut *process, &mut delivery).await;
                     (Some(process), failure)
                 }
@@ -414,11 +419,12 @@ impl Supervisor {
                 Err(error) => {
                     let failure = if let Some(exit) = error.downcast_ref::<ExitedBeforeDiscovery>()
                     {
-                        Failure::Disconnected {
-                            stable: false,
-                            error: exit
-                                .provisioning
-                                .map_or(PROCESS_STOPPED, |failure| failure.reason()),
+                        match exit.provisioning {
+                            Some(failure) => Failure::Provisioning(failure.reason()),
+                            None => Failure::Disconnected {
+                                stable: false,
+                                error: PROCESS_STOPPED,
+                            },
                         }
                     } else {
                         tracing::warn!(%error, "could not launch cloudflared");
@@ -429,40 +435,60 @@ impl Supervisor {
             };
             let mut retry = None;
             if let Some(failure) = failure {
-                let (state, event, error) = match failure {
-                    Failure::Unavailable(error) => (
-                        TunnelState::Unavailable,
+                let (reconnecting, event, error, backoff, cap) = match failure {
+                    Failure::Provisioning(error) => (
+                        true,
                         EventKind::PublishingUnavailable,
                         error,
+                        &mut provisioning_backoff,
+                        PROVISIONING_BACKOFF_CAP,
+                    ),
+                    Failure::Unavailable(error) => (
+                        false,
+                        EventKind::PublishingUnavailable,
+                        error,
+                        &mut process_backoff,
+                        PROCESS_BACKOFF_CAP,
                     ),
                     Failure::Disconnected { stable, error } => {
                         if stable {
-                            backoff = 1;
+                            process_backoff = 1;
                         }
                         (
-                            TunnelState::Reconnecting {
-                                retry_at: now_ts() + backoff,
-                            },
+                            true,
                             EventKind::TunnelDisconnected,
                             error,
+                            &mut process_backoff,
+                            PROCESS_BACKOFF_CAP,
                         )
                     }
+                };
+                let delay = *backoff;
+                *backoff = (delay * 2).min(cap);
+                let state = if reconnecting {
+                    TunnelState::Reconnecting {
+                        retry_at: now_ts() + delay,
+                    }
+                } else {
+                    TunnelState::Unavailable
                 };
                 if self.phase(state, Some(error), None).await {
                     self.log(event, process.as_ref().map(|p| p.origin()), None)
                         .await;
-                    retry = Some(state);
+                    retry = Some((reconnecting, delay));
                 }
             }
             if let Some(process) = process {
                 process.stop().await;
             }
-            let Some(state) = retry else { break };
-            let retry_at = Instant::now() + Duration::from_secs(backoff as u64);
-            if matches!(state, TunnelState::Reconnecting { .. }) {
+            let Some((reconnecting, delay)) = retry else {
+                break;
+            };
+            let retry_at = Instant::now() + Duration::from_secs(delay as u64);
+            if reconnecting {
                 self.phase(
                     TunnelState::Reconnecting {
-                        retry_at: now_ts() + backoff,
+                        retry_at: now_ts() + delay,
                     },
                     None,
                     None,
@@ -474,7 +500,6 @@ impl Supervisor {
                 _ = self.cancelled() => break,
                 _ = time::sleep_until(retry_at) => {},
             }
-            backoff = (backoff * 2).min(300);
         }
     }
 
@@ -664,6 +689,7 @@ pub(super) fn health_threshold_reached(
 }
 
 enum Failure {
+    Provisioning(&'static str),
     Unavailable(&'static str),
     Disconnected { stable: bool, error: &'static str },
 }
