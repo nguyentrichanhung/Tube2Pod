@@ -149,13 +149,14 @@ class ConnectionController extends ChangeNotifier {
     await prefs.remove('notify_notified_rev');
     await prefs.remove('home_public_origin');
     await prefs.remove('notify_pending');
+    final sameHome = serverId == envelope.serverId;
     serverId = envelope.serverId;
     serverKey = envelope.serverKey;
     lanUri = envelope.lanUri;
     currentUri = lanUri;
     credential = grant['credential'] as String;
     await _save();
-    await _check();
+    await _check(retainRepairOrigins: sameHome);
   }
 
   Future<void> _save() => storage.write(
@@ -169,7 +170,10 @@ class ConnectionController extends ChangeNotifier {
     }),
   );
 
-  Future<void> _check({bool remote = false}) async {
+  Future<void> _check({
+    bool remote = false,
+    bool retainRepairOrigins = true,
+  }) async {
     final data = await request('/v1/connection') as Map<String, dynamic>;
     if (data['server_id'] != serverId) {
       throw const FormatException('Danh tính máy chủ không khớp');
@@ -183,10 +187,17 @@ class ConnectionController extends ChangeNotifier {
     final enableNotifications = data['tunnel_notifications_enabled'] == true;
     if (!enableNotifications) await _setNotificationOptIn(prefs, false);
     try {
-      if (!await prefs.setStringList('home_feed_origins', [
+      // During a tunnel outage the fallback may have no history of its own.
+      // Keep known origins for repair, not as the current effective address.
+      final origins = {
         ?publicOrigin,
         ...previousOrigins,
-      ])) {
+        if (retainRepairOrigins &&
+            data['tunnel_rev'] == null &&
+            (enableNotifications || data['tunnel_notify_floor'] is int))
+          ...?prefs.getStringList('home_feed_origins'),
+      };
+      if (!await prefs.setStringList('home_feed_origins', origins.toList())) {
         throw StateError('Không lưu được địa chỉ máy nhà');
       }
     } catch (_) {

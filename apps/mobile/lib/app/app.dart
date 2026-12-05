@@ -237,11 +237,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               payload.rev <= rev) {
             return null;
           }
-          final old =
-              prefs.getString('home_public_origin') ??
-              (prefs.getStringList('home_feed_origins') ?? []).firstOrNull;
           pending = jsonEncode({
-            'old': old,
+            'old_origins': {
+              ?prefs.getString('home_public_origin'),
+              ...?prefs.getStringList('home_feed_origins'),
+            }.toList(),
             'origin': payload.origin,
             'rev': payload.rev,
           });
@@ -251,7 +251,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           }
         }
         final data = jsonDecode(pending) as Map<String, dynamic>;
-        final old = data['old'] as String?;
+        // A journal from an older app stored only one origin.
+        final oldOrigins =
+            (data['old_origins'] as List?)?.cast<String>() ??
+            [?(data['old'] as String?)];
         final origin = data['origin'] as String;
         final rev = data['rev'] as int;
         final previous = rewriteTail;
@@ -266,7 +269,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           for (final show in cached) {
             if (show is! Map || show['public_feed_url'] is! String) continue;
             final feed = show['public_feed_url'] as String;
-            final result = rewriteFeedOrigins([feed], [?old], origin);
+            final result = rewriteFeedOrigins([feed], oldOrigins, origin);
             if (result.changed > 0 ||
                 (Uri.tryParse(feed)?.hasAuthority == true &&
                     Uri.parse(feed).origin == origin)) {
@@ -280,9 +283,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             }
           }
           final oldUrls = prefs.getStringList('subscribed_feed_urls') ?? [];
-          final result = rewriteFeedOrigins(oldUrls, [?old], origin);
+          final result = rewriteFeedOrigins(oldUrls, oldOrigins, origin);
           for (final feed in oldUrls) {
-            final updated = rewriteFeedOrigins([feed], [?old], origin);
+            final updated = rewriteFeedOrigins([feed], oldOrigins, origin);
             final uri = Uri.tryParse(feed);
             if (updated.changed == 0 &&
                 !(uri?.hasAuthority == true && uri!.origin == origin)) {
@@ -308,7 +311,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             'home_feed_origins',
             {
               origin,
-              ?old,
+              ...oldOrigins,
               ...?prefs.getStringList('home_feed_origins'),
             }.toList(),
           )) {
@@ -323,7 +326,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           if (!await prefs.remove('notify_pending')) {
             throw StateError('Không xoá được thay đổi');
           }
-          connection.previousOrigins = [?old, ...connection.previousOrigins];
+          connection.previousOrigins = {
+            ...oldOrigins,
+            ...connection.previousOrigins,
+          }.toList();
           connection.publicOrigin = origin;
           publicLoadVersion++;
           if (mounted) {
@@ -332,7 +338,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 if (show is Map && show['public_feed_url'] is String) {
                   show['public_feed_url'] = rewriteFeedOrigins(
                     [show['public_feed_url'] as String],
-                    [?old],
+                    oldOrigins,
                     origin,
                   ).urls.single;
                 }

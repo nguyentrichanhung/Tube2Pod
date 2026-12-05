@@ -252,67 +252,100 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     }, createHttpClient: (_) => FixtureClient());
   });
-  testWidgets(
-    'paired RSS fallback plays the new enclosure after an address change',
-    (tester) async {
-      SharedPreferences.setMockInitialValues({
-        'public_shows': jsonEncode([
-          {
-            'id': 1,
-            'title': 'Cached',
-            'feed_enabled': true,
-            'public_feed_url': oldUrl,
-          },
-        ]),
-      });
-      final controller = ConnectionController(
-        transport: FailingShowsTransport()
+  for (final outage in [false, true]) {
+    testWidgets(
+      'paired RSS fallback repairs links and playback (no-origin outage: $outage)',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({
+          if (outage) 'subscribed_feed_urls': [oldUrl],
+          'public_shows': jsonEncode([
+            {
+              'id': 1,
+              'title': 'Cached',
+              'feed_enabled': true,
+              'public_feed_url': oldUrl,
+            },
+          ]),
+        });
+        final transport = FailingShowsTransport()
           ..publicOrigin = 'https://old.example'
-          ..tunnelNotificationsEnabled = true,
-        storage: MemoryStorage(),
-        discover: () async => [],
-      );
-      await controller.pair(
-        PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
-      );
-      const player = MethodChannel('tube2pod/home_transport');
-      final messenger = tester.binding.defaultBinaryMessenger;
-      final opened = <String>[];
-      messenger.setMockMethodCallHandler(player, (call) async {
-        if (call.method == 'open') opened.add(call.arguments['uri'] as String);
-        return null;
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(player, null));
-      var update = false;
-      await HttpOverrides.runZoned(() async {
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Home(
-              mode: ThemeMode.system,
-              onMode: (_) {},
-              connection: controller,
-              pollNotifications: (_, rev) async => update && rev < 1
-                  ? NotifyPayload(1, 'https://new.example', 1)
-                  : null,
-            ),
-          ),
+          ..tunnelRev = outage ? 1 : null
+          ..tunnelNotificationsEnabled = true;
+        final controller = ConnectionController(
+          transport: transport,
+          storage: MemoryStorage(),
+          discover: () async => [],
         );
-        await tester.pumpAndSettle();
-        expect(controller.status, ConnectionStatus.lan);
-        expect(find.text('Tập thật'), findsOneWidget);
-        update = true;
-        final dynamic state = tester.state(find.byType(Home));
-        await (state.checkNotifications() as Future<void>);
-        await tester.pumpAndSettle();
-        await tester.pageBack();
-        await tester.pumpAndSettle();
-        await tester.tap(find.byTooltip('Phát'));
-        await tester.pumpAndSettle();
-        expect(opened, ['https://new.example/audio.mp3']);
-        await tester.pumpWidget(const SizedBox.shrink());
-      }, createHttpClient: (_) => AddressFeedClient());
-    },
-  );
+        await controller.pair(
+          PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
+        );
+        const player = MethodChannel('tube2pod/home_transport');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        final opened = <String>[];
+        messenger.setMockMethodCallHandler(player, (call) async {
+          if (call.method == 'open') {
+            opened.add(call.arguments['uri'] as String);
+          }
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(player, null));
+        var update = false;
+        final newRev = outage ? 2 : 1;
+        await HttpOverrides.runZoned(() async {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Home(
+                mode: ThemeMode.system,
+                onMode: (_) {},
+                connection: controller,
+                pollNotifications: (_, rev) async => update && rev < newRev
+                    ? NotifyPayload(newRev, 'https://new.example', 1)
+                    : null,
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(controller.status, ConnectionStatus.lan);
+          expect(find.text('Tập thật'), findsOneWidget);
+          final dynamic state = tester.state(find.byType(Home));
+          if (outage) {
+            transport
+              ..publicOrigin = null
+              ..tunnelRev = null
+              ..tunnelNotifyFloor = 1;
+            await controller.reconnect();
+            expect(controller.status, ConnectionStatus.lan);
+            expect(controller.publicOrigin, isNull);
+            await (state.refresh() as Future<void>);
+            await tester.pumpAndSettle();
+            expect(find.text('Tập thật'), findsOneWidget);
+          }
+          update = true;
+          await (state.checkNotifications() as Future<void>);
+          await tester.pumpAndSettle();
+          await tester.pageBack();
+          await tester.pumpAndSettle();
+          await tester.tap(find.byTooltip('Phát'));
+          await tester.pumpAndSettle();
+          expect(opened, ['https://new.example/audio.mp3']);
+          final prefs = await SharedPreferences.getInstance();
+          if (outage) {
+            expect(prefs.getStringList('subscribed_feed_urls'), [
+              'https://new.example/feed.xml',
+            ]);
+            expect(
+              (jsonDecode(
+                prefs.getString('public_shows')!,
+              ) as List).single['public_feed_url'],
+              'https://new.example/feed.xml',
+            );
+            expect(prefs.getInt('notify_rev'), 2);
+          }
+          await tester.pumpWidget(const SizedBox.shrink());
+        }, createHttpClient: (_) => AddressFeedClient());
+      },
+    );
+  }
   testWidgets('address change reloads already displayed public feed', (
     tester,
   ) async {
