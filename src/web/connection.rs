@@ -158,8 +158,8 @@ pub async fn revoke(
     Form(form): Form<CsrfForm>,
 ) -> AppResult<Json<serde_json::Value>> {
     csrf::verify(&token, &headers, &form._csrf)?;
-    devices::revoke(&state.pool, &id).await?;
     crate::services::notify::remove_channel(&state.cfg.data_dir, &id)?;
+    devices::revoke(&state.pool, &id).await?;
     Ok(Json(serde_json::json!({"ok":true})))
 }
 
@@ -174,6 +174,70 @@ mod tests {
         http::{Request, StatusCode},
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn failed_channel_deletion_keeps_device_active_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        sqlx::query(
+            "INSERT INTO devices (id, label, credential) VALUES ('phone', 'Phone', 'credential')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        notify::channel_for(dir.path(), "phone").unwrap();
+        let channel = dir.path().join("notify/phone.json");
+        let backup = dir.path().join("channel-backup");
+        std::fs::rename(&channel, &backup).unwrap();
+        std::fs::create_dir(&channel).unwrap();
+        let identity = crate::device::identity::Identity {
+            server_id: "server".into(),
+            server_key: "key".into(),
+            cert: Default::default(),
+            key: Default::default(),
+        };
+        let router = owner_connection_router(
+            state.clone(),
+            identity,
+            "127.0.0.1:8403".parse().unwrap(),
+            url::Url::parse("http://localhost:8402").unwrap(),
+        );
+        let csrf = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let make_request = || {
+            Request::post("/connection/devices/phone/revoke")
+                .header("host", "localhost:8402")
+                .header("cookie", format!("t2p_csrf={csrf}"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}")))
+                .unwrap()
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(make_request())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let revoked: bool = sqlx::query_scalar("SELECT revoked FROM devices WHERE id = 'phone'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert!(!revoked, "failed cleanup must leave retry available");
+        std::fs::remove_dir(&channel).unwrap();
+        std::fs::rename(&backup, &channel).unwrap();
+        assert_eq!(
+            router.oneshot(make_request()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let revoked: bool = sqlx::query_scalar("SELECT revoked FROM devices WHERE id = 'phone'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert!(revoked);
+        assert!(notify::channels(dir.path()).unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn revoking_device_removes_notify_channel() {
