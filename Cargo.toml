@@ -15,6 +15,7 @@ axum-server = { version = "0.9.2", default-features = false, features = ["tls-ru
 base64 = "0.22"
 chrono = { version = "0.4", features = ["clock"] }
 fs2 = "0.4"
+flate2 = "1"
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 imageproc = { version = "0.25", default-features = false }
@@ -56,8 +57,10 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Threading"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 tar = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 xz2 = "0.1"
 
 [build-dependencies]

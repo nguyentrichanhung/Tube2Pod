@@ -17,6 +17,12 @@ pub struct Config {
     pub ytdlp_path: String,
     pub ffmpeg_path: String,
     pub ffprobe_path: String,
+    #[allow(dead_code, reason = "wired in Task 5")]
+    pub cloudflared_path: PathBuf,
+    #[allow(dead_code, reason = "wired in Task 5")]
+    pub ntfy_url: Url,
+    #[allow(dead_code, reason = "wired in Task 5")]
+    pub tunnel_health_fail: std::time::Duration,
 }
 
 impl Config {
@@ -70,6 +76,14 @@ impl Config {
                 "BIND_SHARING uses the same port as {key}"
             );
         }
+        let data_dir = PathBuf::from(value("DATA_DIR", Some("./data")).unwrap());
+        let minutes: u64 = value("TUNNEL_HEALTH_FAIL_MINUTES", Some("5"))
+            .unwrap()
+            .parse()
+            .context("invalid TUNNEL_HEALTH_FAIL_MINUTES")?;
+        let seconds = minutes
+            .checked_mul(60)
+            .context("TUNNEL_HEALTH_FAIL_MINUTES is too large")?;
         Ok(Self {
             bind_admin,
             bind_public,
@@ -95,7 +109,17 @@ impl Config {
                 url
             },
             public_base_url,
-            data_dir: PathBuf::from(value("DATA_DIR", Some("./data")).unwrap()),
+            cloudflared_path: value("CLOUDFLARED_PATH", None)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    data_dir
+                        .join("tools")
+                        .join(format!("cloudflared{}", std::env::consts::EXE_SUFFIX))
+                }),
+            ntfy_url: Url::parse(&value("NTFY_URL", Some("https://ntfy.sh")).unwrap())
+                .context("invalid NTFY_URL")?,
+            tunnel_health_fail: std::time::Duration::from_secs(seconds),
+            data_dir,
             desktop_session: value("TUBE2POD_DESKTOP_SESSION", None).map(PathBuf::from),
             ytdlp_path: value("YTDLP_PATH", Some("yt-dlp")).unwrap(),
             ffmpeg_path: value("FFMPEG_PATH", Some("ffmpeg")).unwrap(),
@@ -111,6 +135,29 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_tunnel_defaults() {
+        let cfg = Config::from_lookup(env(&[("DATA_DIR", "/tmp/t2p")])).unwrap();
+        assert_eq!(
+            cfg.cloudflared_path,
+            cfg.data_dir
+                .join("tools")
+                .join(format!("cloudflared{}", std::env::consts::EXE_SUFFIX))
+        );
+        assert_eq!(cfg.ntfy_url.as_str(), "https://ntfy.sh/");
+        assert_eq!(cfg.tunnel_health_fail, std::time::Duration::from_secs(300));
+        let cfg = Config::from_lookup(env(&[
+            ("CLOUDFLARED_PATH", "/custom/cloudflared"),
+            ("NTFY_URL", "http://localhost:1234"),
+            ("TUNNEL_HEALTH_FAIL_MINUTES", "7"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.cloudflared_path, PathBuf::from("/custom/cloudflared"));
+        assert_eq!(cfg.ntfy_url.as_str(), "http://localhost:1234/");
+        assert_eq!(cfg.tunnel_health_fail, std::time::Duration::from_secs(420));
+        assert!(Config::from_lookup(env(&[("TUNNEL_HEALTH_FAIL_MINUTES", "invalid")])).is_err());
+    }
 
     #[test]
     fn public_ip_url_defaults_and_validates_scheme() {
