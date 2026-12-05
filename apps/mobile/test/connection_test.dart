@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
@@ -24,7 +25,8 @@ class FailingOriginsStore extends InMemorySharedPreferencesStore {
 }
 
 class MemoryStorage extends FlutterSecureStorage {
-  String? saved;
+  final values = <String, String>{};
+  String? get saved => values['home'];
   @override
   Future<void> write({
     required String key,
@@ -36,7 +38,11 @@ class MemoryStorage extends FlutterSecureStorage {
     AppleOptions? mOptions,
     WindowsOptions? wOptions,
   }) async {
-    saved = value;
+    if (value == null) {
+      values.remove(key);
+    } else {
+      values[key] = value;
+    }
   }
 
   @override
@@ -48,7 +54,7 @@ class MemoryStorage extends FlutterSecureStorage {
     WebOptions? webOptions,
     AppleOptions? mOptions,
     WindowsOptions? wOptions,
-  }) async => saved;
+  }) async => values[key];
 }
 
 class FakeTransport extends HomeTransport {
@@ -61,6 +67,10 @@ class FakeTransport extends HomeTransport {
   bool lanUnavailable = false;
   bool remoteMismatch = false;
   final paths = <String>[];
+  final notifyHeaders = <Map<String, String>>[];
+  Completer<void>? blockNotify;
+  final notifyStarted = Completer<void>();
+  int grants = 0;
   @override
   Future<HomeResponse> request(
     HomeEndpoint endpoint,
@@ -74,8 +84,33 @@ class FakeTransport extends HomeTransport {
       throw PlatformException(code: 'transportError');
     }
     if (mismatch) throw PlatformException(code: 'identityMismatch');
+    if (endpoint.uri.path == '/v1/notify') {
+      notifyHeaders.add(request.headers);
+      if (blockNotify != null) {
+        if (!notifyStarted.isCompleted) notifyStarted.complete();
+        await blockNotify!.future;
+        blockNotify = null;
+      }
+      return HomeResponse(
+        200,
+        Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'url': 'https://ntfy.example',
+              'topic': 't2p-AAECAwQFBgcICQoLDA0ODw',
+              'key': base64Url
+                  .encode(List<int>.filled(32, 1))
+                  .replaceAll('=', ''),
+            }),
+          ),
+        ),
+      );
+    }
     final body = endpoint.uri.path == '/v1/pair'
-        ? {'server_id': returnedId, 'credential': 'secret'}
+        ? {
+            'server_id': returnedId,
+            'credential': ++grants == 1 ? 'secret' : 'newsecret',
+          }
         : {
             'server_id': returnedId,
             'admin_uri': adminUri,
@@ -89,6 +124,67 @@ class FakeTransport extends HomeTransport {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
+  test(
+    'enrolls notification channel on LAN once using device credential',
+    () async {
+      final transport = FakeTransport();
+      final storage = MemoryStorage();
+      final controller = ConnectionController(
+        transport: transport,
+        storage: storage,
+        discover: () async => [],
+      );
+      await controller.pair(
+        PairEnvelopeV1(
+          'home',
+          Uri.parse('https://192.168.1.5:1234'),
+          'AQ',
+          'ticket',
+        ),
+      );
+      expect(transport.notifyHeaders.single['Authorization'], 'Bearer secret');
+      expect(
+        jsonDecode(storage.values['notify_channel']!)['topic'],
+        't2p-AAECAwQFBgcICQoLDA0ODw',
+      );
+      expect(
+        storage.values['notify_channel_background'],
+        storage.values['notify_channel'],
+      );
+      storage.values.remove('notify_channel_background');
+      await controller.reconnect();
+      expect(
+        storage.values['notify_channel_background'],
+        storage.values['notify_channel'],
+      );
+      expect(transport.notifyHeaders.length, 1);
+    },
+  );
+  test('overlapping pair cannot install the previous device channel', () async {
+    final transport = FakeTransport()..blockNotify = Completer<void>();
+    final storage = MemoryStorage();
+    final controller = ConnectionController(
+      transport: transport,
+      storage: storage,
+    );
+    final envelope = PairEnvelopeV1(
+      'home',
+      Uri.parse('https://192.168.1.5:1234'),
+      'AQ',
+      'ticket',
+    );
+    final first = controller.pair(envelope);
+    await transport.notifyStarted.future;
+    final second = controller.pair(envelope);
+    transport.blockNotify!.complete();
+    await Future.wait([first, second]);
+    expect(transport.notifyHeaders.map((h) => h['Authorization']), [
+      'Bearer secret',
+      'Bearer newsecret',
+    ]);
+    expect(controller.credential, 'newsecret');
+    expect(storage.values['notify_channel'], isNotNull);
+  });
   test('older server without origins connects with empty history', () async {
     final controller = ConnectionController(
       transport: FakeTransport()..omitOrigins = true,
@@ -250,6 +346,7 @@ void main() {
       '/v1/pair',
       '/v1/pair',
       '/v1/connection',
+      '/v1/notify',
     ]);
   });
   test(
@@ -276,7 +373,7 @@ void main() {
         throwsA(isA<PlatformException>()),
       );
       expect(transport.paths.last, 'https://192.168.1.6:1234/v1/connection');
-      expect(transport.paths.where((p) => p.contains('192.168.1.5')).length, 2);
+      expect(transport.paths.where((p) => p.contains('192.168.1.5')).length, 3);
       transport.mismatch = false;
       await controller.reconnect();
       expect(controller.status, ConnectionStatus.lan);

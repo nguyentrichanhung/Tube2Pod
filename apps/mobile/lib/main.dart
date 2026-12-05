@@ -2,5 +2,10 @@
 import 'package:flutter/material.dart';
 
 import 'app/app.dart';
+import 'features/connection/background_worker.dart';
 
-void main() => runApp(const Tube2PodApp());
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  setupBackgroundChecks().catchError((Object _) {});
+  runApp(const Tube2PodApp());
+}
