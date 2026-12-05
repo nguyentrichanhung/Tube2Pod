@@ -1,6 +1,10 @@
 use anyhow::{bail, Context};
 use sha2::{Digest, Sha256};
-use std::{io::Write, path::Path, time::Duration};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Copy)]
@@ -8,6 +12,7 @@ enum Format {
     Raw,
     Zip,
     TarXz,
+    TarGz,
 }
 struct Asset {
     name: &'static str,
@@ -101,22 +106,69 @@ fn assets_for(os: &str, arch: &str) -> anyhow::Result<Vec<Asset>> {
     Ok(result)
 }
 
+fn cloudflared_asset_for(os: &str, arch: &str) -> anyhow::Result<Asset> {
+    let (file, hash, format) = match (os, arch) {
+        ("linux", "x86_64") => (
+            "cloudflared-linux-amd64",
+            "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef",
+            Format::Raw,
+        ),
+        ("windows", "x86_64") => (
+            "cloudflared-windows-amd64.exe",
+            "d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba",
+            Format::Raw,
+        ),
+        ("macos", "aarch64") => (
+            "cloudflared-darwin-arm64.tgz",
+            "898c3fbb9660b56c1badc03e9cb978e9c503c206dc9ce611126da681de726d60",
+            Format::TarGz,
+        ),
+        ("macos", "x86_64") => (
+            "cloudflared-darwin-amd64.tgz",
+            "09d1bf18ac1659e14d008e4111be2e312b0227173ace39f96219c8e1fa3bf5a7",
+            Format::TarGz,
+        ),
+        _ => bail!("no verified cloudflared for this operating system and architecture"),
+    };
+    Ok(asset(
+        if os == "windows" {
+            "cloudflared.exe"
+        } else {
+            "cloudflared"
+        },
+        &format!("https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/{file}"),
+        hash,
+        format,
+    ))
+}
+
+#[allow(dead_code, reason = "wired in Task 5")]
+pub async fn install_cloudflared(dir: &Path) -> anyhow::Result<PathBuf> {
+    let item = cloudflared_asset_for(std::env::consts::OS, std::env::consts::ARCH)?;
+    let path = dir.join(item.name);
+    install_assets(dir, &[item], |_| {}).await?;
+    Ok(path)
+}
+
 /// Installs missing tools in `dir`; reports the name of each tool being downloaded.
 pub async fn install(dir: &Path, progress: impl FnMut(&str)) -> anyhow::Result<()> {
     install_assets(dir, &assets()?, progress).await
 }
 
-async fn version(path: &Path, name: &str) -> anyhow::Result<()> {
-    let flag = if name.starts_with("yt-dlp") {
+fn version_flag(name: &str) -> &'static str {
+    if name.starts_with("yt-dlp") || name.starts_with("cloudflared") {
         "--version"
     } else {
         "-version"
-    };
+    }
+}
+
+async fn version(path: &Path, name: &str) -> anyhow::Result<()> {
     let status = tokio::time::timeout(Duration::from_secs(10), async {
         let mut delay = Duration::from_millis(10);
         for attempt in 0..=5 {
             let child = tokio::process::Command::new(path)
-                .arg(flag)
+                .arg(version_flag(name))
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true)
@@ -276,29 +328,41 @@ fn extract(source: &Path, destination: &Path, asset: &Asset) -> anyhow::Result<(
             }
         }
         #[cfg(target_os = "linux")]
-        Format::TarXz => {
-            let mut archive = tar::Archive::new(xz2::read::XzDecoder::new(file));
-            let mut found = false;
-            for entry in archive.entries()? {
-                let mut entry = entry?;
-                if entry.header().entry_type().is_file()
-                    && entry.path()?.file_name().is_some_and(|n| n == asset.name)
-                {
-                    if found {
-                        bail!("duplicate binary in archive");
-                    }
-                    std::io::copy(&mut entry, &mut output)?;
-                    found = true;
-                }
-            }
-            if !found {
-                bail!("binary missing from archive");
-            }
-        }
+        Format::TarXz => extract_tar(xz2::read::XzDecoder::new(file), &mut output, asset)?,
         #[cfg(not(target_os = "linux"))]
         Format::TarXz => bail!("tar.xz tools are only supported on Linux"),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Format::TarGz => extract_tar(flate2::read::GzDecoder::new(file), &mut output, asset)?,
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Format::TarGz => bail!("tar.gz tools are only supported on Linux and macOS"),
     }
     output.flush()?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn extract_tar(
+    reader: impl std::io::Read,
+    output: &mut std::fs::File,
+    asset: &Asset,
+) -> anyhow::Result<()> {
+    let mut archive = tar::Archive::new(reader);
+    let mut found = false;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type().is_file()
+            && entry.path()?.file_name().is_some_and(|n| n == asset.name)
+        {
+            if found {
+                bail!("duplicate binary in archive");
+            }
+            std::io::copy(&mut entry, output)?;
+            found = true;
+        }
+    }
+    if !found {
+        bail!("binary missing from archive");
+    }
     Ok(())
 }
 
@@ -312,6 +376,94 @@ mod tests {
     };
     #[cfg(unix)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn cloudflared_assets_pin_release() {
+        for (os, arch, file, hash, tgz) in [
+            (
+                "linux",
+                "x86_64",
+                "cloudflared-linux-amd64",
+                "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef",
+                false,
+            ),
+            (
+                "windows",
+                "x86_64",
+                "cloudflared-windows-amd64.exe",
+                "d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba",
+                false,
+            ),
+            (
+                "macos",
+                "aarch64",
+                "cloudflared-darwin-arm64.tgz",
+                "898c3fbb9660b56c1badc03e9cb978e9c503c206dc9ce611126da681de726d60",
+                true,
+            ),
+            (
+                "macos",
+                "x86_64",
+                "cloudflared-darwin-amd64.tgz",
+                "09d1bf18ac1659e14d008e4111be2e312b0227173ace39f96219c8e1fa3bf5a7",
+                true,
+            ),
+        ] {
+            let item = cloudflared_asset_for(os, arch).unwrap();
+            assert_eq!(
+                item.url,
+                format!(
+                    "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/{file}"
+                )
+            );
+            assert_eq!(item.sha256, hash);
+            assert!(if tgz {
+                matches!(item.format, Format::TarGz)
+            } else {
+                matches!(item.format, Format::Raw)
+            });
+            assert_eq!(
+                item.name,
+                if os == "windows" {
+                    "cloudflared.exe"
+                } else {
+                    "cloudflared"
+                }
+            );
+        }
+        assert!(cloudflared_asset_for("linux", "aarch64").is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn extracts_cloudflared_from_tgz() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("archive.tgz");
+        let encoder = flate2::write::GzEncoder::new(
+            std::fs::File::create(&source).unwrap(),
+            flate2::Compression::default(),
+        );
+        let mut archive = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(6);
+        header.set_mode(0o755);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, "cloudflared", &b"binary"[..])
+            .unwrap();
+        archive.into_inner().unwrap().finish().unwrap();
+        let destination = dir.path().join("binary");
+        let item = cloudflared_asset_for("macos", "aarch64").unwrap();
+        extract(&source, &destination, &item).unwrap();
+        assert_eq!(std::fs::read(destination).unwrap(), b"binary");
+    }
+
+    #[test]
+    fn version_flag_for_cloudflared() {
+        assert_eq!(version_flag("cloudflared.exe"), "--version");
+        assert_eq!(version_flag("yt-dlp"), "--version");
+        assert_eq!(version_flag("ffmpeg"), "-version");
+    }
 
     #[test]
     fn macos_arm_assets_use_approved_release() {
