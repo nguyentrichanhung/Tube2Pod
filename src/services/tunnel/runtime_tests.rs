@@ -948,7 +948,7 @@ fn failing_cloudflared(dir: &std::path::Path, stderr: &str) -> super::launcher::
 }
 
 #[tokio::test]
-async fn child_stderr_is_logged_safely_and_rate_limit_is_explained() {
+async fn child_stderr_is_classified_but_never_logged_verbatim() {
     use axum::{
         body::{to_bytes, Body},
         http::Request,
@@ -967,8 +967,9 @@ async fn child_stderr_is_logged_safely_and_rate_limit_is_explained() {
             .finish(),
     );
     let token = "0123456789abcdef0123456789abcdef0123456789a";
+    let topic = "t2p-6p6nP9JGa92KLXKmVk0YWA";
     let stderr = format!(
-        "stale stderr\n{:8192}\nstartup diagnostic\n{RATE_LIMIT_STDERR}\nERR https://example.test/feed/{token}\nERR feed token={token}\n",
+        "stale stderr\n{:8192}\nstartup diagnostic\n{RATE_LIMIT_STDERR} {topic}\nERR https://example.test/feed/{token}\nERR feed token={token}\n",
         ""
     );
     f.state
@@ -1011,19 +1012,21 @@ async fn child_stderr_is_logged_safely_and_rate_limit_is_explained() {
     );
     assert!(!html.contains("Tunnelstore"));
     let logs = std::fs::read_to_string(log_path).unwrap();
+    for text in [
+        topic,
+        token,
+        "example.test",
+        "Tunnelstore request failed",
+        "startup diagnostic",
+        "stale stderr",
+    ] {
+        assert!(!logs.contains(text), "forwarded child stderr: {text}");
+    }
     assert!(
         logs.lines().any(|line| line.contains(" WARN ")
-            && line.contains("status 429")
-            && line.contains("Tunnelstore request failed")),
-        "{logs}"
-    );
-    assert!(logs.contains("startup diagnostic"), "{logs}");
-    assert!(
-        !logs.contains("example.test") && !logs.contains(token),
-        "{logs}"
-    );
-    assert!(
-        !logs.contains("stale stderr") && logs.len() < 2048,
+            && line.contains("cloudflared stopped")
+            && line.contains("status=Some(")
+            && line.contains("provisioning=Some(RateLimited)")),
         "{logs}"
     );
     f.state.tunnel.shutdown().await;

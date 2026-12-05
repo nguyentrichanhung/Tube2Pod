@@ -323,17 +323,8 @@ impl StderrCapture {
             &text
         };
         let provisioning = ProvisioningFailure::from_stderr(stderr);
-        // Even at info, omit diagnostics containing paths, escapes or bare feed tokens.
-        let lines: Vec<_> = stderr
-            .lines()
-            .filter(|line| {
-                !line.contains(['/', '\\', '%'])
-                    && !line
-                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-                        .any(|word| word.len() >= 43) // 32-byte base64url feed token
-            })
-            .collect();
-        tracing::warn!(?status, ?provisioning, stderr = ?lines, "cloudflared stopped");
+        // Child output can contain secrets of any length; log only the classification.
+        tracing::warn!(?status, ?provisioning, "cloudflared stopped");
         provisioning
     }
 }
