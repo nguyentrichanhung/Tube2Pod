@@ -13,14 +13,12 @@ pub struct AppState {
     pub relay: Arc<crate::relay::client::Runtime>,
 }
 
-#[allow(dead_code, reason = "wired in Task 6")]
 pub enum Source {
     Tunnel,
     Direct,
 }
 
 impl AppState {
-    #[allow(dead_code, reason = "wired in Task 6")]
     pub fn address_change(
         &self,
     ) -> Option<(Source, crate::services::sharing::runtime::AddressChange)> {
@@ -35,7 +33,10 @@ impl AppState {
         if direct.enabled && direct.address.is_some() {
             return direct.change.map(|change| (Source::Direct, change));
         }
-        None
+        tunnel
+            .change
+            .map(|change| (Source::Tunnel, change))
+            .or_else(|| direct.change.map(|change| (Source::Direct, change)))
     }
 
     pub fn effective_public_base_url(&self) -> crate::error::AppResult<Option<url::Url>> {
