@@ -86,9 +86,19 @@ async fn pair(State(state): State<MobileState>, Json(req): Json<Pair>) -> AppRes
     ))
 }
 async fn connection(State(state): State<MobileState>) -> Json<Value> {
-    Json(
-        json!({"server_id":state.server_id.as_str(), "admin_uri":state.app.relay.enabled().then(|| state.app.relay.registration()).flatten().map(|r| r.admin_uri), "public_origin":state.app.effective_public_base_url().ok().flatten().map(|u| u.origin().ascii_serialization())}),
-    )
+    let (origin, previous) = state.app.mobile_public_origin();
+    let relay = state
+        .app
+        .relay
+        .enabled()
+        .then(|| state.app.relay.registration())
+        .flatten();
+    Json(json!({
+        "server_id": state.server_id.as_str(),
+        "previous_public_origins": previous,
+        "admin_uri": relay.map(|r| r.admin_uri),
+        "public_origin": origin.map(|u| u.origin().ascii_serialization()),
+    }))
 }
 async fn show_json(state: &AppState, show: Show) -> AppResult<Value> {
     let count: i64 =
@@ -320,6 +330,94 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_owned()))
             .unwrap()
+    }
+    async fn connection_response(state: &MobileState, token: &str) -> Value {
+        let response = router(state.clone(), RouteKind::Lan)
+            .oneshot(request("GET", "/v1/connection", token, ""))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn connection_only_offers_rewrites_to_the_winning_sharing_origin() {
+        use crate::{
+            db::settings,
+            relay::registration::{save_home, RelayRegistration},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app =
+            crate::services::sharing::runtime::tests::fixture(dir.path(), "127.0.0.1:0", None)
+                .await;
+        let path = dir.path().join("relay.json");
+        save_home(
+            &path,
+            &RelayRegistration {
+                id: "test".into(),
+                public_origin: "https://relay.example/".into(),
+                admin_uri: "https://relay-admin.example/".into(),
+                credential: "test fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(path.with_extension("enabled"), b"1")
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("https://{addr}").parse().unwrap();
+        app.relay = Arc::new(
+            crate::relay::client::Runtime::load(Some(endpoint), path, addr, addr)
+                .await
+                .unwrap(),
+        );
+        settings::set_many(
+            &app.pool,
+            &[("sharing_enabled", "1"), ("sharing_subdomain", "mypod")],
+        )
+        .await
+        .unwrap();
+        crate::services::sharing::Runtime::migrate_legacy(&app.pool, dir.path())
+            .await
+            .unwrap();
+        app.sharing.start_if_enabled(app.clone()).await.unwrap();
+        let (ticket, _) = devices::issue(&app.pool, 0).await.unwrap();
+        let token = devices::redeem(&app.pool, &ticket, "phone", 1)
+            .await
+            .unwrap()
+            .credential;
+        let mut state = MobileState {
+            app,
+            server_id: Arc::new("server".into()),
+        };
+
+        let on_relay = connection_response(&state, &token).await;
+        assert_eq!(on_relay["public_origin"], "https://relay.example");
+        assert_eq!(on_relay["admin_uri"], "https://relay-admin.example/");
+        assert_eq!(on_relay["previous_public_origins"], json!([]));
+
+        state.app.sharing.enable(state.app.clone()).await.unwrap();
+        let on_ip = connection_response(&state, &token).await;
+        assert_eq!(on_ip["public_origin"], "https://1.1.1.1");
+        assert_eq!(
+            on_ip["previous_public_origins"],
+            json!(["https://mypod.duckdns.org"])
+        );
+
+        // Even an override spelling the same URL is not a built-in rewrite target.
+        Arc::make_mut(&mut state.app.cfg).public_base_url =
+            Some("https://1.1.1.1/".parse().unwrap());
+        let on_override = connection_response(&state, &token).await;
+        assert_eq!(on_override["public_origin"], "https://1.1.1.1");
+        assert_eq!(on_override["previous_public_origins"], json!([]));
+        state.app.sharing.shutdown().await;
+        state.app.relay.set_enabled(false).await.unwrap();
     }
     #[tokio::test]
     async fn share_url_requires_enabled_complete_feed() {

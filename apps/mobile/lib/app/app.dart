@@ -10,6 +10,7 @@ import '../features/connection/connection_controller.dart';
 import '../platform/home_transport.dart';
 import '../features/admin/admin_screen.dart';
 import '../features/listen/listen_screen.dart';
+import '../features/listen/feed_origins.dart';
 import '../features/listen/public_feed.dart';
 import '../features/shows/shows_screen.dart';
 import '../features/connection/connection_screen.dart';
@@ -78,6 +79,8 @@ class _HomeState extends State<Home> {
   List<Map<String, dynamic>> subscriptions = [];
   List<Map<String, dynamic>> subscriptionEpisodes = [];
   int subscriptionVersion = 0;
+  int pendingRewriteCount = 0;
+  Future<void> rewriteTail = Future.value();
   List<Map<String, dynamic>> get visibleSubscriptions => subscriptions
       .where(
         (subscription) => !shows.any(
@@ -141,6 +144,8 @@ class _HomeState extends State<Home> {
       return;
     }
     try {
+      final prefs = await SharedPreferences.getInstance();
+      await rewriteSubscriptions(prefs);
       final result = await connection.request('/v1/shows') as List;
       final all = <Map<String, dynamic>>[];
       for (final show in result) {
@@ -171,7 +176,6 @@ class _HomeState extends State<Home> {
             },
           )
           .toList();
-      final prefs = await SharedPreferences.getInstance();
       await prefs.setString('public_shows', jsonEncode(publicShows));
       if (mounted) {
         setState(() {
@@ -182,6 +186,45 @@ class _HomeState extends State<Home> {
     } catch (e) {
       message(e);
       await loadPublic();
+    }
+  }
+
+  Future<void> rewriteSubscriptions(SharedPreferences prefs) async {
+    final previous = rewriteTail;
+    final complete = Completer<void>();
+    rewriteTail = complete.future;
+    try {
+      await previous;
+      final rewritten = rewriteFeedOrigins(
+        prefs.getStringList('subscribed_feed_urls') ?? [],
+        connection.previousOrigins,
+        connection.publicOrigin,
+      );
+      if (rewritten.changed > 0) pendingRewriteCount = rewritten.changed;
+      if (pendingRewriteCount > 0) {
+        try {
+          if (!await prefs.setStringList(
+            'subscribed_feed_urls',
+            rewritten.urls,
+          )) {
+            throw StateError('Không lưu được địa chỉ feed mới');
+          }
+          subscriptionVersion++;
+          final changed = pendingRewriteCount;
+          pendingRewriteCount = 0;
+          message('Địa chỉ máy nhà đã đổi; đã cập nhật $changed show');
+          unawaited(
+            loadSubscriptions().catchError((Object error) {
+              message(error);
+            }),
+          );
+        } catch (error) {
+          await prefs.reload();
+          message(error);
+        }
+      }
+    } finally {
+      complete.complete();
     }
   }
 
@@ -206,6 +249,7 @@ class _HomeState extends State<Home> {
     final version = subscriptionVersion;
     final prefs = await SharedPreferences.getInstance();
     final urls = prefs.getStringList('subscribed_feed_urls') ?? [];
+    final homeOrigins = prefs.getStringList('home_feed_origins') ?? [];
     final found = <Map<String, dynamic>>[];
     final all = <Map<String, dynamic>>[];
     for (final url in urls) {
@@ -218,7 +262,11 @@ class _HomeState extends State<Home> {
       try {
         all.addAll(await readFeed(url, show));
       } catch (_) {
-        show['title'] = 'Không tải được feed';
+        final uri = Uri.tryParse(url);
+        show['title'] =
+            uri != null && uri.hasAuthority && homeOrigins.contains(uri.origin)
+            ? 'Không tải được feed — kết nối lại với máy nhà để lấy địa chỉ mới'
+            : 'Không tải được feed';
       }
       found.add(show);
     }
@@ -229,6 +277,10 @@ class _HomeState extends State<Home> {
           subscriptionEpisodes = all;
         } else {
           final current = prefs.getStringList('subscribed_feed_urls') ?? [];
+          subscriptions.removeWhere((show) => !current.contains(show['id']));
+          subscriptionEpisodes.removeWhere(
+            (episode) => !current.contains(episode['show_id']),
+          );
           for (final show in found) {
             if (current.contains(show['id']) &&
                 !subscriptions.any((s) => s['id'] == show['id'])) {
@@ -263,7 +315,11 @@ class _HomeState extends State<Home> {
       'public_feed_url': url,
     };
     final items = await readFeed(url, show);
-    await prefs.setStringList('subscribed_feed_urls', [...urls, url]);
+    final current = prefs.getStringList('subscribed_feed_urls') ?? [];
+    if (current.contains(url)) {
+      throw const FormatException('Show đã được thêm');
+    }
+    await prefs.setStringList('subscribed_feed_urls', [...current, url]);
     subscriptionVersion++;
     if (mounted) {
       setState(() {

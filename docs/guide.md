@@ -17,11 +17,11 @@ Không cần Tailscale hay máy chủ relay để chia sẻ trực tiếp từ n
 - Quản lý show, tập, hàng đợi, ảnh bìa và feed RSS riêng cho từng show.
 - Nghe thử, phát hành, lọc thư viện; giao diện sáng/tối/theo hệ thống.
 - Ghép app điện thoại trong LAN bằng QR một lần; quản trị chỉ ở máy nhà.
-- Chia sẻ podcast qua HTTPS tích hợp: Tube2Pod tự cập nhật Duck DNS và gia hạn chứng chỉ. Không cần Caddy nếu dùng tên miền Duck DNS.
+- Chia sẻ podcast qua HTTPS tích hợp bằng IPv4 công khai, không cần Caddy.
 
 ```text
 YouTube → yt-dlp → ffmpeg → MP3 + SQLite trên máy nhà
-Người nghe → HTTPS/tên miền Duck DNS → router (TCP 443) → Tube2Pod :8443
+Người nghe → HTTPS/IP công khai → router (TCP 443) → Tube2Pod :8443
 Chủ máy  → http://localhost:8402 → web quản trị
 ```
 
@@ -71,7 +71,6 @@ Bộ cài ứng dụng tự tải công cụ media; hướng dẫn cài thủ c�
 | `yt-dlp` standalone | Xem trước/tải audio | [Bản chính thức](https://github.com/yt-dlp/yt-dlp#release-files) |
 | `ffmpeg` và `ffprobe` | Chuyển và kiểm tra MP3 | [FFmpeg Downloads](https://ffmpeg.org/download.html) |
 | IP công khai, quyền cấu hình router | Chia sẻ tích hợp từ nhà | Chuyển tiếp TCP 443 tới Tube2Pod |
-| Tài khoản Duck DNS | Tên miền cho chia sẻ tích hợp | [Duck DNS](https://www.duckdns.org/) |
 
 Dùng `yt-dlp_linux` cho Linux x64, `yt-dlp_macos` cho macOS, `yt-dlp.exe` cho Windows. Bản `pip install --user` có thể mất module Python vì ứng dụng chạy yt-dlp với HOME/cache riêng; ưu tiên standalone. Máy cần đủ chỗ lưu audio và luôn hoạt động khi người nghe truy cập. Không cần Rust nếu đã có gói native phù hợp.
 
@@ -164,20 +163,22 @@ Mở **[http://localhost:8402](http://localhost:8402)** trên máy chạy server
 3. Mở **Tạo tập**: dán URL YouTube có quyền sử dụng, chọn show, chờ preview và chọn bản audio.
 4. Nhấn **Tạo tập**, theo dõi hàng đợi; khi **Sẵn sàng**, mở tập để nghe thử.
 5. Vào show → **Feed RSS**, hoàn tất checklist, bật feed và phát hành các tập sẵn sàng. Cần địa chỉ công khai hợp lệ để bật RSS, chẳng hạn địa chỉ từ chia sẻ tích hợp.
-6. Sao chép **toàn bộ URL feed** và thêm vào app podcast. Nếu gửi lên Apple Podcasts, dùng [Apple Podcasts Connect](https://podcastsconnect.apple.com/).
+6. Sao chép **toàn bộ URL feed** để theo dõi bằng URL trong app podcast. Feed dùng IP không dành để gửi lên thư mục Apple Podcasts; khả năng phát trên Apple Podcasts chưa được kiểm chứng.
 
 Ghép điện thoại trong cùng Wi-Fi: **Kết nối → Tạo mã ghép cặp**, quét bằng app Tube2Pod; tạo QR mới cho mỗi thiết bị. QR dùng một lần/có hạn; thu hồi thiết bị ở cùng trang. Xem [app mobile](../apps/mobile/README.md).
 
 <a id="https"></a>
-## HTTPS tại nhà và tên miền miễn phí
+## Chia sẻ HTTPS bằng IP nhà
 
-1. Mở **Cài đặt → Chia sẻ ra Internet** trên máy chạy Tube2Pod. Tạo tên miền phụ trên [Duck DNS](https://www.duckdns.org/), nhập phần tên trước `.duckdns.org` và token vào trang cài đặt, rồi bấm **Bật**. Không chia sẻ token.
-2. Trên router, chuyển tiếp **TCP 443 bên ngoài → địa chỉ mạng nội bộ của máy chạy Tube2Pod, cổng 8443** theo hướng dẫn trên trang. Đặt IP cố định cho máy trên router và cho phép Tube2Pod qua tường lửa. **Không chuyển tiếp 8400–8403 ra Internet.**
-3. Bấm **Kiểm tra lại**; nếu cần, chờ đến giờ được thử lại. Tube2Pod tự cập nhật Duck DNS và tự cấp, gia hạn chứng chỉ. Bật RSS cho show rồi sao chép toàn bộ URL feed. Kiểm tra feed, ảnh bìa và MP3 từ 4G/5G hoặc mạng ngoài nhà; localhost không chứng minh truy cập được từ Internet.
+Mở **Cài đặt → Chia sẻ ra Internet**, rồi bấm **Bật chia sẻ**. Tube2Pod sẽ mở cổng 443 trên router và công khai feed, file MP3 và ảnh bìa qua IP nhà bạn. Tube2Pod dùng UPnP mở TCP 443 với lease 1 giờ, tự làm mới, đồng thời xin và gia hạn chứng chỉ HTTPS.
 
-Nếu nhà mạng dùng **CGNAT**, chuyển tiếp cổng trên router nhà thường không đủ. Hỏi nhà mạng cách xin IP công khai. Tube2Pod chưa tích hợp đường hầm Internet.
+Nếu router không hỗ trợ UPnP hoặc không tự mở được cổng, chuyển tiếp TCP `443 → <IP LAN>:8443` trên router (nếu đổi `BIND_SHARING`, dùng cổng tương ứng). Cho phép qua tường lửa; không chuyển tiếp 8400–8403 ra Internet. Bấm **Kiểm tra lại** sau khi cấu hình. Nếu máy có IP công khai trực tiếp, mở cổng 443 trên tường lửa và chuyển về cổng chia sẻ.
 
-Đã dùng tên miền riêng? Giữ Caddy và đặt `PUBLIC_BASE_URL` theo địa chỉ HTTPS của bạn. Khi biến này được đặt, chia sẻ tích hợp bị khoá; địa chỉ cấu hình sẵn được ưu tiên trước chia sẻ tích hợp và relay. Xem [hướng dẫn HTTPS chi tiết](../deploy/direct-https.md).
+Bật feed và kiểm tra feed, ảnh bìa, phát và tua MP3 từ 4G/5G hoặc mạng ngoài nhà. Wi-Fi nhà có thể không mở được link công khai nếu router thiếu NAT loopback; localhost không chứng minh truy cập Internet. CGNAT hoặc hai lớp NAT có thể ngăn kết nối vào; hỏi nhà mạng về IPv4 công khai. Cảnh báo IP lệch có thể do VPN và không tự nó chặn xin chứng chỉ.
+
+Khi IP đổi, link cũ không còn dùng được: gửi link mới cho người nghe. App mobile tự cập nhật các feed của máy nhà khi kết nối lại. Khi nâng cấp từ chia sẻ bằng tên miền cũ, chia sẻ tích hợp sẽ tắt; hãy bấm **Bật chia sẻ** lại và gửi link mới cho người nghe. Link Duck DNS cũ sẽ không còn dùng được và bạn có thể xoá tên miền phụ cũ. Sao lưu toàn bộ thư mục dữ liệu chứa khoá chứng chỉ, nên giữ bản sao riêng tư; sao lưu SQLite không chứa các khoá này.
+
+Tên miền riêng: dùng Caddy và đặt `PUBLIC_BASE_URL`; cấu hình này ưu tiên hơn chia sẻ tích hợp và relay. Xem [hướng dẫn HTTPS](../deploy/direct-https.md).
 
 <a id="operations"></a>
 ## Vận hành, backup và nâng cấp
@@ -219,7 +220,7 @@ Cleanup chạy lúc khởi động và mỗi 24 giờ:
 
 - Audio cũ/không còn được tham chiếu: mặc định 7 ngày (`retention_old_audio_days`); giữ audio hiện tại của mọi tập. File phiên bản gắn với tập tính theo `updated_at`, file mồ côi theo mtime.
 - Thư mục tạm của tập `failed/cancelled/ready/published` và UUID mồ côi: mặc định 24 giờ (`retention_tmp_hours`), theo mtime; bỏ qua queued/running, `tmp/yt-dlp` và thư mục không phải UUID. Hai giá trị retention được giới hạn tối thiểu 1 ngày/giờ.
-- Transcript chuẩn không bị retention xóa. Bản sao SQLite tự động trong `backups/` không chứa audio hay token Duck DNS. Bản sao toàn bộ dữ liệu có thể chứa token và khoá chứng chỉ, nên giữ riêng tư.
+- Transcript chuẩn không bị retention xóa. Bản sao SQLite trong `backups/` không chứa audio hoặc khoá chứng chỉ; giữ bản sao toàn bộ dữ liệu riêng tư.
 
 Đổi token RSS vô hiệu URL cũ ngay lập tức. Đổi hostname có thể làm hỏng đăng ký hiện có; chỉ redirect khi còn kiểm soát địa chỉ cũ. Triển khai relay cũ vẫn có [hướng dẫn riêng](../deploy/relay.md).
 

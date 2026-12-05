@@ -1,6 +1,6 @@
 use std::{
     io::{self, Write},
-    net::{SocketAddr, TcpListener},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -11,15 +11,10 @@ use std::{
 
 use axum_server::{tls_rustls::RustlsConfig, Handle};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use futures_util::StreamExt;
 use rustls::{
-    pki_types::{pem::PemObject, CertificateDer},
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
-};
-use rustls_acme::{
-    is_tls_alpn_challenge, AccountCache, AcmeConfig, CertCache, EventError, EventOk, OrderError,
-    ResolvesServerCertAcme,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -28,6 +23,8 @@ use tokio::{
     time::Instant,
 };
 use url::Url;
+
+use super::acme::{self, ChallengeSlot};
 
 #[derive(Debug)]
 pub enum CertEvent {
@@ -54,7 +51,7 @@ pub enum CertFailure {
 }
 
 pub async fn serve_https(
-    domain: String,
+    ip: Ipv4Addr,
     cache_dir: PathBuf,
     directory: Url,
     addr: SocketAddr,
@@ -66,7 +63,7 @@ pub async fn serve_https(
     socket.set_nonblocking(true)?;
     let start_after = Instant::now();
     serve_https_listener(
-        domain,
+        ip,
         cache_dir,
         directory,
         Listener {
@@ -175,7 +172,7 @@ impl Recheck {
 }
 
 pub(super) async fn serve_https_listener(
-    domain: String,
+    ip: Ipv4Addr,
     cache_dir: PathBuf,
     directory: Url,
     listener: Listener,
@@ -210,178 +207,127 @@ pub(super) async fn serve_https_listener(
         );
     }
 
-    let domains = [domain.clone()];
     #[cfg(test)]
-    let pebble_client = tests::pebble_client_config(&directory)?;
-    let writes = Arc::new(tokio::sync::Mutex::new(()));
-    let new_state = {
-        let writes = writes.clone();
-        let recheck = recheck.clone();
-        move |restore: bool, domains: &[String], cache_dir: &Path, directory: &Url| {
-            let acme = AcmeConfig::new(domains)
-                .cache(AtomicCache {
-                    path: cache_dir.to_owned(),
-                    // The manual cooldown gates only the startup order; a scheduled
-                    // renewal keeps its own deadline.
-                    ordering: Some((
-                        if restore { order_after } else { start_after },
-                        recheck.clone(),
-                    )),
-                    restore,
-                    writes: writes.clone(),
-                    #[cfg(test)]
-                    write_pause: cache_write_pause.clone(),
-                })
-                .directory(directory.as_str());
-            #[cfg(test)]
-            let acme = match &pebble_client {
-                Some(client) => acme.client_tls_config(client.clone()),
-                None => acme,
-            };
-            acme.state()
-        }
+    let test_root = cache_write_pause
+        .as_ref()
+        .map(|pause| pause.ca_root.clone())
+        .or_else(|| tests::pebble_root(&directory));
+    let cache = AtomicCache {
+        path: cache_dir,
+        writes: Default::default(),
+        #[cfg(test)]
+        write_pause: cache_write_pause,
     };
-    let mut state = new_state(true, &domains, &cache_dir, &directory);
-    let mut tls = (*state.default_rustls_config()).clone();
-    tls.alpn_protocols = [b"h2".as_slice(), b"http/1.1", b"acme-tls/1"]
-        .map(Vec::from)
-        .into();
-    let resolver = Arc::new(DomainResolver {
-        domain,
-        challenge: RwLock::new(Some(state.resolver())),
+    let writes = cache.writes.clone();
+    let resolver = Arc::new(IpResolver {
+        ip,
+        challenge: ChallengeSlot::default(),
         deployed: RwLock::new(None),
         challenge_seen: AtomicBool::new(false),
     });
-    tls.cert_resolver = resolver.clone();
+    let mut tls = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_cert_resolver(resolver.clone());
+    tls.alpn_protocols = [ACME_ALPN, b"h2", b"http/1.1"].map(Vec::from).into();
 
     let server = axum_server::from_tcp_rustls(socket, RustlsConfig::from_config(Arc::new(tls)))?
         .handle(handle.clone());
-    let listening = handle;
     let poller = tokio::spawn(async move {
-        if listening.listening().await.is_none() {
+        if handle.listening().await.is_none() {
             return;
         }
-        let cache = AtomicCache::new(cache_dir.clone());
-        let mut fresh_validation = false;
-        while let Some(event) = state.next().await {
-            let mut renewal = None;
-            let (event, restart_order) = match event {
-                Ok(EventOk::DeployedNewCert) => {
-                    // The CA may issue using a previous authorization without probing us.
-                    fresh_validation = {
-                        // Wait for any in-flight challenge resolver to record its observation.
-                        let _challenge = resolver.challenge.write().unwrap();
-                        resolver.challenge_seen.swap(false, Ordering::Relaxed)
+        let cert_path = cache.entry("cert", &[ip.to_string()], directory.as_str());
+        let mut restoring = true;
+        let mut next = AtomicCache::read(cert_path.clone())
+            .await
+            .map_err(|_| cache_failure())
+            .and_then(|pem| {
+                pem.map(|pem| {
+                    parse_certificate(&pem).ok_or_else(|| {
+                        CertFailure::Other("Không đọc được chứng chỉ HTTPS đã lưu.".into())
+                    })
+                })
+                .transpose()
+            });
+        loop {
+            match next {
+                Ok(Some((key, (not_after, renew_at)))) => {
+                    *resolver.deployed.write().unwrap() = Some(key);
+                    let now = Instant::now();
+                    let now_ts = chrono::Utc::now().timestamp();
+                    let due = if restoring && (check_now || failures > 0 || start_after > now) {
+                        start_after
+                    } else {
+                        now + Duration::from_secs(renew_at.saturating_sub(now_ts).max(0) as u64)
                     };
-                    *resolver.deployed.write().unwrap() = Some(state.resolver());
-                    continue;
-                }
-                Ok(kind @ (EventOk::DeployedCachedCert | EventOk::CertCacheStore)) => {
-                    let restored = matches!(kind, EventOk::DeployedCachedCert);
-                    if restored {
-                        *resolver.deployed.write().unwrap() = Some(state.resolver());
-                    }
-                    // Report issuance only once the certificate is safely cached. Own the
-                    // idle timer so a recheck can wake renewal without cancelling an order.
-                    let pem = cache.load_cert(&domains, directory.as_str()).await;
-                    match pem.ok().flatten().as_deref().and_then(certificate_times) {
-                        Some((not_after, renew_at)) => {
-                            let due = if restored
-                                && (check_now || failures > 0 || start_after > Instant::now())
-                            {
-                                start_after
-                            } else {
-                                let seconds = renew_at
-                                    .saturating_sub(chrono::Utc::now().timestamp())
-                                    .max(0) as u64;
-                                Instant::now() + Duration::from_secs(seconds)
-                            };
-                            let renew_at = chrono::Utc::now().timestamp()
-                                + due.saturating_duration_since(Instant::now()).as_secs() as i64;
-                            let manual_wait = if restored {
-                                Duration::ZERO
-                            } else {
-                                manual_cooldown(chrono::Utc::now().timestamp(), not_after)
-                            };
-                            // Install the manual gate before publishing issuance. The
-                            // scheduled renewal still uses its own deadline (`due`).
-                            renewal = Some((due, recheck.idle(manual_wait)));
-                            let event = if restored {
-                                CertEvent::Restored {
-                                    not_after,
-                                    renew_at,
-                                }
-                            } else {
-                                failures = 0;
-                                CertEvent::Issued {
-                                    not_after,
-                                    fresh_validation,
-                                    renew_at,
-                                }
-                            };
-                            (event, false)
-                        }
-                        None => (
-                            CertEvent::Failed {
-                                kind: CertFailure::Other(
-                                    "Không đọc được chứng chỉ HTTPS đã lưu.".into(),
-                                ),
+                    let renew_at = now_ts + due.saturating_duration_since(now).as_secs() as i64;
+                    let (event, manual_wait) = if restoring {
+                        (
+                            CertEvent::Restored {
+                                not_after,
+                                renew_at,
                             },
-                            true,
-                        ),
+                            Duration::ZERO,
+                        )
+                    } else {
+                        failures = 0;
+                        (
+                            CertEvent::Issued {
+                                not_after,
+                                renew_at,
+                                fresh_validation: resolver
+                                    .challenge_seen
+                                    .swap(false, Ordering::Relaxed),
+                            },
+                            manual_cooldown(now_ts, not_after),
+                        )
+                    };
+                    // Install the manual gate before publishing issuance. Scheduled renewal
+                    // keeps its own deadline even if the manual cooldown is still in force.
+                    let wake = recheck.idle(manual_wait);
+                    if events.send(event).await.is_err() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(due.max(start_after)) => {},
+                        _ = wake => {},
                     }
                 }
-                Err(error @ (EventError::Order(_) | EventError::NewCertParse(_))) => {
-                    let kind = match error {
-                        EventError::Order(error) => order_failure(&error),
-                        _ => CertFailure::Other("Không đọc được chứng chỉ HTTPS mới.".into()),
-                    };
-                    (CertEvent::Failed { kind }, true)
+                Ok(None) => {
+                    recheck.active();
+                    tokio::time::sleep_until(order_after).await;
                 }
-                Err(error) => (
-                    CertEvent::Failed {
-                        kind: CertFailure::Other(
-                            "Không đọc hoặc lưu được thông tin chứng chỉ HTTPS.".into(),
-                        ),
-                    },
-                    matches!(error, EventError::CertCacheStore(_)),
-                ),
-                Ok(_) => continue,
-            };
-            let retry_at = if matches!(&event, CertEvent::Failed { .. }) {
-                failures = failures.saturating_add(1);
-                let deadline = Instant::now() + retry_delay(failures);
-                recheck.backoff(deadline);
-                Some(deadline)
-            } else {
-                None
-            };
-            if events.send(event).await.is_err() {
-                return;
-            }
-            if let Some((due, wake)) = renewal {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(due.max(start_after)) => {},
-                    _ = wake => {},
-                }
-                recheck.active();
-                // Keep serving the deployed resolver while ordering a new cert;
-                // reloading the cached cert here would only restart the idle timer.
-                state = new_state(false, &domains, &cache_dir, &directory);
-                *resolver.challenge.write().unwrap() = Some(state.resolver());
-            } else if let Some(deadline) = retry_at {
-                if restart_order {
-                    // Replace the upstream retry timer, keeping the deployed cert available.
-                    *resolver.challenge.write().unwrap() = None;
+                Err(kind) => {
                     resolver.challenge_seen.store(false, Ordering::Relaxed);
-                    drop(state);
-                    tokio::time::sleep_until(deadline).await;
-                    state = new_state(false, &domains, &cache_dir, &directory);
-                    *resolver.challenge.write().unwrap() = Some(state.resolver());
-                } else {
-                    tokio::time::sleep_until(deadline).await;
+                    failures = failures.saturating_add(1);
+                    let deadline = Instant::now() + retry_delay(failures);
+                    recheck.backoff(deadline);
+                    if events.send(CertEvent::Failed { kind }).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep_until(deadline.max(if restoring {
+                        order_after
+                    } else {
+                        start_after
+                    }))
+                    .await;
                 }
             }
+            restoring = false;
+            recheck.active();
+            next = issue_certificate(
+                &resolver,
+                &cache,
+                &cert_path,
+                &directory,
+                #[cfg(test)]
+                test_root.as_deref(),
+            )
+            .await
+            .map(Some);
         }
     });
     let _poller_guard = AbortOnDrop(poller.abort_handle());
@@ -407,26 +353,42 @@ pub fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs((900 << shift).min(21_600))
 }
 
+const ACME_ALPN: &[u8] = b"acme-tls/1";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Pick {
+    Deployed,
+    Challenge,
+    Reject,
+}
+
+fn pick(sni: Option<&str>, acme_alpn: bool, ip: Ipv4Addr) -> Pick {
+    match (sni, acme_alpn) {
+        (Some(name), true) if name == acme::reverse_name(ip) => Pick::Challenge,
+        (None, false) => Pick::Deployed,
+        (Some(name), false) if name.parse() == Ok(ip) => Pick::Deployed,
+        _ => Pick::Reject,
+    }
+}
+
 #[derive(Debug)]
-struct DomainResolver {
-    domain: String,
-    challenge: RwLock<Option<Arc<ResolvesServerCertAcme>>>,
-    deployed: RwLock<Option<Arc<ResolvesServerCertAcme>>>,
+struct IpResolver {
+    ip: Ipv4Addr,
+    challenge: ChallengeSlot,
+    deployed: RwLock<Option<Arc<CertifiedKey>>>,
     challenge_seen: AtomicBool,
 }
 
-impl ResolvesServerCert for DomainResolver {
+impl ResolvesServerCert for IpResolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        if !hello.server_name()?.eq_ignore_ascii_case(&self.domain) {
-            return None;
-        }
-        if is_tls_alpn_challenge(&hello) {
-            let active = self.challenge.read().unwrap();
-            let cert = active.as_ref()?.resolve(hello)?;
-            self.challenge_seen.store(true, Ordering::Relaxed);
-            Some(cert)
-        } else {
-            self.deployed.read().unwrap().as_ref()?.resolve(hello)
+        let sni = hello.server_name();
+        let acme_alpn = hello.alpn().into_iter().flatten().any(|p| p == ACME_ALPN);
+        match pick(sni, acme_alpn, self.ip) {
+            Pick::Deployed => self.deployed.read().unwrap().clone(),
+            Pick::Challenge => self.challenge.get(sni?, || {
+                self.challenge_seen.store(true, Ordering::Relaxed);
+            }),
+            Pick::Reject => None,
         }
     }
 }
@@ -441,19 +403,16 @@ impl Drop for AbortOnDrop {
 
 struct AtomicCache {
     path: PathBuf,
-    ordering: Option<(Instant, Arc<Recheck>)>,
-    restore: bool,
     writes: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     write_pause: Option<Arc<tests::CacheWritePause>>,
 }
 
 impl AtomicCache {
+    #[cfg(test)]
     fn new(path: PathBuf) -> Self {
         Self {
             path,
-            ordering: None,
-            restore: true,
             writes: Default::default(),
             #[cfg(test)]
             write_pause: None,
@@ -461,17 +420,8 @@ impl AtomicCache {
     }
 
     fn entry(&self, kind: &str, names: &[String], directory: &str) -> PathBuf {
-        // Keep the existing rustls-acme DirCache filenames so upgrades reuse credentials.
-        let mut hash = Sha256::new();
-        for name in names {
-            hash.update(name.as_bytes());
-            hash.update([0]);
-        }
-        hash.update(directory.as_bytes());
-        self.path.join(format!(
-            "cached_{kind}_{}",
-            URL_SAFE_NO_PAD.encode(hash.finalize())
-        ))
+        self.path
+            .join(format!("cached_{kind}_{}", cache_id(names, directory)))
     }
 
     async fn read(path: PathBuf) -> io::Result<Option<Vec<u8>>> {
@@ -504,57 +454,76 @@ impl AtomicCache {
     }
 }
 
-#[async_trait::async_trait]
-impl AccountCache for AtomicCache {
-    type EA = io::Error;
-
-    async fn load_account(
-        &self,
-        contact: &[String],
-        directory: &str,
-    ) -> io::Result<Option<Vec<u8>>> {
-        // rustls-acme loads the certificate before the account. Restore service
-        // immediately, but do not start an order until the persisted deadline.
-        if let Some((deadline, recheck)) = &self.ordering {
-            // If startup needs a new order anyway, it satisfies any early recheck.
-            recheck.active();
-            tokio::time::sleep_until(*deadline).await;
-        }
-        Self::read(self.entry("account", contact, directory)).await
+pub(super) fn cache_id(names: &[String], directory: &str) -> String {
+    let mut hash = Sha256::new();
+    for name in names {
+        hash.update(name.as_bytes());
+        hash.update([0]);
     }
-
-    async fn store_account(
-        &self,
-        contact: &[String],
-        directory: &str,
-        bytes: &[u8],
-    ) -> io::Result<()> {
-        self.write(self.entry("account", contact, directory), bytes)
-            .await
-    }
+    hash.update(directory.as_bytes());
+    URL_SAFE_NO_PAD.encode(hash.finalize())
 }
 
-#[async_trait::async_trait]
-impl CertCache for AtomicCache {
-    type EC = io::Error;
+type ParsedCertificate = (Arc<CertifiedKey>, (i64, i64));
 
-    async fn load_cert(&self, domains: &[String], directory: &str) -> io::Result<Option<Vec<u8>>> {
-        if self.restore {
-            Self::read(self.entry("cert", domains, directory)).await
-        } else {
-            Ok(None)
-        }
+fn parse_certificate(pem: &[u8]) -> Option<ParsedCertificate> {
+    let times = certificate_times(pem)?;
+    let chain = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let key = PrivateKeyDer::from_pem_slice(pem).ok()?;
+    let key = CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider()).ok()?;
+    Some((Arc::new(key), times))
+}
+
+fn cache_failure() -> CertFailure {
+    CertFailure::Other("Không đọc hoặc lưu được thông tin chứng chỉ HTTPS.".into())
+}
+
+async fn issue_certificate(
+    resolver: &IpResolver,
+    cache: &AtomicCache,
+    cert_path: &Path,
+    directory: &Url,
+    #[cfg(test)] root: Option<&Path>,
+) -> Result<ParsedCertificate, CertFailure> {
+    // instant-acme's default client requires HTTPS and can panic building file:// requests.
+    if directory.scheme() != "https" {
+        return Err(CertFailure::Other(
+            "Địa chỉ máy chủ ACME phải dùng HTTPS.".into(),
+        ));
     }
-
-    async fn store_cert(
-        &self,
-        domains: &[String],
-        directory: &str,
-        bytes: &[u8],
-    ) -> io::Result<()> {
-        self.write(self.entry("cert", domains, directory), bytes)
+    let path = cache.entry("account", &[], directory.as_str());
+    let saved = AtomicCache::read(path.clone())
+        .await
+        .map_err(|_| cache_failure())?;
+    let (account, credentials) = acme::account(
+        directory,
+        saved.as_deref(),
+        #[cfg(test)]
+        root,
+    )
+    .await
+    .map_err(|error| {
+        error
+            .downcast_ref()
+            .map(acme::classify)
+            .unwrap_or_else(|| CertFailure::Other("Không cấp được chứng chỉ HTTPS.".into()))
+    })?;
+    if let Some(credentials) = credentials {
+        cache
+            .write(path, &credentials)
             .await
+            .map_err(|_| cache_failure())?;
     }
+    let pem = acme::order(&account, resolver.ip, &resolver.challenge).await?;
+    let cert = parse_certificate(pem.as_bytes())
+        .ok_or_else(|| CertFailure::Other("Không đọc được chứng chỉ HTTPS mới.".into()))?;
+    cache
+        .write(cert_path.to_owned(), pem.as_bytes())
+        .await
+        .map_err(|_| cache_failure())?;
+    Ok(cert)
 }
 
 fn certificate_times(pem: &[u8]) -> Option<(i64, i64)> {
@@ -562,32 +531,8 @@ fn certificate_times(pem: &[u8]) -> Option<(i64, i64)> {
     let (_, cert) = x509_parser::parse_x509_certificate(&der).ok()?;
     let not_after = cert.validity().not_after.timestamp();
     let not_before = cert.validity().not_before.timestamp();
-    // Match rustls-acme: renew two thirds of the way through the certificate lifetime.
+    // Renew two thirds of the way through the certificate lifetime.
     Some((not_after, not_after - (not_after - not_before) / 3))
-}
-
-fn order_failure(error: &OrderError) -> CertFailure {
-    // rustls-acme keeps the HTTP problem type private. Classify its display
-    // text here, but never forward it (it may contain URLs or arbitrary details).
-    let details = error.to_string();
-    const URN: &str = "urn:ietf:params:acme:error:";
-    let types = details
-        .split(URN)
-        .skip(1)
-        .filter_map(|rest| rest.split(|ch: char| !ch.is_ascii_alphanumeric()).next());
-    let mut unreachable = matches!(error, OrderError::TooManyAttemptsAuth(_));
-    for kind in types {
-        match kind {
-            "rateLimited" => return CertFailure::RateLimited,
-            "connection" | "tls" | "unauthorized" | "dns" => unreachable = true,
-            _ => {}
-        }
-    }
-    if unreachable {
-        CertFailure::Unreachable
-    } else {
-        CertFailure::Other("Không cấp được chứng chỉ HTTPS.".into())
-    }
 }
 
 #[cfg(test)]
@@ -606,32 +551,117 @@ pub(super) mod tests {
         assert!(matches!(recheck.0.lock().unwrap().phase, Phase::Idle(_)));
     }
     use axum::Router;
-    use std::{env, time::Duration};
+    use std::env;
     use tokio::time::timeout;
 
     type WriteGate = (oneshot::Sender<PathBuf>, oneshot::Receiver<()>);
 
-    pub(in crate::services::sharing) struct CacheWritePause(Mutex<Option<WriteGate>>);
+    pub(in crate::services::sharing) struct CacheWritePause {
+        gate: Mutex<Option<WriteGate>>,
+        pub(super) ca_root: PathBuf,
+    }
 
     impl CacheWritePause {
         pub(in crate::services::sharing) fn new(
+            ca_root: PathBuf,
         ) -> (Arc<Self>, oneshot::Receiver<PathBuf>, oneshot::Sender<()>) {
             let (entered, writing) = oneshot::channel();
             let (release, resume) = oneshot::channel();
             (
-                Arc::new(Self(Mutex::new(Some((entered, resume))))),
+                Arc::new(Self {
+                    gate: Mutex::new(Some((entered, resume))),
+                    ca_root,
+                }),
                 writing,
                 release,
             )
         }
 
         pub(super) fn before_write(&self, path: &Path) {
-            let pause = self.0.lock().unwrap().take();
+            let pause = self.gate.lock().unwrap().take();
             if let Some((entered, resume)) = pause {
                 let _ = entered.send(path.to_owned());
                 let _ = resume.blocking_recv();
             }
         }
+    }
+
+    #[test]
+    fn pick_serves_ip_certificate_without_sni() {
+        let ip = Ipv4Addr::new(1, 2, 3, 4);
+        for (sni, acme_alpn, expected) in [
+            (None, false, Pick::Deployed),
+            (Some("1.2.3.4"), false, Pick::Deployed),
+            (Some("4.3.2.1.in-addr.arpa"), true, Pick::Challenge),
+            (Some("4.3.2.1.in-addr.arpa"), false, Pick::Reject),
+            (Some("example.com"), false, Pick::Reject),
+            (None, true, Pick::Reject),
+        ] {
+            assert_eq!(pick(sni, acme_alpn, ip), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_cached_certificate_orders_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("acme");
+        let directory = Url::parse("file:///directory").unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2000, 1, 2);
+        seed_cached_cert_with_params(&cache, &directory, "127.0.0.1", params).await;
+        let handle = Handle::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let server = tokio::spawn(serve_https(
+            Ipv4Addr::LOCALHOST,
+            cache,
+            directory,
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            Router::new(),
+            handle.clone(),
+            tx,
+        ));
+        assert!(matches!(
+            timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+            Some(CertEvent::Restored { not_after, .. }) if not_after < chrono::Utc::now().timestamp()
+        ));
+        assert!(matches!(
+            timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+            Some(CertEvent::Failed { .. })
+        ));
+        handle.shutdown();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_certificate_for_ip_is_reused_after_returning_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("acme");
+        let ca = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let directory =
+            Url::parse(&format!("https://{}/directory", ca.local_addr().unwrap())).unwrap();
+        seed_cached_cert(&cache, &directory, "127.0.0.1").await;
+        let handle = Handle::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let server = tokio::spawn(serve_https(
+            Ipv4Addr::LOCALHOST,
+            cache,
+            directory,
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            Router::new(),
+            handle.clone(),
+            tx,
+        ));
+        assert!(matches!(
+            timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+            Some(CertEvent::Restored { not_after, renew_at })
+                if renew_at > chrono::Utc::now().timestamp() && renew_at < not_after
+        ));
+        assert!(timeout(Duration::from_millis(100), ca.accept())
+            .await
+            .is_err());
+        handle.shutdown();
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -641,8 +671,7 @@ pub(super) mod tests {
         let ca = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let directory =
             Url::parse(&format!("https://{}/directory", ca.local_addr().unwrap())).unwrap();
-        let domain = "sharing.example.test";
-        seed_cached_cert(&cache, &directory, domain).await;
+        seed_cached_cert(&cache, &directory, "127.0.0.1").await;
         let now = Instant::now();
         let recheck = Arc::new(Recheck::new(now));
         let handle = Handle::new();
@@ -650,7 +679,7 @@ pub(super) mod tests {
         socket.set_nonblocking(true).unwrap();
         let (tx, mut events) = mpsc::channel(4);
         let listener = serve_https_listener(
-            domain.into(),
+            Ipv4Addr::LOCALHOST,
             cache,
             directory,
             Listener {
@@ -688,43 +717,54 @@ pub(super) mod tests {
     pub(in crate::services::sharing) async fn seed_cached_cert(
         cache: &Path,
         directory: &Url,
-        domain: &str,
+        identifier: &str,
+    ) -> String {
+        seed_cached_cert_with_params(
+            cache,
+            directory,
+            identifier,
+            rcgen::CertificateParams::new(vec![identifier.to_owned()]).unwrap(),
+        )
+        .await
+    }
+
+    async fn seed_cached_cert_with_params(
+        cache: &Path,
+        directory: &Url,
+        identifier: &str,
+        params: rcgen::CertificateParams,
     ) -> String {
         let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
         builder.create(cache).unwrap();
-        let rcgen::CertifiedKey { cert, key_pair } =
-            rcgen::generate_simple_self_signed(vec![domain.to_owned()]).unwrap();
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
         let pem = format!("{}\n{}", key_pair.serialize_pem(), cert.pem());
-        AtomicCache::new(cache.to_owned())
-            .store_cert(&[domain.to_owned()], directory.as_str(), pem.as_bytes())
+        let cache = AtomicCache::new(cache.to_owned());
+        cache
+            .write(
+                cache.entry("cert", &[identifier.to_owned()], directory.as_str()),
+                pem.as_bytes(),
+            )
             .await
             .unwrap();
         cert.pem()
     }
 
-    pub(super) fn pebble_client_config(
-        directory: &Url,
-    ) -> anyhow::Result<Option<Arc<rustls::ClientConfig>>> {
+    pub(super) fn pebble_root(directory: &Url) -> Option<PathBuf> {
         if env::var("PEBBLE_DIRECTORY").as_deref() != Ok(directory.as_str())
             || directory.host_str() != Some("127.0.0.1")
         {
-            return Ok(None);
+            return None;
         }
-        let ca_path = env::var_os("PEBBLE_API_CA").expect("set PEBBLE_API_CA for the Pebble test");
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(CertificateDer::from_pem_file(ca_path)?)?;
-        let client = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
-        )
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        Ok(Some(Arc::new(client)))
+        Some(PathBuf::from(
+            env::var_os("PEBBLE_API_CA").expect("set PEBBLE_API_CA for the Pebble test"),
+        ))
     }
 
     #[cfg(unix)]
@@ -739,7 +779,7 @@ pub(super) mod tests {
         let handle = Handle::new();
         let (tx, _rx) = mpsc::channel(1);
         let serve = serve_https(
-            "sharing.example.test".into(),
+            Ipv4Addr::LOCALHOST,
             cache,
             Url::parse("https://127.0.0.1/directory").unwrap(),
             ([127, 0, 0, 1], 0).into(),
@@ -759,16 +799,11 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = AtomicCache::new(dir.path().to_owned());
         let snapshots = tempfile::tempdir().unwrap();
-        let domains = ["sharing.example.test".to_owned()];
         let directory = "https://127.0.0.1/directory";
-        cache
-            .store_account(&[], directory, b"old account")
-            .await
-            .unwrap();
-        cache
-            .store_cert(&domains, directory, b"old cert")
-            .await
-            .unwrap();
+        let account = cache.entry("account", &[], directory);
+        let cert = cache.entry("cert", &["127.0.0.1".to_owned()], directory);
+        cache.write(account.clone(), b"old account").await.unwrap();
+        cache.write(cert.clone(), b"old cert").await.unwrap();
         let mut old_files = Vec::new();
         for entry in std::fs::read_dir(dir.path()).unwrap() {
             let entry = entry.unwrap();
@@ -778,22 +813,13 @@ pub(super) mod tests {
         }
         assert_eq!(old_files.len(), 2);
 
-        cache
-            .store_account(&[], directory, b"new account")
-            .await
-            .unwrap();
-        cache
-            .store_cert(&domains, directory, b"new cert")
-            .await
-            .unwrap();
+        cache.write(account.clone(), b"new account").await.unwrap();
+        cache.write(cert.clone(), b"new cert").await.unwrap();
         assert_eq!(
-            cache.load_account(&[], directory).await.unwrap().unwrap(),
+            AtomicCache::read(account).await.unwrap().unwrap(),
             b"new account"
         );
-        assert_eq!(
-            cache.load_cert(&domains, directory).await.unwrap().unwrap(),
-            b"new cert"
-        );
+        assert_eq!(AtomicCache::read(cert).await.unwrap().unwrap(), b"new cert");
         for (snapshot, original) in old_files {
             assert_eq!(std::fs::read(snapshot).unwrap(), original);
         }
@@ -816,7 +842,7 @@ pub(super) mod tests {
         let handle = Handle::new();
         let (tx, mut rx) = mpsc::channel(1);
         let server = tokio::spawn(serve_https(
-            "sharing.example.test".into(),
+            Ipv4Addr::LOCALHOST,
             cache.path().join("acme"),
             directory,
             ([127, 0, 0, 1], 0).into(),
@@ -874,24 +900,54 @@ pub(super) mod tests {
         ca_task.abort();
     }
 
+    #[test]
+    fn explicitly_selected_pebble_requires_setup() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "services::sharing::tls::tests::acme_issues_certificate_with_pebble",
+            ])
+            .env_remove("PEBBLE_DIRECTORY")
+            .env_remove("PEBBLE_IP")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success(),
+            "Pebble silently passed with no setup: {stdout}"
+        );
+        assert!(stdout.contains("tests/support/pebble.md"), "{stdout}");
+    }
+
     #[tokio::test]
     #[ignore = "requires local Pebble; see tests/support/pebble.md"]
     async fn acme_issues_certificate_with_pebble() {
-        let (Ok(directory), Ok(domain)) = (env::var("PEBBLE_DIRECTORY"), env::var("PEBBLE_DOMAIN"))
-        else {
-            return;
+        let required = |name| {
+            env::var(name).unwrap_or_else(|_| {
+                panic!("Set {name} before running the Pebble test; see tests/support/pebble.md")
+            })
         };
-        let directory = Url::parse(&directory).unwrap();
+        let directory = Url::parse(&required("PEBBLE_DIRECTORY")).unwrap();
+        let ip = required("PEBBLE_IP");
+        assert!(
+            env::var_os("PEBBLE_API_CA").is_some(),
+            "Set PEBBLE_API_CA; see tests/support/pebble.md"
+        );
+        let issued_ca = env::var_os("PEBBLE_ISSUED_CA")
+            .expect("Set PEBBLE_ISSUED_CA; see tests/support/pebble.md");
         assert_eq!(directory.scheme(), "https");
         assert_eq!(directory.host_str(), Some("127.0.0.1"));
-        let port: u16 = env::var("PEBBLE_TLS_PORT").unwrap().parse().unwrap();
+        let port: u16 = required("PEBBLE_TLS_PORT").parse().unwrap();
         assert_ne!(
             port, 0,
             "Pebble must know the randomly allocated validation port"
         );
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let ip: Ipv4Addr = ip.parse().unwrap();
+        assert_eq!(ip, Ipv4Addr::LOCALHOST);
+        let addr = SocketAddr::from((ip, port));
         let cache = tempfile::tempdir().unwrap();
-        let origin = format!("https://{domain}/");
+        let origin = format!("https://{ip}/");
         let state = crate::services::sharing::runtime::tests::fixture(
             cache.path(),
             "127.0.0.1:0",
@@ -956,7 +1012,7 @@ pub(super) mod tests {
             let start_after = Instant::now();
             let recheck = Arc::new(Recheck::new(start_after));
             let mut server = tokio::spawn(serve_https_listener(
-                domain.clone(),
+                ip,
                 cache_dir.clone(),
                 directory.clone(),
                 Listener {
@@ -969,7 +1025,7 @@ pub(super) mod tests {
                     recheck: recheck.clone(),
                     cache_write_pause: None,
                 },
-                super::super::runtime::sharing_router(state.clone(), domain.clone()),
+                super::super::runtime::sharing_router(state.clone(), ip),
                 tx,
             ));
             let event = timeout(limit, async {
@@ -1022,20 +1078,19 @@ pub(super) mod tests {
             };
             let port = addr.port();
             assert!(not_after > chrono::Utc::now().timestamp());
-            let issued_ca = std::fs::read(env::var_os("PEBBLE_ISSUED_CA").unwrap()).unwrap();
+            let issued_ca = std::fs::read(&issued_ca).unwrap();
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(reqwest::Certificate::from_pem(&issued_ca).unwrap())
-                .resolve(&domain, addr)
                 .tls_info(true)
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap();
             let get = |path: &str| {
                 client
-                    .get(format!("https://{domain}:{port}{path}"))
-                    .header(reqwest::header::HOST, &domain)
+                    .get(format!("https://{ip}:{port}{path}"))
+                    .header(reqwest::header::HOST, ip.to_string())
             };
             let response = get("/healthz")
                 .send()
@@ -1059,7 +1114,7 @@ pub(super) mod tests {
             let xml = rss.text().await.unwrap();
             assert!(xml.contains("<rss "));
             assert!(xml.contains("<title>Podcast thử nghiệm Pebble</title>"));
-            assert!(xml.contains(&format!("https://{domain}{feed}")));
+            assert!(xml.contains(&format!("https://{ip}{feed}")));
             for path in [
                 "/settings",
                 "/shows",
@@ -1071,6 +1126,13 @@ pub(super) mod tests {
                 assert_eq!(get(path).send().await.unwrap().status(), 404, "{path}");
             }
             let (_, leaf) = x509_parser::parse_x509_certificate(&peer_cert).unwrap();
+            let san = leaf.subject_alternative_name().unwrap().unwrap();
+            assert_eq!(
+                san.value.general_names,
+                [x509_parser::extensions::GeneralName::IPAddress(
+                    &ip.octets()
+                )]
+            );
             assert_eq!(not_after, leaf.validity().not_after.timestamp());
             if run == 1 {
                 let (first_peer, first_expiry) = first_cert.as_ref().unwrap();

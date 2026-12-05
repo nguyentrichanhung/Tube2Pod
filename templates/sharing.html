@@ -3,6 +3,11 @@
 {% block content %}
 <header class="page-header"><h1>Chia sẻ ra Internet</h1></header>
 <div class="stack settings-form">
+{% if let Some(change) = change %}
+  <section class="card stack" role="status"><p>{{ change.message }}</p>
+    <form method="post" action="/settings/sharing/dismiss-change"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="change" value="{{ change.identity }}"><input type="hidden" name="back" value="/settings/sharing"><button class="btn" type="submit">Đã hiểu</button></form>
+  </section>
+{% endif %}
 {% if let Some(origin) = configured_origin %}
   <section class="card settings-section">
     <div class="stack">
@@ -16,11 +21,13 @@
   <section class="card settings-section">
     <div class="stack">
       <h2>Địa chỉ công khai</h2>
-      <p><code>https://{{ domain }}</code></p>
+      {% if domain.is_empty() %}<p>Chưa xác định được IP công khai của mạng nhà.</p>{% else %}<p><code>https://{{ domain }}</code></p>{% endif %}
       <p class="muted">Vào trang của từng show để sao chép link RSS dùng trong ứng dụng podcast.</p>
     </div>
     <div class="stack">
-      <p><strong>Tên miền:</strong> {{ dns }}</p>
+      <p>{{ network }}</p>
+      <p>{{ mapping }}</p>
+      {% if let Some(message) = nat %}<p>{{ message }}</p>{% endif %}
       <p><strong>Truy cập từ Internet:</strong> {{ cert }}</p>
       {% if unreachable %}<p>Liên hệ nhà mạng để hỏi về địa chỉ IP công khai.</p>{% endif %}
       {% if port_in_use %}<p role="alert">Cổng {{ port }} đang được dùng bởi chương trình khác.</p>{% endif %}
@@ -33,6 +40,7 @@
       <a href="/settings/sharing">Tải lại trạng thái</a>
     </div>
   </section>
+  {% if manual %}
   <section class="card settings-section">
     <div class="stack">
       <h2>Mở cổng trên router</h2>
@@ -44,16 +52,16 @@
       </ol>
     </div>
   </section>
+  {% endif %}
   {% else %}
+  {% if cleanup_failed %}<p role="alert">{{ mapping }}</p>{% endif %}
   <form method="post" action="/settings/sharing/enable" class="card settings-section">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <div class="stack">
       <h2>Bật chia sẻ</h2>
-      <p>Tạo tên miền trên <a href="https://www.duckdns.org/">Duck DNS</a> và lấy token trong tài khoản của bạn.</p>
+      <p>Tube2Pod sẽ mở cổng 443 trên router và công khai feed, file MP3 và ảnh bìa qua IP nhà bạn</p>
     </div>
     <div class="stack">
-      <label>Tên miền Duck DNS<input name="subdomain" placeholder="mypod" autocapitalize="none" spellcheck="false" required></label>
-      <label>Token Duck DNS<input type="password" name="token" autocomplete="off" required></label>
       <div class="settings-actions"><button class="btn" type="submit">Bật</button></div>
     </div>
   </form>
@@ -62,7 +70,7 @@
   <section class="card settings-section">
     <div class="stack">
       <h2>Quản lý chia sẻ</h2>
-      <p class="muted">Tắt chia sẻ vẫn giữ token và chứng chỉ. Xoá thông tin sẽ xoá cả hai khỏi máy này.</p>
+      <p class="muted">Tắt chia sẻ vẫn giữ chứng chỉ. Xoá thông tin sẽ xoá chứng chỉ và khoá tài khoản khỏi máy này.</p>
     </div>
     <div class="row">
       {% if enabled %}
@@ -75,7 +83,7 @@
         <button class="btn" type="submit">Tắt chia sẻ</button>
       </form>
       {% endif %}
-      <form method="post" action="/settings/sharing/forget" hx-boost="true" hx-confirm="Xoá token và chứng chỉ đã lưu trên máy này?">
+      <form method="post" action="/settings/sharing/forget" hx-boost="true" hx-confirm="Xoá chứng chỉ và khoá tài khoản đã lưu trên máy này?">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <button class="btn btn-danger" type="submit">Xoá thông tin chia sẻ</button>
       </form>

@@ -57,40 +57,25 @@ fn assets_for(os: &str, arch: &str) -> anyhow::Result<Vec<Asset>> {
         yt_hash,
         Format::Raw,
     )];
-    if os == "macos" && arch == "aarch64" {
-        for (name, hash) in [
+    if os == "macos" {
+        // evermeet.cx rate-limits CI runners, so Intel uses the same mirror as Apple silicon.
+        let (build, ffmpeg, ffprobe) = if arch == "aarch64" {
             (
-                "ffmpeg",
+                "arm64/1795207104_9.1",
                 "1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1",
-            ),
-            (
-                "ffprobe",
                 "6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd",
-            ),
-        ] {
+            )
+        } else {
+            (
+                "amd64/1795212433_9.1",
+                "35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e",
+                "41ca7b7cba7992e33f1da3f1bf54db8ec103a4d387b1bfac3162062e8b1074ad",
+            )
+        };
+        for (name, hash) in [("ffmpeg", ffmpeg), ("ffprobe", ffprobe)] {
             result.push(asset(
                 name,
-                &format!(
-                    "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/{name}.zip"
-                ),
-                hash,
-                Format::Zip,
-            ));
-        }
-    } else if os == "macos" {
-        for (name, hash) in [
-            (
-                "ffmpeg",
-                "9962f7b3c01af9ac89673c91df9ef998343a280ac0857c295e2d2a301820598a",
-            ),
-            (
-                "ffprobe",
-                "fe81b028c213d6387a5c6b315692b3ceddcd31eb6dae55bbcae257a862573918",
-            ),
-        ] {
-            result.push(asset(
-                name,
-                &format!("https://evermeet.cx/ffmpeg/{name}-9.1.zip"),
+                &format!("https://ffmpeg.martin-riedl.de/download/macos/{build}/{name}.zip"),
                 hash,
                 Format::Zip,
             ));
@@ -185,12 +170,8 @@ async fn install_assets(
             ));
             let result = async {
                 if cached != Some((&item.url, &item.sha256)) {
-                    let mut response = client
-                        .get(&item.url)
-                        .send()
+                    let mut response = download(&client, &item.url)
                         .await
-                        .context("download tool")?
-                        .error_for_status()
                         .context("download tool")?;
                     let mut file = tokio::fs::File::create(&temporary)
                         .await
@@ -232,6 +213,35 @@ async fn install_assets(
     .await;
     let _ = tokio::fs::remove_file(&temporary).await;
     result
+}
+
+/// GETs `url`, retrying rate limits and transient server errors (mirrors answer 429 under load).
+async fn download(client: &reqwest::Client, url: &str) -> anyhow::Result<reqwest::Response> {
+    use reqwest::StatusCode;
+    const BACKOFF: [u64; 3] = [10, 30, 60];
+    for attempt in 0.. {
+        let response = client.get(url).send().await?;
+        let status = response.status();
+        let transient = matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+        );
+        if !transient || attempt == BACKOFF.len() {
+            return Ok(response.error_for_status()?);
+        }
+        let wait = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+            .unwrap_or(BACKOFF[attempt])
+            .min(120);
+        tracing::warn!(%url, %status, wait, "tool download busy, retrying");
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+    unreachable!()
 }
 
 fn extract(source: &Path, destination: &Path, asset: &Asset) -> anyhow::Result<()> {
@@ -403,6 +413,42 @@ mod tests {
         install_assets(dir.path(), &retry, |_| {}).await.unwrap();
         server.abort();
         install_assets(dir.path(), &retry, |_| {}).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_retries_rate_limits_then_gives_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for n in 0.. {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let read = stream.read(&mut buf).await.unwrap();
+                let ok = String::from_utf8_lossy(&buf[..read]).starts_with("GET /ok ") && n >= 2;
+                let head = if ok {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                } else {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                stream.write_all(head.as_bytes()).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::new();
+        // Two 429s, then success.
+        let body = download(&client, &format!("http://{addr}/ok"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "ok");
+        // A mirror that never recovers fails after the retries.
+        let error = download(&client, &format!("http://{addr}/never"))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("429"), "{error:#}");
+        server.abort();
     }
 
     #[cfg(unix)]
