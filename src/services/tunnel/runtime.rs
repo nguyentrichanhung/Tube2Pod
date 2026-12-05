@@ -39,6 +39,7 @@ pub struct TunnelStatus {
     pub enabled: bool,
     pub state: TunnelState,
     pub origin: Option<Url>,
+    rev: Option<u64>,
     pub change: Option<AddressChange>,
     pub last_error: Option<String>,
     pub since: i64,
@@ -75,7 +76,15 @@ pub struct Runtime {
     meta: RwLock<Metadata>,
     #[cfg(test)]
     launcher: RwLock<Option<Arc<dyn Launcher>>>,
+    #[cfg(test)]
+    pub(super) activation_pause: Mutex<Option<ActivationPause>>,
 }
+
+#[cfg(test)]
+type ActivationPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 struct Worker {
     stop: watch::Sender<bool>,
@@ -232,9 +241,14 @@ impl Runtime {
         self.meta.read().unwrap().status.origin.clone()
     }
 
-    pub(crate) fn public_origin_with_history(&self) -> Option<(Url, Vec<String>)> {
+    // The durable revision can advance before the verified address is visible.
+    pub(crate) fn publication(&self) -> Option<(Url, Vec<String>, u64)> {
         let meta = self.meta.read().unwrap();
-        Some((meta.status.origin.clone()?, meta.history.clone()))
+        Some((
+            meta.status.origin.clone()?,
+            meta.history.clone(),
+            meta.status.rev?,
+        ))
     }
 
     #[allow(dead_code, reason = "sharing controls use this runtime API")]
@@ -303,6 +317,7 @@ impl Supervisor {
         meta.status.state = state;
         meta.status.since = now_ts();
         meta.status.origin = None;
+        meta.status.rev = None;
         meta.verification_origin = candidate.cloned();
         if let Some(error) = error {
             meta.status.last_error = Some(error.to_owned());
@@ -516,6 +531,11 @@ impl Supervisor {
                 rev
             }
         };
+        #[cfg(test)]
+        if let Some((committed, resume)) = runtime.activation_pause.lock().await.take() {
+            let _ = committed.send(());
+            let _ = resume.await;
+        }
         let persisted = if delivery.as_ref().is_none_or(|sent| sent.payload.rev != rev) {
             let change = load_change(&self.pool).await?;
             let history = load_history(&self.pool).await?;
@@ -531,6 +551,7 @@ impl Supervisor {
         }
         meta.verification_origin = None;
         meta.status.origin = Some(origin.clone());
+        meta.status.rev = Some(rev);
         meta.status.state = TunnelState::Online;
         meta.status.since = now_ts();
         meta.status.last_error = None;

@@ -287,6 +287,120 @@ async fn enable_publishes_verified_origin_once() {
 }
 
 #[tokio::test]
+async fn mobile_connection_does_not_advertise_a_revision_before_activation() {
+    use crate::{
+        db::devices,
+        mobile_api::{router, MobileState, RouteKind},
+        relay::{
+            client,
+            registration::{save_home, RelayRegistration},
+        },
+    };
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tokio::sync::oneshot;
+    use tower::ServiceExt;
+
+    let mut f = Fixture::new(true).await;
+    let path = f.dir.path().join("relay.json");
+    save_home(
+        &path,
+        &RelayRegistration {
+            id: "test".into(),
+            public_origin: "https://relay.example/".into(),
+            admin_uri: "https://relay-admin.example/".into(),
+            credential: "fixture".into(),
+        },
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(path.with_extension("enabled"), b"1")
+        .await
+        .unwrap();
+    let addr = "127.0.0.1:0".parse().unwrap();
+    f.state.relay = Arc::new(
+        client::Runtime::load(
+            Some("https://127.0.0.1:1/".parse().unwrap()),
+            path,
+            addr,
+            addr,
+        )
+        .await
+        .unwrap(),
+    );
+    let (ticket, _) = devices::issue(&f.state.pool, 0).await.unwrap();
+    let device = devices::redeem(&f.state.pool, &ticket, "test phone", 1)
+        .await
+        .unwrap();
+    let mobile = router(
+        MobileState {
+            app: f.state.clone(),
+            server_id: Arc::new("server".into()),
+        },
+        RouteKind::Lan,
+    );
+    let connection = || async {
+        let response = mobile
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/connection")
+                    .header("authorization", format!("Bearer {}", device.credential))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice::<serde_json::Value>(
+            &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap()
+    };
+    let (committed, at_commit) = oneshot::channel();
+    let (resume, paused) = oneshot::channel();
+    *f.state.tunnel.activation_pause.lock().await = Some((committed, paused));
+    f.enable().await;
+    time::timeout(Duration::from_secs(5), at_commit)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        settings::get(&f.state.pool, "tunnel_rev")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("1")
+    );
+    let activating = time::timeout(Duration::from_secs(5), connection())
+        .await
+        .unwrap();
+    assert_eq!(activating["public_origin"], "https://relay.example");
+    assert!(activating["tunnel_rev"].is_null(), "{activating}");
+    assert!(f.revs().is_empty());
+
+    resume.send(()).unwrap();
+    f.event("PUBLIC_URL_CHANGED", "delivered").await;
+    let active = connection().await;
+    assert_eq!(
+        active["public_origin"],
+        f.launcher.origins[0].origin().ascii_serialization()
+    );
+    assert_eq!(active["tunnel_rev"], 1);
+    assert_eq!(f.revs(), [1]);
+
+    f.pause();
+    f.exit();
+    f.event("TUNNEL_RECONNECTING", "none").await;
+    let offline = connection().await;
+    assert_eq!(offline["public_origin"], "https://relay.example");
+    assert!(offline["tunnel_rev"].is_null(), "{offline}");
+    f.state.tunnel.shutdown().await;
+}
+
+#[tokio::test]
 async fn restart_with_same_origin_does_not_notify() {
     let mut f = Fixture::new(false).await;
     f.pause();

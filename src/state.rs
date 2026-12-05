@@ -52,11 +52,13 @@ impl AppState {
         })
     }
 
-    pub(crate) fn mobile_public_origin(&self) -> (Option<url::Url>, Vec<String>) {
+    pub(crate) fn mobile_public_origin(&self) -> (Option<url::Url>, Vec<String>, Option<u64>) {
         let mut previous = Vec::new();
+        let mut tunnel_rev = None;
         let origin = self.resolve_public_base_url(|| {
-            if let Some((origin, history)) = self.tunnel.public_origin_with_history() {
+            if let Some((origin, history, rev)) = self.tunnel.publication() {
                 previous = history;
+                tunnel_rev = Some(rev);
                 for item in self.sharing.retired_and_previous_origins() {
                     if !previous.contains(&item) {
                         previous.push(item);
@@ -68,7 +70,7 @@ impl AppState {
             previous = history;
             Some(origin)
         });
-        (origin, previous)
+        (origin, previous, tunnel_rev)
     }
 
     fn resolve_public_base_url(
