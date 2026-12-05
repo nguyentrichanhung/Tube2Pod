@@ -31,7 +31,11 @@ impl AppState {
         &self,
     ) -> Option<(Source, crate::services::sharing::runtime::AddressChange)> {
         if self.cfg.public_base_url.is_some() {
-            return None;
+            return self
+                .sharing
+                .status()
+                .change
+                .map(|change| (Source::Direct, change));
         }
         let tunnel = self.tunnel.status();
         if tunnel.origin.is_some() {

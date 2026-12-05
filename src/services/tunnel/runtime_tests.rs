@@ -1491,7 +1491,10 @@ async fn notices_follow_winning_origin() {
     );
     Arc::make_mut(&mut f.state.cfg).public_base_url =
         Some("https://custom.example".parse().unwrap());
-    assert!(f.state.address_change().is_none());
+    assert!(matches!(
+        f.state.address_change(),
+        Some((Source::Direct, _))
+    ));
     Arc::make_mut(&mut f.state.cfg).public_base_url = None;
     f.state.tunnel.shutdown().await;
     assert!(matches!(

@@ -952,6 +952,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_origin_shows_saved_direct_address_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app(dir.path(), Some("https://custom.example")).await;
+        settings::set(
+            &state.pool,
+            "sharing_address_change",
+            r#"{"from":"https://old.example","to":"https://1.1.1.1","at":1}"#,
+        )
+        .await
+        .unwrap();
+        state.sharing.start_if_enabled(state.clone()).await.unwrap();
+        let (code, html) = request(&state, "GET", "/settings/sharing", "").await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(html.contains("https://old.example"));
+        assert!(html.contains("/settings/sharing/dismiss-change"));
+    }
+
+    #[tokio::test]
     async fn address_change_notice_until_dismissed() {
         let dir = tempfile::tempdir().unwrap();
         let state = app(dir.path(), None).await;
