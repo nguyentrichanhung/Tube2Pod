@@ -18,6 +18,13 @@ pub enum Source {
     Direct,
 }
 
+pub(crate) struct MobilePublicOrigin {
+    pub origin: Option<url::Url>,
+    pub previous: Vec<String>,
+    pub tunnel_rev: Option<u64>,
+    pub tunnel_notify_floor: Option<u64>,
+}
+
 impl AppState {
     pub fn address_change(
         &self,
@@ -52,11 +59,12 @@ impl AppState {
         })
     }
 
-    pub(crate) fn mobile_public_origin(&self) -> (Option<url::Url>, Vec<String>, Option<u64>) {
+    pub(crate) fn mobile_public_origin(&self) -> MobilePublicOrigin {
+        let publication = self.tunnel.publication();
         let mut previous = Vec::new();
         let mut tunnel_rev = None;
         let origin = self.resolve_public_base_url(|| {
-            if let Some((origin, history, rev)) = self.tunnel.publication() {
+            if let Some((origin, history, rev)) = publication.active {
                 previous = history;
                 tunnel_rev = Some(rev);
                 for item in self.sharing.retired_and_previous_origins() {
@@ -70,7 +78,16 @@ impl AppState {
             previous = history;
             Some(origin)
         });
-        (origin, previous, tunnel_rev)
+        MobilePublicOrigin {
+            origin,
+            previous,
+            tunnel_rev,
+            tunnel_notify_floor: if tunnel_rev.is_none() {
+                publication.notify_floor
+            } else {
+                None
+            },
+        }
     }
 
     fn resolve_public_base_url(

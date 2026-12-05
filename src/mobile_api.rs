@@ -108,7 +108,7 @@ async fn notify(State(state): State<MobileState>, headers: HeaderMap) -> AppResu
 }
 
 async fn connection(State(state): State<MobileState>) -> AppResult<Json<Value>> {
-    let (origin, previous, tunnel_rev) = state.app.mobile_public_origin();
+    let publication = state.app.mobile_public_origin();
     let relay = state
         .app
         .relay
@@ -116,11 +116,12 @@ async fn connection(State(state): State<MobileState>) -> AppResult<Json<Value>> 
         .then(|| state.app.relay.registration())
         .flatten();
     Ok(Json(json!({
-        "tunnel_rev": tunnel_rev,
+        "tunnel_rev": publication.tunnel_rev,
+        "tunnel_notify_floor": publication.tunnel_notify_floor,
         "server_id": state.server_id.as_str(),
-        "previous_public_origins": previous,
+        "previous_public_origins": publication.previous,
         "admin_uri": relay.map(|r| r.admin_uri),
-        "public_origin": origin.map(|u| u.origin().ascii_serialization()),
+        "public_origin": publication.origin.map(|u| u.origin().ascii_serialization()),
     })))
 }
 async fn show_json(state: &AppState, show: Show) -> AppResult<Value> {

@@ -191,7 +191,8 @@ class ConnectionController extends ChangeNotifier {
       await prefs.reload();
       rethrow;
     }
-    final rev = data['tunnel_rev'];
+    // A fallback can retire announcements without claiming their origin.
+    final rev = data['tunnel_rev'] ?? data['tunnel_notify_floor'];
     if (rev is int && rev > (prefs.getInt('notify_rev') ?? 0)) {
       if (!await prefs.setInt('notify_rev', rev)) {
         throw StateError('Không lưu được phiên bản');

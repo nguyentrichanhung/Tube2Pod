@@ -64,6 +64,48 @@ void main() {
     );
     expect(prefs.getString('home_public_origin'), 'https://new.example');
   });
+  test('live fallback suppresses a cached background frame, not the next revision', () async {
+    SharedPreferences.setMockInitialValues({});
+    final transport = FakeTransport()..tunnelRev = 1;
+    final controller = ConnectionController(
+      transport: transport,
+      storage: MemoryStorage(),
+      discover: () async => [],
+    );
+    await controller.pair(
+      PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
+    );
+    transport
+      ..tunnelRev = null
+      ..tunnelNotifyFloor = 2
+      ..publicOrigin = 'https://relay.example';
+    await controller.reconnect();
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final channel = NotifyChannel(
+      Uri.parse('http://127.0.0.1:${server.port}'),
+      'topic',
+      List.filled(32, 1),
+    );
+    var rev = 2;
+    server.listen((request) async {
+      request.response.write(
+        '${jsonEncode({'event': 'message', 'message': await message(channel, rev)})}\n',
+      );
+      await request.response.close();
+    });
+    final prefs = await SharedPreferences.getInstance();
+    var count = 0;
+    Future<void> notify() async {
+      count++;
+    }
+
+    expect(await backgroundCheck(channel, prefs, notify), isFalse);
+    expect(count, 0);
+    rev = 3;
+    expect(await backgroundCheck(channel, prefs, notify), isTrue);
+    expect(count, 1);
+  });
   test('home watermark advanced during poll suppresses stale notification', () async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();

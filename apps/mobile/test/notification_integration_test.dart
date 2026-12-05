@@ -177,6 +177,53 @@ void main() {
       }, createHttpClient: (_) => RecordingFeedClient(feeds));
     },
   );
+  testWidgets(
+    'fallback suppresses a cached revision but allows the next activation',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      const fallback = 'https://relay.example';
+      final transport = DirectShowTransport()..tunnelRev = 1;
+      final controller = ConnectionController(
+        transport: transport,
+        storage: MemoryStorage(),
+        discover: () async => [],
+      );
+      await controller.pair(
+        PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
+      );
+      transport
+        ..publicOrigin = fallback
+        ..tunnelRev = null
+        ..tunnelNotifyFloor = 2;
+      await controller.reconnect();
+      var cachedRev = 2;
+      await HttpOverrides.runZoned(() async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Home(
+              mode: ThemeMode.system,
+              onMode: (_) {},
+              connection: controller,
+              pollNotifications: (_, seen) async => cachedRev > seen
+                  ? NotifyPayload(cachedRev, 'https://tunnel.example', 1)
+                  : null,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(controller.publicOrigin, fallback);
+        expect(find.text('Địa chỉ đã đổi'), findsNothing);
+
+        cachedRev = 3;
+        final dynamic state = tester.state(find.byType(Home));
+        await (state.checkNotifications() as Future<void>);
+        await tester.pumpAndSettle();
+        expect(controller.publicOrigin, 'https://tunnel.example');
+        expect(find.text('Địa chỉ đã đổi'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, createHttpClient: (_) => OfflineClient());
+    },
+  );
   testWidgets('stalled paired refresh cannot restore old show address', (
     tester,
   ) async {

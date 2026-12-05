@@ -31,6 +31,7 @@ use tokio::{
 };
 use url::{Position, Url};
 
+const ANNOUNCED_REV_KEY: &str = "tunnel_announced_rev";
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -66,6 +67,12 @@ struct Metadata {
     // Keep the cache policy restricted until the child has stopped.
     restrict_cache: bool,
     history: Vec<String>,
+    notify_floor: Option<u64>,
+}
+
+pub(crate) struct Publication {
+    pub active: Option<(Url, Vec<String>, u64)>,
+    pub notify_floor: Option<u64>,
 }
 
 #[derive(Default)]
@@ -117,6 +124,21 @@ impl Runtime {
             self.stop_worker(&mut worker).await;
         }
         let AppState { pool, cfg, .. } = state;
+        let announced = match settings::get(&pool, ANNOUNCED_REV_KEY).await? {
+            Some(rev) => Some(rev.parse::<u64>().map_err(anyhow::Error::from)?),
+            // Older databases only tracked persisted delivery attempts.
+            None => sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT MAX(rev) FROM publish_events WHERE kind = 'PUBLIC_URL_CHANGED' AND attempts > 0",
+            )
+            .fetch_one(&pool)
+            .await?
+            .and_then(|rev| u64::try_from(rev).ok()),
+        };
+        let notify_floor = {
+            let mut meta = self.meta.write().unwrap();
+            meta.notify_floor = meta.notify_floor.max(announced);
+            meta.notify_floor
+        };
         if !enable && cfg.public_base_url.is_some() {
             return Ok(());
         }
@@ -144,6 +166,7 @@ impl Runtime {
             },
             restrict_cache: true,
             history,
+            notify_floor,
             ..Default::default()
         };
         let (stop, cancelled) = watch::channel(false);
@@ -186,10 +209,16 @@ impl Runtime {
     pub async fn forget(&self, pool: &SqlitePool, data_dir: &Path) -> AppResult<()> {
         let mut worker = self.transition.lock().await;
         self.disable_locked(pool, &mut worker).await?;
-        sqlx::query("DELETE FROM settings WHERE key GLOB 'tunnel_*' AND key != 'tunnel_rev'")
+        sqlx::query("DELETE FROM settings WHERE key GLOB 'tunnel_*' AND key NOT IN ('tunnel_rev', 'tunnel_announced_rev')")
             .execute(pool)
             .await?;
-        *self.meta.write().unwrap() = Metadata::default();
+        {
+            let mut meta = self.meta.write().unwrap();
+            *meta = Metadata {
+                notify_floor: meta.notify_floor,
+                ..Default::default()
+            };
+        }
         match tokio::fs::remove_dir_all(data_dir.join("tunnel")).await {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
@@ -242,13 +271,17 @@ impl Runtime {
     }
 
     // The durable revision can advance before the verified address is visible.
-    pub(crate) fn publication(&self) -> Option<(Url, Vec<String>, u64)> {
+    pub(crate) fn publication(&self) -> Publication {
         let meta = self.meta.read().unwrap();
-        Some((
-            meta.status.origin.clone()?,
-            meta.history.clone(),
-            meta.status.rev?,
-        ))
+        Publication {
+            active: meta
+                .status
+                .origin
+                .clone()
+                .zip(meta.status.rev)
+                .map(|(origin, rev)| (origin, meta.history.clone(), rev)),
+            notify_floor: meta.notify_floor,
+        }
     }
 
     #[allow(dead_code, reason = "sharing controls use this runtime API")]
@@ -491,7 +524,7 @@ impl Supervisor {
                     if delivery.awaiting_record() {
                         None
                     } else {
-                        Some(notify::publish(&self.publisher, &self.cfg.ntfy_url, &self.cfg.data_dir, &self.pool, &delivery.payload).await)
+                        Some(self.announce(&delivery.payload).await)
                     }
                 } => result,
             };
@@ -502,6 +535,27 @@ impl Supervisor {
             // On an error retain the completed POST and retry its write, not its send.
             delivery.acknowledge(&self.pool).await;
         }
+    }
+
+    async fn announce(&self, payload: &notify::Payload) -> notify::Delivery {
+        // Once visible, persist the fence before a POST can reach ntfy. Its acknowledgement
+        // may never reach us, so delivery attempts alone cannot restore the fence on restart.
+        if let Err(error) =
+            settings::set_many(&self.pool, &[(ANNOUNCED_REV_KEY, &payload.rev.to_string())]).await
+        {
+            tracing::warn!(%error, "could not record the announced tunnel revision");
+            return notify::Delivery::Failed(
+                "could not record the announced tunnel revision".into(),
+            );
+        }
+        notify::publish(
+            &self.publisher,
+            &self.cfg.ntfy_url,
+            &self.cfg.data_dir,
+            &self.pool,
+            payload,
+        )
+        .await
     }
 
     async fn activate(
@@ -552,6 +606,7 @@ impl Supervisor {
         meta.verification_origin = None;
         meta.status.origin = Some(origin.clone());
         meta.status.rev = Some(rev);
+        meta.notify_floor = Some(rev).max(meta.notify_floor);
         meta.status.state = TunnelState::Online;
         meta.status.since = now_ts();
         meta.status.last_error = None;

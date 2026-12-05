@@ -365,10 +365,16 @@ async fn mobile_connection_does_not_advertise_a_revision_before_activation() {
         )
         .unwrap()
     };
+    f.pause();
+    f.enable().await;
+    f.event("PUBLIC_URL_CHANGED", "delivered").await;
+    f.exit();
+    f.event("TUNNEL_RECONNECTING", "none").await;
     let (committed, at_commit) = oneshot::channel();
     let (resume, paused) = oneshot::channel();
     *f.state.tunnel.activation_pause.lock().await = Some((committed, paused));
-    f.enable().await;
+    advance_past(Duration::from_secs(1)).await;
+    time::resume();
     time::timeout(Duration::from_secs(5), at_commit)
         .await
         .unwrap()
@@ -378,32 +384,60 @@ async fn mobile_connection_does_not_advertise_a_revision_before_activation() {
             .await
             .unwrap()
             .as_deref(),
-        Some("1")
+        Some("2")
     );
     let activating = time::timeout(Duration::from_secs(5), connection())
         .await
         .unwrap();
     assert_eq!(activating["public_origin"], "https://relay.example");
     assert!(activating["tunnel_rev"].is_null(), "{activating}");
-    assert!(f.revs().is_empty());
+    assert_eq!(activating["tunnel_notify_floor"], 1);
+    assert_eq!(f.revs(), [1]);
 
     resume.send(()).unwrap();
-    f.event("PUBLIC_URL_CHANGED", "delivered").await;
+    f.wait_for(|| f.revs() == [1, 2]).await;
     let active = connection().await;
     assert_eq!(
         active["public_origin"],
-        f.launcher.origins[0].origin().ascii_serialization()
+        f.launcher.origins[1].origin().ascii_serialization()
     );
-    assert_eq!(active["tunnel_rev"], 1);
-    assert_eq!(f.revs(), [1]);
+    assert_eq!(active["tunnel_rev"], 2);
 
-    f.pause();
-    f.exit();
-    f.event("TUNNEL_RECONNECTING", "none").await;
+    f.state.tunnel.disable(&f.state.pool).await.unwrap();
     let offline = connection().await;
     assert_eq!(offline["public_origin"], "https://relay.example");
     assert!(offline["tunnel_rev"].is_null(), "{offline}");
-    f.state.tunnel.shutdown().await;
+    assert_eq!(offline["tunnel_notify_floor"], 2);
+
+    let mut restarted = f.state.clone();
+    restarted.tunnel = Arc::new(super::Runtime::default());
+    restarted
+        .tunnel
+        .start_if_enabled(restarted.clone())
+        .await
+        .unwrap();
+    let mobile = router(
+        MobileState {
+            app: restarted,
+            server_id: Arc::new("server".into()),
+        },
+        RouteKind::Lan,
+    );
+    let response = mobile
+        .oneshot(
+            Request::builder()
+                .uri("/v1/connection")
+                .header("authorization", format!("Bearer {}", device.credential))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let restored: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(restored["tunnel_notify_floor"], 2);
+    assert!(restored["tunnel_rev"].is_null());
 }
 
 #[tokio::test]
@@ -779,7 +813,14 @@ async fn forget_preserves_revision_for_enrolled_devices() {
         .fetch_one(&f.state.pool)
         .await
         .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
+    assert_eq!(
+        settings::get(&f.state.pool, "tunnel_announced_rev")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("1")
+    );
     assert_eq!(
         settings::get(&f.state.pool, "tunnel_rev")
             .await

@@ -62,7 +62,7 @@ class FakeTransport extends HomeTransport {
   bool mismatch = false;
   String? adminUri;
   String? publicOrigin;
-  int? tunnelRev;
+  int? tunnelRev, tunnelNotifyFloor;
   List<String> previousOrigins = [];
   bool omitOrigins = false;
   bool lanUnavailable = false;
@@ -117,6 +117,7 @@ class FakeTransport extends HomeTransport {
             'admin_uri': adminUri,
             'public_origin': publicOrigin,
             'tunnel_rev': tunnelRev,
+            'tunnel_notify_floor': tunnelNotifyFloor,
             if (!omitOrigins) 'previous_public_origins': previousOrigins,
           };
     return HomeResponse(200, Uint8List.fromList(utf8.encode(jsonEncode(body))));
