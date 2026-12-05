@@ -96,7 +96,7 @@ giữ audio, transcript, summary và URL. Thử nâng cấp trên bản sao trư
 
 Trong **Cài đặt → Chia sẻ ra Internet**, chọn **Qua tunnel — không cần cấu hình router**, xác nhận và bật chia sẻ. Chỉ một chế độ được bật: tunnel, IP trực tiếp hoặc tắt; bật một chế độ sẽ tắt chế độ kia. Tube2Pod tải và giám sát cloudflared, chỉ chuyển tiếp tới public router `http://<BIND_PUBLIC>` (mặc định `127.0.0.1:8401`), không đưa admin, owner hay API mobile qua tunnel.
 
-Ghép điện thoại cùng Wi-Fi/LAN trước: vào **Kết nối → Tạo mã ghép cặp**, quét QR bằng app Tube2Pod (mỗi thiết bị một QR mới). App nhận thông báo địa chỉ mới qua ntfy với nội dung được mã hoá; thông báo không đảm bảo tức thì.
+Thông báo đổi địa chỉ qua ntfy được mã hoá và cần bản cập nhật app Tube2Pod trên điện thoại (phát hành riêng). Để nhận thông báo, ghép điện thoại cùng Wi-Fi/LAN: vào **Kết nối → Tạo mã ghép cặp**, rồi quét QR bằng app (mỗi thiết bị một QR mới). Thông báo không đảm bảo tức thì.
 
 Mỗi lần URL đổi, bạn phải theo dõi lại feed trong Apple Podcasts và mất lịch sử nghe. Cloudflare không cam kết gì với Quick Tunnel; điều khoản CDN gói Free cho phép họ giới hạn việc phục vụ audio. Toàn bộ nội dung đi qua Cloudflare ở dạng không mã hoá vì TLS kết thúc tại edge của Cloudflare.
 

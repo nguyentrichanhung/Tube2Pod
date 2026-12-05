@@ -171,7 +171,7 @@ To pair a phone on the same Wi-Fi, open **Connection / Kết nối → Tạo mã
 
 Under **Cài đặt → Chia sẻ ra Internet**, choose **Qua tunnel — không cần cấu hình router**, confirm and enable sharing. Only one mode can be active: tunnel, direct IP or off; enabling one disables the other. Tube2Pod downloads and monitors cloudflared and forwards only to the public router `http://<BIND_PUBLIC>` (default `127.0.0.1:8401`); admin, owner and mobile APIs never go through the tunnel.
 
-First pair the phone on the same Wi-Fi/LAN: open **Kết nối → Tạo mã ghép cặp** and scan the QR with the Tube2Pod app (create a new QR for each device). The app receives encrypted address-change notifications via ntfy; notifications are not guaranteed to be immediate.
+Encrypted address-change notifications via ntfy require an updated Tube2Pod mobile app, coming in a separate release. To receive them, pair the phone on the same Wi-Fi/LAN: open **Kết nối → Tạo mã ghép cặp** and scan the QR with the app (create a new QR for each device). Notifications are not guaranteed to be immediate.
 
 Every URL change requires following the feed again in Apple Podcasts and loses listening history. Cloudflare makes no guarantees for Quick Tunnel; its Free CDN terms allow it to limit audio serving. All content passes through Cloudflare unencrypted because TLS terminates at Cloudflare's edge.
 

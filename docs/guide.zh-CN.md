@@ -171,7 +171,7 @@ DATA_DIR=C:\Tube2Pod data
 
 在 **Cài đặt → Chia sẻ ra Internet** 中选择 **Qua tunnel — không cần cấu hình router**，确认并启用分享。同一时间只能启用 tunnel、直接 IP 或关闭；启用一种会关闭另一种。Tube2Pod 下载并监控 cloudflared，仅转发到 public 路由 `http://<BIND_PUBLIC>`（默认 `127.0.0.1:8401`）；admin、owner 和手机 API 不经过 tunnel。
 
-先让手机与服务器连接同一 Wi-Fi/局域网：打开 **Kết nối → Tạo mã ghép cặp**，用 Tube2Pod 手机应用扫码（每台设备生成新二维码）。应用通过 ntfy 接收加密的地址变更通知；通知不保证即时送达。
+通过 ntfy 接收加密的地址变更通知，需要更新 Tube2Pod 手机应用（新版将单独发布）。要接收通知，请先让手机与服务器连接同一 Wi-Fi/局域网，然后打开 **Kết nối → Tạo mã ghép cặp**，用应用扫码配对（每台设备生成新二维码）。通知不保证即时送达。
 
 每次 URL 变化都必须在 Apple Podcasts 重新关注订阅源，并会失去收听历史。Cloudflare 对 Quick Tunnel 不作保证；其免费 CDN 条款允许限制音频服务。TLS 在 Cloudflare 边缘终止，因此所有内容经过 Cloudflare 时未加密。
 
