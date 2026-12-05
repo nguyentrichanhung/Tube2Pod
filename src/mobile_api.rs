@@ -107,20 +107,24 @@ async fn notify(State(state): State<MobileState>, headers: HeaderMap) -> AppResu
     Ok(Json(result).into_response())
 }
 
-async fn connection(State(state): State<MobileState>) -> Json<Value> {
+async fn connection(State(state): State<MobileState>) -> AppResult<Json<Value>> {
     let (origin, previous) = state.app.mobile_public_origin();
+    let tunnel_rev = crate::db::settings::get(&state.app.pool, "tunnel_rev")
+        .await?
+        .and_then(|v| v.parse::<u64>().ok());
     let relay = state
         .app
         .relay
         .enabled()
         .then(|| state.app.relay.registration())
         .flatten();
-    Json(json!({
+    Ok(Json(json!({
+        "tunnel_rev": tunnel_rev,
         "server_id": state.server_id.as_str(),
         "previous_public_origins": previous,
         "admin_uri": relay.map(|r| r.admin_uri),
         "public_origin": origin.map(|u| u.origin().ascii_serialization()),
-    }))
+    })))
 }
 async fn show_json(state: &AppState, show: Show) -> AppResult<Value> {
     let count: i64 =
@@ -421,6 +425,11 @@ mod tests {
         };
 
         let on_relay = connection_response(&state, &token).await;
+        assert!(on_relay.get("tunnel_rev").unwrap().is_null());
+        settings::set_many(&state.app.pool, &[("tunnel_rev", "8")])
+            .await
+            .unwrap();
+        assert_eq!(connection_response(&state, &token).await["tunnel_rev"], 8);
         assert_eq!(on_relay["public_origin"], "https://relay.example");
         assert_eq!(on_relay["admin_uri"], "https://relay-admin.example/");
         assert_eq!(on_relay["previous_public_origins"], json!([]));

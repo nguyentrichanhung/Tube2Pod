@@ -127,7 +127,9 @@ void main() {
             connection: controller,
             pollNotifications: (_, rev) async {
               polls++;
-              return NotifyPayload(5, 'https://new.example', 1);
+              return rev < 5
+                  ? NotifyPayload(5, 'https://new.example', 1)
+                  : NotifyPayload(6, 'https://newer.example', 1);
             },
           ),
         ),
@@ -146,11 +148,11 @@ void main() {
       for (var i = 0; i < 20; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
-      expect(prefs.getInt('notify_rev'), 5);
+      expect(prefs.getInt('notify_rev'), 6);
       expect(prefs.getString('notify_pending'), isNull);
-      expect(prefs.getString('home_public_origin'), 'https://new.example');
+      expect(prefs.getString('home_public_origin'), 'https://newer.example');
       expect(find.text('Địa chỉ đã đổi'), findsOneWidget);
-      expect(polls, 1);
+      expect(polls, 2);
       await tester.pumpWidget(const SizedBox());
     }, createHttpClient: (_) => OfflineClient());
   });

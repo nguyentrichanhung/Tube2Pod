@@ -62,6 +62,7 @@ class FakeTransport extends HomeTransport {
   bool mismatch = false;
   String? adminUri;
   String? publicOrigin;
+  int? tunnelRev;
   List<String> previousOrigins = [];
   bool omitOrigins = false;
   bool lanUnavailable = false;
@@ -115,6 +116,7 @@ class FakeTransport extends HomeTransport {
             'server_id': returnedId,
             'admin_uri': adminUri,
             'public_origin': publicOrigin,
+            'tunnel_rev': tunnelRev,
             if (!omitOrigins) 'previous_public_origins': previousOrigins,
           };
     return HomeResponse(200, Uint8List.fromList(utf8.encode(jsonEncode(body))));
@@ -124,6 +126,33 @@ class FakeTransport extends HomeTransport {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
+  test('home refresh advances watermark and current origin', () async {
+    final transport = FakeTransport()
+      ..publicOrigin = 'https://old.example'
+      ..tunnelRev = 4;
+    final controller = ConnectionController(
+      transport: transport,
+      storage: MemoryStorage(),
+      discover: () async => [],
+    );
+    await controller.pair(
+      PairEnvelopeV1(
+        'home',
+        Uri.parse('https://192.168.1.5:1234'),
+        'AQ',
+        'ticket',
+      ),
+    );
+    transport.publicOrigin = 'https://new.example';
+    transport.tunnelRev = 8;
+    await controller.reconnect();
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getInt('notify_rev'), 8);
+    expect(prefs.getString('home_public_origin'), 'https://new.example');
+    transport.tunnelRev = 3;
+    await controller.reconnect();
+    expect(prefs.getInt('notify_rev'), 8);
+  });
   test(
     'enrolls notification channel on LAN once using device credential',
     () async {

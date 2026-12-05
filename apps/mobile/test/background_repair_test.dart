@@ -5,6 +5,10 @@ import 'dart:io';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/features/connection/background_check.dart';
+import 'package:mobile/features/connection/connection_controller.dart';
+
+import 'connection_test.dart' show FakeTransport, MemoryStorage;
+
 import 'package:mobile/features/connection/notify_channel.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -28,6 +32,68 @@ Future<String> message(NotifyChannel channel, int rev) async {
 }
 
 void main() {
+  test('authenticated stale frame is ignored after home refresh', () async {
+    SharedPreferences.setMockInitialValues({});
+    final transport = FakeTransport()
+      ..publicOrigin = 'https://new.example'
+      ..tunnelRev = 5;
+    final controller = ConnectionController(
+      transport: transport,
+      storage: MemoryStorage(),
+    );
+    await controller.pair(
+      PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
+    );
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final channel = NotifyChannel(
+      Uri.parse('http://127.0.0.1:${server.port}'),
+      'topic',
+      List.filled(32, 1),
+    );
+    server.listen((request) async {
+      request.response.write(
+        '${jsonEncode({'event': 'message', 'message': await message(channel, 4)})}\n',
+      );
+      await request.response.close();
+    });
+    final prefs = await SharedPreferences.getInstance();
+    expect(
+      await latestPayload(channel, prefs.getInt('notify_rev') ?? 0),
+      isNull,
+    );
+    expect(prefs.getString('home_public_origin'), 'https://new.example');
+  });
+  test('home watermark advanced during poll suppresses stale notification', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final channel = NotifyChannel(
+      Uri.parse('http://127.0.0.1:${server.port}'),
+      'topic',
+      List.filled(32, 1),
+    );
+    final started = Completer<void>();
+    final release = Completer<void>();
+    server.listen((request) async {
+      started.complete();
+      await release.future;
+      request.response.write(
+        '${jsonEncode({'event': 'message', 'message': await message(channel, 4)})}\n',
+      );
+      await request.response.close();
+    });
+    var notified = false;
+    final check = backgroundCheck(channel, prefs, () async {
+      notified = true;
+    });
+    await started.future;
+    await prefs.setInt('notify_rev', 5);
+    release.complete();
+    expect(await check, isFalse);
+    expect(notified, isFalse);
+  });
   test('re-pair during poll discards old result and preserves new watermark', () async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();

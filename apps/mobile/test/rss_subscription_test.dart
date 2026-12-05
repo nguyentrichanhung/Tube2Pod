@@ -8,6 +8,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/app/app.dart';
 import 'package:mobile/features/connection/connection_controller.dart';
+import 'package:mobile/features/connection/notify_channel.dart';
+
+import 'connection_test.dart' show MemoryStorage, FakeTransport;
+
 // The platform fake is supplied transitively by shared_preferences.
 // ignore: depend_on_referenced_packages
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
@@ -42,6 +46,16 @@ class FixtureClient implements HttpClient {
   void close({bool force = false}) {}
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class CountingClient extends FixtureClient {
+  CountingClient(this.urls);
+  final List<String> urls;
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) {
+    urls.add(url.toString());
+    return super.getUrl(url);
+  }
 }
 
 class FixtureRequest implements HttpClientRequest {
@@ -143,6 +157,129 @@ void main() {
       }, createHttpClient: (_) => FixtureClient());
     });
   }
+  testWidgets('subscription stores the current canonical home URL', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({
+      'home_public_origin': 'https://new.example',
+      'home_feed_origins': ['https://old.example', 'https://new.example'],
+    });
+    await HttpOverrides.runZoned(() async {
+      await tester.pumpWidget(const Tube2PodApp());
+      await tester.pumpAndSettle();
+      final dynamic state = tester.state(find.byType(Home));
+      await (state.subscribe(oldUrl) as Future<void>);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getStringList('subscribed_feed_urls'), [
+        'https://new.example/feed.xml',
+      ]);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, createHttpClient: (_) => FixtureClient());
+  });
+  testWidgets('address change reloads already displayed public feed', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({
+      'home_public_origin': 'https://old.example',
+      'home_feed_origins': ['https://old.example'],
+      'public_shows': jsonEncode([
+        {
+          'id': 1,
+          'title': 'Cached',
+          'feed_enabled': true,
+          'public_feed_url': oldUrl,
+        },
+      ]),
+    });
+    final storage = MemoryStorage();
+    storage.values['notify_channel'] = jsonEncode(
+      NotifyChannel(
+        Uri.parse('https://ntfy.example'),
+        'topic',
+        List.filled(32, 1),
+      ).toJson(),
+    );
+    final controller = ConnectionController(
+      storage: storage,
+      discover: () async => [],
+    );
+    var update = false;
+    final urls = <String>[];
+    await HttpOverrides.runZoned(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Home(
+            mode: ThemeMode.system,
+            onMode: (_) {},
+            connection: controller,
+            pollNotifications: (_, rev) async => update && rev < 1
+                ? NotifyPayload(1, 'https://new.example', 1)
+                : null,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(urls, contains(oldUrl));
+      update = true;
+      final dynamic state = tester.state(find.byType(Home));
+      await (state.checkNotifications() as Future<void>);
+      await tester.pumpAndSettle();
+      expect(urls, contains('https://new.example/feed.xml'));
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, createHttpClient: (_) => CountingClient(urls));
+  });
+  testWidgets(
+    'direct origin change then unfollow stays removed after relaunch',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'subscribed_feed_urls': [oldUrl],
+      });
+      final transport = FakeTransport()..publicOrigin = 'https://old.example';
+      final controller = ConnectionController(
+        transport: transport,
+        storage: MemoryStorage(),
+        discover: () async => [],
+      );
+      await controller.pair(
+        PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
+      );
+      final urls = <String>[];
+      await HttpOverrides.runZoned(() async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Home(
+              mode: ThemeMode.system,
+              onMode: (_) {},
+              connection: controller,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        transport.publicOrigin = 'https://new.example';
+        transport.previousOrigins = ['https://old.example'];
+        await controller.reconnect();
+        final dynamic state = tester.state(find.byType(Home));
+        final prefs = await SharedPreferences.getInstance();
+        await (state.rewriteSubscriptions(prefs) as Future<void>);
+        await tester.pumpAndSettle();
+        expect(prefs.getString('home_public_origin'), 'https://new.example');
+        expect(prefs.getStringList('subscribed_feed_urls'), [
+          'https://new.example/feed.xml',
+        ]);
+        await (state.showEpisodes((state.subscriptions as List).single)
+            as Future<void>);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Bỏ theo dõi'));
+        await tester.pumpAndSettle();
+        expect(prefs.getStringList('subscribed_feed_urls'), isEmpty);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpWidget(const Tube2PodApp());
+        await tester.pumpAndSettle();
+        expect(prefs.getStringList('subscribed_feed_urls'), isEmpty);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, createHttpClient: (_) => CountingClient(urls));
+    },
+  );
   testWidgets('keeps the legacy subscription on relay, then rewrites to IP', (
     tester,
   ) async {

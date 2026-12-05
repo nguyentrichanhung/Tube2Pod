@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../features/connection/connection_controller.dart';
+import '../features/connection/background_worker.dart';
 import '../features/connection/notify_channel.dart';
 import '../features/listen/address_changed_screen.dart';
 import '../platform/home_transport.dart';
@@ -142,7 +143,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     });
   }
 
+  bool backgroundStarted = false;
   void changed() {
+    if (!backgroundStarted &&
+        (connection.status == ConnectionStatus.lan ||
+            connection.status == ConnectionStatus.remote)) {
+      backgroundStarted = true;
+      unawaited(
+        setupBackgroundChecks().catchError((Object _) {
+          backgroundStarted = false;
+        }),
+      );
+    }
     if (mounted) setState(() {});
   }
 
@@ -165,10 +177,22 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   Future<void> checkNotifications() async {
     if (pollingNotifications) return;
     pollingNotifications = true;
+    var hadPending = false;
+    var applied = false;
     try {
       final changed = await connection.synchronize(() async {
         final prefs = await SharedPreferences.getInstance();
         var pending = prefs.getString('notify_pending');
+        if (pending != null) {
+          final pendingRev =
+              (jsonDecode(pending) as Map<String, dynamic>)['rev'] as int;
+          if (pendingRev <= (prefs.getInt('notify_rev') ?? 0)) {
+            await prefs.remove('notify_pending');
+            pending = null;
+          } else {
+            hadPending = true;
+          }
+        }
         if (pending == null) {
           final saved = await connection.storage.read(key: 'notify_channel');
           if (saved == null) return null;
@@ -272,6 +296,27 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           }
           connection.previousOrigins = [?old, ...connection.previousOrigins];
           connection.publicOrigin = origin;
+          if (mounted) {
+            setState(() {
+              for (final show in shows) {
+                if (show is Map && show['public_feed_url'] is String) {
+                  show['public_feed_url'] = rewriteFeedOrigins(
+                    [show['public_feed_url'] as String],
+                    [?old],
+                    origin,
+                  ).urls.single;
+                }
+              }
+            });
+          }
+          if (connection.status != ConnectionStatus.lan &&
+              connection.status != ConnectionStatus.remote) {
+            unawaited(
+              loadPublic().catchError((Object error) {
+                message(error);
+              }),
+            );
+          }
           subscriptionVersion++;
           unawaited(
             loadSubscriptions().catchError((Object error) {
@@ -286,6 +331,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           done.complete();
         }
       });
+      applied = changed != null;
       if (changed != null && mounted) {
         unawaited(
           Navigator.push(
@@ -300,6 +346,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       // Retry the persisted update on the next foreground transition.
     } finally {
       pollingNotifications = false;
+      if (hadPending && applied) unawaited(checkNotifications());
     }
   }
 
@@ -519,7 +566,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       }
       if (!await prefs.setStringList('subscribed_feed_urls', [
         ...current,
-        url,
+        effectiveUrl,
       ])) {
         await prefs.reload();
         throw StateError('Không lưu được link feed');
