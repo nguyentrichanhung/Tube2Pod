@@ -471,8 +471,15 @@ Tài liệu cần nêu đủ các ý sau:
 
 ## Kết quả Task 0
 
-Chưa chạy.
+Chưa chạy (05/12/2026). Cần iPhone dùng 4G và một mạng có IPv4 công khai mở được cổng 443; chưa có trong lần thử này.
 
 ## Kết quả Task 10
 
-Chưa chạy.
+Chạy một phần ngày 05/12/2026 11:05–11:20 KST, bản 0.3.0 trên MacBook Pro (macOS 15.7.7, arm64), điều khiển qua Tailscale.
+
+- Mạng của Mac: LAN 10.1.2.0/24, gateway 10.1.2.1, IPv4 công khai (che bớt) 211.104.x.x. Gateway không trả lời SSDP/UPnP.
+- **Staging:** không đạt vì môi trường, chưa kiểm chứng được. Bấm Bật: trang hiện đúng IP công khai, báo "Router không hỗ trợ hoặc đang tắt UPnP" và hướng dẫn mở cổng tay `443 → 10.1.2.194:8443`. Không có cổng 443 nên Let's Encrypt staging không cấp được chứng chỉ; trang báo lỗi và hẹn thử lại sau 15 phút. Từ Internet (mạng khác) không kết nối được tới `https://<IP>`. Chưa có bằng chứng Let's Encrypt nhận TLS-ALPN-01 cho IP.
+- **UPnP tắt:** đạt (router không có UPnP; trang hiện hướng dẫn mở cổng bằng tay).
+- **Tắt chia sẻ:** cổng 8443 đóng; Xoá thông tin xoá thư mục `sharing` và cấu hình. Không có mapping UPnP nào để gỡ.
+- Production, 4G/5G, Apple Podcasts / Pocket Casts, đổi IP, nâng cấp từ Duck DNS: chưa chạy.
+- Mạng nhà (ipTIME A3004NS-M, có UPnP, WAN không bị CGNAT) không dùng: cổng 443 ở đó đang chuyển tiếp tay tới Synology NAS, chủ dự án chọn không để Tube2Pod giành cổng này.
