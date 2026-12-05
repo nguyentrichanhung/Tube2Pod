@@ -1,6 +1,6 @@
 # Tube2Pod Remote Publisher (TRP) — review kiến trúc và thiết kế
 
-Ngày: 05/12/2026. Trạng thái: chủ dự án đã đồng ý hướng và phần thiết kế tóm tắt trong hội thoại. Builder check độc lập đã xong; câu hỏi được trả lời trong tài liệu. Tài liệu đầy đủ đang chờ duyệt.
+Ngày: 05/12/2026. Trạng thái: chủ dự án đã đồng ý hướng và phần thiết kế tóm tắt trong hội thoại. Builder check độc lập đã xong; câu hỏi được trả lời trong tài liệu. Chủ dự án đã duyệt tài liệu đầy đủ ngày 05/12/2026.
 
 Đây là review và thiết kế. Không có test nào đã chạy để chứng minh thiết kế này. Mọi chỗ ghi "chưa kiểm chứng" là giả thuyết, phải qua PoC (§19).
 
