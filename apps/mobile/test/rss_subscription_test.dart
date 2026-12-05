@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/app/app.dart';
 import 'package:mobile/features/connection/connection_controller.dart';
 import 'package:mobile/features/connection/notify_channel.dart';
+import 'package:mobile/platform/home_transport.dart';
 
 import 'connection_test.dart' show MemoryStorage, FakeTransport;
 
@@ -25,6 +26,25 @@ Completer<void>? slowNewHome;
 const audioUrl = 'https://podcast.example/audio.mp3';
 const feed =
     '<rss><channel><title>Show thật</title><description>Mô tả</description><item><title>Tập thật</title><enclosure url="$audioUrl"/></item></channel></rss>';
+
+class FailingShowsTransport extends FakeTransport {
+  @override
+  Future<HomeResponse> request(
+    HomeEndpoint endpoint,
+    HomeRequest request,
+  ) async {
+    if (endpoint.uri.path == '/v1/shows') {
+      return HomeResponse(500, Uint8List(0));
+    }
+    return super.request(endpoint, request);
+  }
+}
+
+class AddressFeedClient extends FixtureClient {
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async =>
+      FixtureRequest(feed.replaceFirst(audioUrl, '${url.origin}/audio.mp3'));
+}
 
 class FixtureClient implements HttpClient {
   @override
@@ -209,6 +229,66 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     }, createHttpClient: (_) => FixtureClient());
   });
+  testWidgets(
+    'paired RSS fallback plays the new enclosure after an address change',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'public_shows': jsonEncode([
+          {
+            'id': 1,
+            'title': 'Cached',
+            'feed_enabled': true,
+            'public_feed_url': oldUrl,
+          },
+        ]),
+      });
+      final controller = ConnectionController(
+        transport: FailingShowsTransport()
+          ..publicOrigin = 'https://old.example',
+        storage: MemoryStorage(),
+        discover: () async => [],
+      );
+      await controller.pair(
+        PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
+      );
+      const player = MethodChannel('tube2pod/home_transport');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final opened = <String>[];
+      messenger.setMockMethodCallHandler(player, (call) async {
+        if (call.method == 'open') opened.add(call.arguments['uri'] as String);
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(player, null));
+      var update = false;
+      await HttpOverrides.runZoned(() async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Home(
+              mode: ThemeMode.system,
+              onMode: (_) {},
+              connection: controller,
+              pollNotifications: (_, rev) async => update && rev < 1
+                  ? NotifyPayload(1, 'https://new.example', 1)
+                  : null,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(controller.status, ConnectionStatus.lan);
+        expect(find.text('Tập thật'), findsOneWidget);
+        update = true;
+        final dynamic state = tester.state(find.byType(Home));
+        await (state.checkNotifications() as Future<void>);
+        await tester.pumpAndSettle();
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Phát'));
+        await tester.pumpAndSettle();
+        expect(opened, ['https://new.example/audio.mp3']);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, createHttpClient: (_) => AddressFeedClient());
+    },
+  );
   testWidgets('address change reloads already displayed public feed', (
     tester,
   ) async {

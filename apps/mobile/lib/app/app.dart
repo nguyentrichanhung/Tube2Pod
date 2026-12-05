@@ -93,6 +93,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   List<Map<String, dynamic>> subscriptionEpisodes = [];
   int subscriptionVersion = 0;
   int publicLoadVersion = 0;
+  bool usingPublicFeeds = false;
   int pendingRewriteCount = 0;
   Future<void> rewriteTail = Future.value();
   List<Map<String, dynamic>> get visibleSubscriptions => subscriptions
@@ -315,8 +316,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               }
             });
           }
-          if (connection.status != ConnectionStatus.lan &&
-              connection.status != ConnectionStatus.remote) {
+          if (usingPublicFeeds ||
+              (connection.status != ConnectionStatus.lan &&
+                  connection.status != ConnectionStatus.remote)) {
             unawaited(
               loadPublic().catchError((Object error) {
                 message(error);
@@ -408,6 +410,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         }
         await prefs.setString('public_shows', jsonEncode(publicShows));
         if (mounted) {
+          usingPublicFeeds = false;
           publicLoadVersion++;
           setState(() {
             shows = result;
@@ -473,6 +476,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   Future<void> loadPublic() async {
+    usingPublicFeeds = true;
     final version = ++publicLoadVersion;
     final prefs = await SharedPreferences.getInstance();
     final cached = jsonDecode(prefs.getString('public_shows') ?? '[]') as List;
