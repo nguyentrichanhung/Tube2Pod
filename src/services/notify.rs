@@ -21,7 +21,7 @@ use std::os::windows::{
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
 };
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,15 +107,16 @@ fn check_regular_file(metadata: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-fn open_channel_file(path: &Path) -> io::Result<fs::File> {
-    check_regular_file(&fs::symlink_metadata(path)?)?;
+fn no_follow_options() -> fs::OpenOptions {
     let mut options = fs::OpenOptions::new();
-    options.read(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]
     options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    let file = options.open(path)?;
+    options
+}
+
+fn check_open_file(file: &fs::File) -> io::Result<()> {
     check_regular_file(&file.metadata()?)?;
     #[cfg(windows)]
     {
@@ -131,11 +132,13 @@ fn open_channel_file(path: &Path) -> io::Result<fs::File> {
             ));
         }
     }
-    Ok(file)
+    Ok(())
 }
 
 fn read_channel(path: &Path) -> io::Result<Channel> {
-    let file = open_channel_file(path)?;
+    check_regular_file(&fs::symlink_metadata(path)?)?;
+    let file = no_follow_options().read(true).open(path)?;
+    check_open_file(&file)?;
     #[cfg(unix)]
     if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
         return Err(io::Error::new(
@@ -157,6 +160,26 @@ fn read_channel(path: &Path) -> io::Result<Channel> {
     Ok(channel)
 }
 
+fn existing_channel(path: &Path) -> io::Result<Option<Channel>> {
+    match read_channel(path) {
+        Ok(channel) => Ok(Some(channel)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn lock_creation(dir: &Path) -> io::Result<fs::File> {
+    // Keep the lock file across calls; unlinking it could split writers across two locks.
+    let mut options = no_follow_options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let lock = options.open(dir.join(".create.lock"))?;
+    check_open_file(&lock)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
 pub fn channel_for(data_dir: &Path, device_id: &str) -> io::Result<Channel> {
     let path = channel_path(data_dir, device_id)?;
     let dir = path.parent().expect("channel file is under notify");
@@ -166,10 +189,12 @@ pub fn channel_for(data_dir: &Path, device_id: &str) -> io::Result<Channel> {
     builder.mode(0o700);
     builder.create(dir)?;
     check_private_dir(dir)?;
-    match read_channel(&path) {
-        Ok(channel) => return Ok(channel),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    if let Some(channel) = existing_channel(&path)? {
+        return Ok(channel);
+    }
+    let _creation_lock = lock_creation(dir)?;
+    if let Some(channel) = existing_channel(&path)? {
+        return Ok(channel);
     }
 
     let channel = Channel {
@@ -183,18 +208,21 @@ pub fn channel_for(data_dir: &Path, device_id: &str) -> io::Result<Channel> {
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     serde_json::to_writer(staged.as_file_mut(), &channel)?;
     staged.as_file().sync_all()?;
-    // A concurrent first lookup must not replace a channel already given to a device.
-    match staged.persist_noclobber(&path) {
-        Ok(_) => Ok(channel),
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => read_channel(&path),
-        Err(error) => Err(error.error),
-    }
+    // Writers are serialized, so installation can use rename without a hard-link fallback.
+    staged.persist(&path).map_err(|error| error.error)?;
+    Ok(channel)
 }
 
 pub fn remove_channel(data_dir: &Path, device_id: &str) -> io::Result<()> {
     let path = channel_path(data_dir, device_id)?;
     let result = check_private_dir(&data_dir.join("notify")).and_then(|()| {
-        drop(open_channel_file(&path)?);
+        check_regular_file(&fs::symlink_metadata(&path)?)?;
+        #[cfg(windows)]
+        check_open_file(
+            &no_follow_options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .open(&path)?,
+        )?;
         fs::remove_file(path)
     });
     match result {
@@ -220,10 +248,8 @@ pub fn channels(data_dir: &Path) -> io::Result<Vec<(String, Channel)>> {
         if !valid_device_id(id) {
             continue;
         }
-        match read_channel(&entry.path()) {
-            Ok(channel) => result.push((id.to_owned(), channel)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        if let Some(channel) = existing_channel(&entry.path())? {
+            result.push((id.to_owned(), channel));
         }
     }
     Ok(result)
@@ -413,6 +439,37 @@ mod tests {
     }
 
     #[test]
+    fn creation_waits_for_the_store_lock_before_installing() {
+        use std::{sync::mpsc, time::Duration};
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("notify");
+        fs::create_dir(&store).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(store.join(".create.lock"))
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        let (started, start) = mpsc::channel();
+        let (finished, finish) = mpsc::channel();
+        let path = dir.path().to_owned();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            finished.send(channel_for(&path, "phone")).unwrap();
+        });
+        start.recv().unwrap();
+        let early = finish.recv_timeout(Duration::from_millis(250));
+        let installed_while_locked = store.join("phone.json").exists();
+        drop(lock);
+        worker.join().unwrap();
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        assert!(!installed_while_locked);
+        let installed = finish.recv().unwrap().unwrap();
+        assert!(channel_for(dir.path(), "phone").unwrap() == installed);
+    }
+
+    #[test]
     fn seal_open_roundtrip() {
         let channel = Channel {
             topic: "t2p-AAECAwQFBgcICQoLDA0ODw".into(),
@@ -532,6 +589,20 @@ mod tests {
         assert!(channels(dir.path()).is_err());
         remove_channel(dir.path(), "phone").unwrap();
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revocation_removes_unreadable_file_and_unblocks_fanout() {
+        let dir = tempfile::tempdir().unwrap();
+        channel_for(dir.path(), "revoked").unwrap();
+        let active = channel_for(dir.path(), "active").unwrap();
+        let path = dir.path().join("notify/revoked.json");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(channels(dir.path()).is_err());
+        remove_channel(dir.path(), "revoked").unwrap();
+        assert!(!path.exists());
+        assert!(channels(dir.path()).unwrap() == vec![("active".into(), active)]);
     }
 
     type Posts = Arc<Mutex<Vec<(String, String)>>>;
