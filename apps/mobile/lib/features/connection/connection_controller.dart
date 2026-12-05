@@ -9,6 +9,7 @@ import 'package:multicast_dns/multicast_dns.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../platform/home_transport.dart';
+import 'notify_channel.dart';
 
 class PairEnvelopeV1 {
   PairEnvelopeV1(this.serverId, this.lanUri, this.serverKey, this.ticket);
@@ -118,6 +119,11 @@ class ConnectionController extends ChangeNotifier {
         (grant['credential'] as String).isEmpty) {
       throw StateError('Danh tính máy chủ không khớp');
     }
+    // A new device credential must never reuse the previous device's channel.
+    await storage.write(key: 'notify_channel', value: null);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('notify_rev');
+    await prefs.remove('home_public_origin');
     serverId = envelope.serverId;
     serverKey = envelope.serverKey;
     lanUri = envelope.lanUri;
@@ -163,8 +169,37 @@ class ConnectionController extends ChangeNotifier {
       rethrow;
     }
     await _save();
+    if (!remote) await _enrollNotifications();
     status = remote ? ConnectionStatus.remote : ConnectionStatus.lan;
     notifyListeners();
+  }
+
+  Future<void> _enrollNotifications() async {
+    try {
+      if (await storage.read(key: 'notify_channel') != null) return;
+      final response = await transport
+          .request(endpoint('/v1/notify'), HomeRequest(headers: headers))
+          .timeout(const Duration(seconds: 10));
+      if (response.status != 200) return;
+      final channel = NotifyChannel.fromJson(
+        jsonDecode(utf8.decode(response.body)) as Map<String, dynamic>,
+      );
+      if (channel.key.length != 32 ||
+          !RegExp(r'^t2p-[A-Za-z0-9_-]+$').hasMatch(channel.topic) ||
+          !channel.url.hasAuthority ||
+          !['http', 'https'].contains(channel.url.scheme) ||
+          channel.url.userInfo.isNotEmpty ||
+          channel.url.hasQuery ||
+          channel.url.hasFragment) {
+        return;
+      }
+      await storage.write(
+        key: 'notify_channel',
+        value: jsonEncode(channel.toJson()),
+      );
+    } catch (_) {
+      // An older server or transient failure must not prevent LAN connection.
+    }
   }
 
   Future<void> reconnect() async {
