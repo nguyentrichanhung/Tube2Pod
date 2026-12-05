@@ -8,7 +8,7 @@ use crate::{
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -44,8 +44,12 @@ pub fn router(state: MobileState, kind: RouteKind) -> Router {
         .route("/v1/shows/{id}/episodes", get(list_episodes))
         .route("/v1/episodes/{uuid}", get(get_episode))
         .route("/v1/episodes/{uuid}/publish", post(publish))
-        .route("/v1/episodes/{uuid}/audio", get(audio))
-        .layer(middleware::from_fn_with_state(state.clone(), authenticate));
+        .route("/v1/episodes/{uuid}/audio", get(audio));
+    let secured = match kind {
+        RouteKind::Lan => secured.route("/v1/notify", get(notify)),
+        RouteKind::Relay => secured,
+    }
+    .layer(middleware::from_fn_with_state(state.clone(), authenticate));
     let routes = match kind {
         RouteKind::Lan => secured.route("/v1/pair", post(pair)),
         RouteKind::Relay => secured,
@@ -85,6 +89,23 @@ async fn pair(State(state): State<MobileState>, Json(req): Json<Pair>) -> AppRes
         json!({"device_id":grant.device_id, "credential":grant.credential, "server_id": state.server_id.as_str()}),
     ))
 }
+async fn notify(State(state): State<MobileState>, headers: HeaderMap) -> AppResult<Response> {
+    let credential = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let Some(credential) = credential else {
+        return Ok(StatusCode::UNAUTHORIZED.into_response());
+    };
+    let Some(device_id) = devices::device_for_credential(&state.app.pool, credential).await? else {
+        return Ok(StatusCode::UNAUTHORIZED.into_response());
+    };
+    let channel = crate::services::notify::channel_for(&state.app.cfg.data_dir, &device_id)?;
+    let mut result = serde_json::to_value(channel)?;
+    result["url"] = json!(state.app.cfg.ntfy_url.as_str());
+    Ok(Json(result).into_response())
+}
+
 async fn connection(State(state): State<MobileState>) -> Json<Value> {
     let (origin, previous) = state.app.mobile_public_origin();
     let relay = state
@@ -456,6 +477,76 @@ mod tests {
         show.feed_enabled = false;
         assert!(show_json(&state.app, show).await.unwrap()["public_feed_url"].is_null());
     }
+    #[tokio::test]
+    async fn notify_route_is_lan_only() {
+        let (_dir, state, token) = fixture().await;
+        let response = router(state, RouteKind::Relay)
+            .oneshot(request("GET", "/v1/notify", &token, ""))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn notify_returns_stable_channel_per_device() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let (_dir, mut state, token) = fixture().await;
+        Arc::make_mut(&mut state.app.cfg).ntfy_url = "http://127.0.0.1:1234/".parse().unwrap();
+        let (ticket, _) = devices::issue(&state.app.pool, 2).await.unwrap();
+        let other = devices::redeem(&state.app.pool, &ticket, "tablet", 3)
+            .await
+            .unwrap();
+        async fn get_channel(state: &MobileState, token: &str) -> Value {
+            let response = router(state.clone(), RouteKind::Lan)
+                .oneshot(request("GET", "/v1/notify", token, ""))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+        let first = get_channel(&state, &token).await;
+        assert_eq!(first, get_channel(&state, &token).await);
+        let second = get_channel(&state, &other.credential).await;
+        assert_ne!(first["topic"], second["topic"]);
+        assert_eq!(first["url"], "http://127.0.0.1:1234/");
+        assert!(first["topic"].as_str().unwrap().starts_with("t2p-"));
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(first["key"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            32
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_requires_valid_device() {
+        let (_dir, state, token) = fixture().await;
+        let missing = Request::builder()
+            .uri("/v1/notify")
+            .body(Body::empty())
+            .unwrap();
+        let response = router(state.clone(), RouteKind::Lan)
+            .oneshot(missing)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let id: String = sqlx::query_scalar("SELECT id FROM devices WHERE credential = ?")
+            .bind(&token)
+            .fetch_one(&state.app.pool)
+            .await
+            .unwrap();
+        devices::revoke(&state.app.pool, &id).await.unwrap();
+        let response = router(state, RouteKind::Lan)
+            .oneshot(request("GET", "/v1/notify", &token, ""))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn pair_route_is_lan_only() {
         let (_dir, state, token) = fixture().await;
