@@ -139,6 +139,7 @@ class ConnectionController extends ChangeNotifier {
     await storage.write(key: 'notify_channel', value: null);
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('notify_rev');
+    await prefs.remove('notify_notified_rev');
     await prefs.remove('home_public_origin');
     await prefs.remove('notify_pending');
     serverId = envelope.serverId;

@@ -1,4 +1,5 @@
 import Flutter
+import workmanager_apple
 import UIKit
 import Security
 import AVFoundation
@@ -13,6 +14,10 @@ import Darwin
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    WorkmanagerPlugin.setPluginRegistrantCallback { registry in
+      GeneratedPluginRegistrant.register(with: registry)
+    }
+    WorkmanagerPlugin.registerPeriodicTask(withIdentifier: "com.tube2pod.mobile.addressCheck")
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 

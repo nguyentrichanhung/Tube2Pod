@@ -1,0 +1,56 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mobile/features/connection/background_check.dart';
+import 'package:mobile/features/connection/notify_channel.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  test('background_check_notifies_once_per_rev', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final channel = NotifyChannel(
+      Uri.parse('http://127.0.0.1:${server.port}'),
+      'topic',
+      List.filled(32, 1),
+    );
+    final box = await Chacha20.poly1305Aead().encrypt(
+      utf8.encode(
+        jsonEncode({
+          'v': 1,
+          'rev': 3,
+          'origin': 'https://example.org',
+          'issued_at': 1,
+        }),
+      ),
+      secretKey: SecretKey(channel.key),
+      nonce: List.filled(12, 2),
+      aad: utf8.encode(channel.topic),
+    );
+    final frame = base64Url
+        .encode([...box.nonce, ...box.cipherText, ...box.mac.bytes])
+        .replaceAll('=', '');
+    server.listen((request) {
+      request.response.write(
+        '${jsonEncode({'event': 'message', 'message': frame})}\n',
+      );
+      request.response.close();
+    });
+    var calls = 0;
+    Future<void> notify() async {
+      calls++;
+    }
+
+    await prefs.setInt('notify_rev', 3);
+    expect(await backgroundCheck(channel, prefs, notify), isFalse);
+    expect(calls, 0);
+    await prefs.remove('notify_rev');
+    expect(await backgroundCheck(channel, prefs, notify), isTrue);
+    expect(await backgroundCheck(channel, prefs, notify), isFalse);
+    expect(calls, 1);
+  });
+}
