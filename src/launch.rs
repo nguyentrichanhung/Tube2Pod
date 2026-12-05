@@ -62,7 +62,7 @@ pub fn resolve_data_dir(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<
         None => portable_data_dir(|key| std::env::var(key).ok())
             .context("Không xác định được thư mục dữ liệu")?,
     };
-    Ok(std::path::absolute(data).context("Không xác định được đường dẫn thư mục dữ liệu")?)
+    std::path::absolute(data).context("Không xác định được đường dẫn thư mục dữ liệu")
 }
 
 pub async fn check_tools(cfg: &Config) -> anyhow::Result<()> {

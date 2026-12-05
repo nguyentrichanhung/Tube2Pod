@@ -47,13 +47,17 @@ async fn commit_origin_is_atomic_and_monotonic() {
     assert_eq!(history.len(), 10);
 }
 
-async fn serve(router: Router) -> (Url, tokio::task::JoinHandle<()>) {
+pub(super) async fn serve(router: Router) -> (Url, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
     let task = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
     (url, task)
+}
+
+fn local_client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
 }
 
 #[tokio::test]
@@ -67,7 +71,7 @@ async fn verify_checks_feed_head_and_range() {
         .route("/audio/x", get(|| async { "1234" }));
     let (origin, server) = serve(app).await;
     let result = verify(
-        &reqwest::Client::new(),
+        &local_client(),
         &origin,
         Some(Probe {
             feed_path: "/feed/x.xml".into(),
@@ -94,26 +98,14 @@ async fn verify_retries_until_ready() {
     ))
     .await;
     assert_eq!(
-        verify(
-            &reqwest::Client::new(),
-            &origin,
-            None,
-            Duration::from_secs(10)
-        )
-        .await,
+        verify(&local_client(), &origin, None, Duration::from_secs(10)).await,
         Ok(())
     );
     server.abort();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
     assert_eq!(
-        verify(
-            &reqwest::Client::new(),
-            &origin,
-            None,
-            Duration::from_millis(100)
-        )
-        .await,
+        verify(&local_client(), &origin, None, Duration::from_millis(100)).await,
         Err(VerifyError::Timeout)
     );
 }
@@ -137,16 +129,11 @@ async fn verify_without_published_show_checks_health_only() {
         notify: Default::default(),
         relay: Default::default(),
         sharing: Default::default(),
+        tunnel: Default::default(),
     };
     let (origin, server) = serve(crate::web::public::public_router(state)).await;
     assert_eq!(
-        verify(
-            &reqwest::Client::new(),
-            &origin,
-            None,
-            Duration::from_secs(1)
-        )
-        .await,
+        verify(&local_client(), &origin, None, Duration::from_secs(1)).await,
         Ok(())
     );
     server.abort();
@@ -239,6 +226,7 @@ async fn verify_published_feed_on_public_router() {
         notify: Default::default(),
         relay: Default::default(),
         sharing: Default::default(),
+        tunnel: Default::default(),
     };
     let server = tokio::spawn(async move {
         axum::serve(listener, crate::web::public::public_router(state))
@@ -247,7 +235,7 @@ async fn verify_published_feed_on_public_router() {
     });
     assert_eq!(
         verify(
-            &reqwest::Client::new(),
+            &local_client(),
             &origin,
             Some(selected),
             Duration::from_secs(3)

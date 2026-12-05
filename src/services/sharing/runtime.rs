@@ -227,6 +227,15 @@ impl Runtime {
         Some((meta.public_origin()?, meta.previous_origins.clone()))
     }
 
+    pub(crate) fn retired_and_previous_origins(&self) -> Vec<String> {
+        let meta = self.meta.read().unwrap();
+        let latest = meta.status.address.map(|ip| format!("https://{ip}"));
+        latest
+            .into_iter()
+            .chain(meta.previous_origins.iter().cloned())
+            .collect()
+    }
+
     pub fn previous_origins(&self) -> Vec<String> {
         self.meta.read().unwrap().previous_origins.clone()
     }
@@ -368,8 +377,7 @@ impl Runtime {
                 .start_if_enabled_locked(&state, &mut workers, false)
                 .await
         })
-        .await
-        .map_err(anyhow::Error::from)?
+        .await?
     }
 
     async fn start_if_enabled_locked(
@@ -416,8 +424,7 @@ impl Runtime {
             *workers = runtime.activate(&state, metadata, true, false).await?;
             Ok(())
         })
-        .await
-        .map_err(anyhow::Error::from)?
+        .await?
     }
 
     async fn activate(
@@ -580,8 +587,7 @@ impl Runtime {
             }
             Ok(())
         })
-        .await
-        .map_err(anyhow::Error::from)?
+        .await?
     }
 
     async fn readdress_locked(
@@ -932,8 +938,7 @@ impl Runtime {
         self.transition(|runtime, mut workers| async move {
             runtime.disable_locked(&pool, &mut workers).await
         })
-        .await
-        .map_err(anyhow::Error::from)?
+        .await?
     }
 
     async fn disable_locked(
@@ -984,8 +989,7 @@ impl Runtime {
             .await?;
             Ok(())
         })
-        .await
-        .map_err(anyhow::Error::from)?
+        .await?
     }
 
     /// Stop work for process shutdown without changing the user's preference.
@@ -1401,6 +1405,7 @@ pub(crate) mod tests {
             notify: Default::default(),
             relay: Default::default(),
             sharing: Default::default(),
+            tunnel: Default::default(),
         };
         state.sharing.set_network(network);
         state
@@ -2524,6 +2529,7 @@ pub(crate) mod tests {
         state.sharing.shutdown().await;
         let state = AppState {
             sharing: Default::default(),
+            tunnel: Default::default(),
             ..state
         };
         state.sharing.set_network(fake([FIRST]));
@@ -3441,6 +3447,7 @@ pub(crate) mod tests {
         state.sharing.shutdown().await;
         let state = AppState {
             sharing: Default::default(),
+            tunnel: Default::default(),
             ..state
         };
         state.sharing.set_network(fake([SECOND]));
@@ -3780,6 +3787,7 @@ pub(crate) mod tests {
         assert!(kept.is_file());
         let state = AppState {
             sharing: Default::default(),
+            tunnel: Default::default(),
             ..state
         };
         state.sharing.set_network(fake([FIRST]));

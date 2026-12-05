@@ -29,6 +29,10 @@ impl EventKind {
         }
     }
 }
+#[allow(
+    dead_code,
+    reason = "event history is consumed by the forthcoming sharing UI"
+)]
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Event {
     pub id: i64,
@@ -40,8 +44,8 @@ pub struct Event {
     pub attempts: i64,
     pub last_error: Option<String>,
 }
-pub async fn record(
-    pool: &SqlitePool,
+pub async fn record<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
     kind: EventKind,
     origin: Option<&str>,
     rev: Option<u64>,
@@ -52,18 +56,22 @@ pub async fn record(
         .transpose()
         .map_err(|e| AppError::Internal(e.into()))?;
     Ok(sqlx::query("INSERT INTO publish_events (kind, origin, rev, created_at, delivery) VALUES (?, ?, ?, ?, ?)")
-        .bind(kind.as_str()).bind(origin).bind(rev).bind(now_ts()).bind(delivery).execute(pool).await?.last_insert_rowid())
+        .bind(kind.as_str()).bind(origin).bind(rev).bind(now_ts()).bind(delivery).execute(executor).await?.last_insert_rowid())
 }
-pub async fn set_delivery(
-    pool: &SqlitePool,
+pub async fn set_delivery<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
     id: i64,
     delivery: &str,
     error: Option<&str>,
 ) -> AppResult<()> {
     sqlx::query("UPDATE publish_events SET delivery = ?, attempts = attempts + 1, last_error = ? WHERE id = ?")
-        .bind(delivery).bind(error).bind(id).execute(pool).await?;
+        .bind(delivery).bind(error).bind(id).execute(executor).await?;
     Ok(())
 }
+#[allow(
+    dead_code,
+    reason = "event history is consumed by the forthcoming sharing UI"
+)]
 pub async fn recent(pool: &SqlitePool, limit: i64) -> AppResult<Vec<Event>> {
     Ok(
         sqlx::query_as("SELECT * FROM publish_events ORDER BY id DESC LIMIT ?")

@@ -43,6 +43,10 @@ pub fn tool(dir: &Path, name: &str, scenario: &str) -> PathBuf {
 mod tests {
     use super::*;
     #[test]
+    #[allow(
+        dead_code,
+        reason = "also included inside an integration test function"
+    )]
     fn native_fixture_copies_records_arguments_and_fails() {
         let dir = tempfile::Builder::new()
             .prefix("fixture space ")

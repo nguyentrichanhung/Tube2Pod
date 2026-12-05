@@ -1,5 +1,8 @@
+#[allow(dead_code, reason = "shared by the home and relay binaries")]
 pub mod client;
+#[allow(dead_code, reason = "shared by the home and relay binaries")]
 pub mod ingress;
+#[allow(dead_code, reason = "shared by the home and relay binaries")]
 pub mod registration;
 
 use serde::{Deserialize, Serialize};

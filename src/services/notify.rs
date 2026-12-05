@@ -53,6 +53,10 @@ fn valid_device_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+#[allow(
+    dead_code,
+    reason = "device channel API is used by the mobile integration"
+)]
 fn channel_path(data_dir: &Path, device_id: &str) -> io::Result<PathBuf> {
     if !valid_device_id(device_id) {
         return Err(io::Error::new(
@@ -168,6 +172,10 @@ fn existing_channel(path: &Path) -> io::Result<Option<Channel>> {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "device channel API is used by the mobile integration"
+)]
 fn lock_creation(dir: &Path) -> io::Result<fs::File> {
     // Keep the lock file across calls; unlinking it could split writers across two locks.
     let mut options = no_follow_options();
@@ -180,6 +188,10 @@ fn lock_creation(dir: &Path) -> io::Result<fs::File> {
     Ok(lock)
 }
 
+#[allow(
+    dead_code,
+    reason = "device channel API is used by the mobile integration"
+)]
 pub fn channel_for(data_dir: &Path, device_id: &str) -> io::Result<Channel> {
     let path = channel_path(data_dir, device_id)?;
     let dir = path.parent().expect("channel file is under notify");
@@ -213,6 +225,10 @@ pub fn channel_for(data_dir: &Path, device_id: &str) -> io::Result<Channel> {
     Ok(channel)
 }
 
+#[allow(
+    dead_code,
+    reason = "device channel API is used by the mobile integration"
+)]
 pub fn remove_channel(data_dir: &Path, device_id: &str) -> io::Result<()> {
     let path = channel_path(data_dir, device_id)?;
     let result = check_private_dir(&data_dir.join("notify")).and_then(|()| {
@@ -286,6 +302,10 @@ pub fn seal(channel: &Channel, payload: &Payload) -> String {
     URL_SAFE_NO_PAD.encode(frame)
 }
 
+#[allow(
+    dead_code,
+    reason = "device channel API is used by the mobile integration"
+)]
 pub fn open(channel: &Channel, message: &str) -> Option<Payload> {
     let mut frame = URL_SAFE_NO_PAD.decode(message).ok()?;
     let (nonce, ciphertext) = frame.split_at_mut_checked(NONCE_LEN)?;

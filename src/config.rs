@@ -17,11 +17,8 @@ pub struct Config {
     pub ytdlp_path: String,
     pub ffmpeg_path: String,
     pub ffprobe_path: String,
-    #[allow(dead_code, reason = "wired in Task 5")]
     pub cloudflared_path: PathBuf,
-    #[allow(dead_code, reason = "wired in Task 5")]
     pub ntfy_url: Url,
-    #[allow(dead_code, reason = "wired in Task 5")]
     pub tunnel_health_fail: std::time::Duration,
 }
 
