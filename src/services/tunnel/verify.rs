@@ -118,11 +118,14 @@ async fn check(client: &Client, origin: &Url, probe: Option<&Probe>) -> Result<(
             _ => {}
         }
     };
-    // The feed may still advertise the old origin until this origin is committed.
-    let parsed = Url::parse(&enclosure).map_err(|_| VerifyError::Feed)?;
-    let mut audio = origin.clone();
-    audio.set_path(parsed.path());
-    audio.set_query(parsed.query());
+    // Verify the advertised URL, but never follow an enclosure off the candidate origin.
+    let audio = Url::parse(&enclosure).map_err(|_| VerifyError::Feed)?;
+    if audio.origin() != origin.origin()
+        || !audio.username().is_empty()
+        || audio.password().is_some()
+    {
+        return Err(VerifyError::Feed);
+    }
     let head = client
         .head(audio.clone())
         .send()

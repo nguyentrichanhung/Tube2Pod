@@ -40,11 +40,16 @@ impl AppState {
     }
 
     pub fn effective_public_base_url(&self) -> crate::error::AppResult<Option<url::Url>> {
-        Ok(self.resolve_public_base_url(|| {
-            self.tunnel
-                .public_origin()
+        Ok(self.public_base_url(None))
+    }
+
+    pub(crate) fn public_base_url(&self, verification_host: Option<&str>) -> Option<url::Url> {
+        self.resolve_public_base_url(|| {
+            verification_host
+                .and_then(|host| self.tunnel.verification_origin_for_host(host))
+                .or_else(|| self.tunnel.public_origin())
                 .or_else(|| self.sharing.public_origin())
-        }))
+        })
     }
 
     pub(crate) fn mobile_public_origin(&self) -> (Option<url::Url>, Vec<String>) {

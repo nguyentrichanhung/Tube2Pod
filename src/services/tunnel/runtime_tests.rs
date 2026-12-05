@@ -325,6 +325,48 @@ async fn start_if_enabled_recovers_saved_origin_without_an_immediate_notificatio
 }
 
 #[tokio::test]
+async fn tunnel_only_published_feed_goes_online_on_enable_and_reconnect() {
+    let mut f = Fixture::new(true).await;
+    let path = super::tests::publish_episode(&f.state).await;
+    assert_eq!(
+        super::verify::probe(&f.state.pool)
+            .await
+            .unwrap()
+            .unwrap()
+            .feed_path,
+        path
+    );
+    assert!(f.state.effective_public_base_url().unwrap().is_none());
+    f.pause();
+    f.enable().await;
+    f.wait_for(|| f.state.tunnel.status().state == TunnelState::Online)
+        .await;
+    for (i, origin) in f.launcher.origins.iter().enumerate() {
+        if i != 0 {
+            f.exit();
+            f.event("TUNNEL_RECONNECTING", "none").await;
+            assert!(f.state.effective_public_base_url().unwrap().is_none());
+            advance_past(Duration::from_secs(1)).await;
+            f.wait_for(|| f.state.tunnel.status().state == TunnelState::Online)
+                .await;
+        }
+        assert_eq!(
+            f.state.effective_public_base_url().unwrap().as_ref(),
+            Some(origin)
+        );
+        assert_eq!(
+            settings::get(&f.state.pool, "tunnel_origin").await.unwrap(),
+            Some(origin.origin().ascii_serialization()),
+        );
+        assert_eq!(
+            settings::get(&f.state.pool, "tunnel_rev").await.unwrap(),
+            Some((i + 1).to_string())
+        );
+    }
+    f.state.tunnel.shutdown().await;
+}
+
+#[tokio::test]
 async fn process_exit_restarts_with_backoff_and_new_origin_notifies() {
     let mut f = Fixture::new(true).await;
     f.pause();
@@ -392,12 +434,33 @@ async fn repeated_process_exits_double_backoff_up_to_five_minutes() {
 #[tokio::test]
 async fn verify_failure_marks_unavailable_and_does_not_commit() {
     let mut f = Fixture::new(false).await;
+    let path = super::tests::publish_episode(&f.state).await;
+    let feed = f.launcher.origins[0].join(&path).unwrap();
+    let client = super::tests::local_client();
     f.endpoints.unhealthy.store(true, SeqCst);
     f.pause();
     f.enable().await;
     f.wait_for(|| f.endpoints.health_checks.load(SeqCst) == 1)
         .await;
     assert_eq!(f.state.tunnel.public_origin(), None);
+    assert_eq!(
+        client.get(feed.clone()).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(feed.clone())
+            .header("host", "unrelated.example.test")
+            .header(
+                "x-forwarded-host",
+                &feed[url::Position::BeforeHost..url::Position::AfterPort]
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND,
+    );
     time::advance(Duration::from_secs(119)).await;
     // Yield back to the verifier; do not require an extra HTTP request here.
     // Its previous response may still have been in flight at the clock jump.
@@ -410,6 +473,10 @@ async fn verify_failure_marks_unavailable_and_does_not_commit() {
     assert_eq!(
         settings::get(&f.state.pool, "tunnel_origin").await.unwrap(),
         None
+    );
+    assert_eq!(
+        client.get(feed).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
     );
     assert!(f.revs().is_empty());
     f.state.tunnel.shutdown().await;
