@@ -92,6 +92,16 @@ hay public URL. Khi nâng từ pipeline cũ, lần chạy đầu xóa các tập
 và file của chúng, kể cả audio đã phát hành đang được đọc lại. Các tập khác
 giữ audio, transcript, summary và URL. Thử nâng cấp trên bản sao trước.
 
+## Chia sẻ qua tunnel
+
+Trong **Cài đặt → Chia sẻ ra Internet**, chọn **Qua tunnel — không cần cấu hình router**, xác nhận và bật chia sẻ. Chỉ một chế độ được bật: tunnel, IP trực tiếp hoặc tắt; bật một chế độ sẽ tắt chế độ kia. Tube2Pod tải và giám sát cloudflared, chỉ chuyển tiếp tới public router `http://<BIND_PUBLIC>` (mặc định `127.0.0.1:8401`), không đưa admin, owner hay API mobile qua tunnel.
+
+Ghép điện thoại cùng Wi-Fi/LAN trước: vào **Kết nối → Tạo mã ghép cặp**, quét QR bằng app Tube2Pod (mỗi thiết bị một QR mới). App nhận thông báo địa chỉ mới qua ntfy với nội dung được mã hoá; thông báo không đảm bảo tức thì.
+
+Mỗi lần URL đổi, bạn phải theo dõi lại feed trong Apple Podcasts và mất lịch sử nghe. Cloudflare không cam kết gì với Quick Tunnel; điều khoản CDN gói Free cho phép họ giới hạn việc phục vụ audio. Toàn bộ nội dung đi qua Cloudflare ở dạng không mã hoá vì TLS kết thúc tại edge của Cloudflare.
+
+Cấu hình tuỳ chọn: `NTFY_URL` mặc định `https://ntfy.sh`; `CLOUDFLARED_PATH` mặc định `<DATA_DIR>/tools/cloudflared` (thêm `.exe` trên Windows); `TUNNEL_HEALTH_FAIL_MINUTES` mặc định `5` phút. Thứ tự ưu tiên origin: `PUBLIC_BASE_URL` > tunnel > chia sẻ IP trực tiếp > relay.
+
 ## Chia sẻ Internet
 
 Mở **Cài đặt → Chia sẻ ra Internet**, rồi bấm **Bật chia sẻ**. Tube2Pod sẽ mở cổng 443 trên router và công khai feed, file MP3 và ảnh bìa qua IP nhà bạn. Tube2Pod dùng UPnP mở TCP 443 với lease 1 giờ, tự làm mới, đồng thời xin và gia hạn chứng chỉ HTTPS.
