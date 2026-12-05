@@ -143,6 +143,7 @@ async fn main() -> anyhow::Result<()> {
         notify,
         relay,
         sharing: Default::default(),
+        tunnel: Default::default(),
     };
     let admin_listener = tokio::net::TcpListener::bind(admin_addr)
         .await

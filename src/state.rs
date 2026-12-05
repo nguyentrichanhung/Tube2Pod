@@ -8,11 +8,34 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub cfg: Arc<Config>,
     pub notify: Arc<Notify>,
+    pub tunnel: Arc<crate::services::tunnel::Runtime>,
     pub sharing: Arc<crate::services::sharing::Runtime>,
     pub relay: Arc<crate::relay::client::Runtime>,
 }
 
+#[allow(dead_code, reason = "wired in Task 6")]
+pub enum Source {
+    Tunnel,
+    Direct,
+}
+
 impl AppState {
+    #[allow(dead_code, reason = "wired in Task 6")]
+    pub fn address_change(
+        &self,
+    ) -> Option<(Source, crate::services::sharing::runtime::AddressChange)> {
+        self.tunnel
+            .status()
+            .change
+            .map(|change| (Source::Tunnel, change))
+            .or_else(|| {
+                self.sharing
+                    .status()
+                    .change
+                    .map(|change| (Source::Direct, change))
+            })
+    }
+
     pub fn effective_public_base_url(&self) -> crate::error::AppResult<Option<url::Url>> {
         Ok(self.resolve_public_base_url(|| self.sharing.public_origin()))
     }

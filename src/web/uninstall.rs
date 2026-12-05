@@ -302,6 +302,7 @@ mod tests {
                     notify: Default::default(),
                     relay: Default::default(),
                     sharing: Default::default(),
+                    tunnel: Default::default(),
                 },
                 calls,
                 server,

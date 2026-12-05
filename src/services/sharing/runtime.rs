@@ -1401,6 +1401,7 @@ pub(crate) mod tests {
             notify: Default::default(),
             relay: Default::default(),
             sharing: Default::default(),
+            tunnel: Default::default(),
         };
         state.sharing.set_network(network);
         state
@@ -2524,6 +2525,7 @@ pub(crate) mod tests {
         state.sharing.shutdown().await;
         let state = AppState {
             sharing: Default::default(),
+            tunnel: Default::default(),
             ..state
         };
         state.sharing.set_network(fake([FIRST]));
@@ -3441,6 +3443,7 @@ pub(crate) mod tests {
         state.sharing.shutdown().await;
         let state = AppState {
             sharing: Default::default(),
+            tunnel: Default::default(),
             ..state
         };
         state.sharing.set_network(fake([SECOND]));
@@ -3780,6 +3783,7 @@ pub(crate) mod tests {
         assert!(kept.is_file());
         let state = AppState {
             sharing: Default::default(),
+            tunnel: Default::default(),
             ..state
         };
         state.sharing.set_network(fake([FIRST]));

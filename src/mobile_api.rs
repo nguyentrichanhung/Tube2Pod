@@ -308,6 +308,7 @@ mod tests {
             notify: Arc::new(tokio::sync::Notify::new()),
             relay: Default::default(),
             sharing: Default::default(),
+            tunnel: Default::default(),
         };
         let (ticket, _) = devices::issue(&app.pool, 0).await.unwrap();
         let grant = devices::redeem(&app.pool, &ticket, "phone", 1)

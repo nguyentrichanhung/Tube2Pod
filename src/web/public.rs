@@ -368,6 +368,7 @@ mod tests {
             notify: Arc::new(Notify::new()),
             relay: Default::default(),
             sharing: Default::default(),
+            tunnel: Default::default(),
         };
         install_audio(&state, &episode).await;
         episodes::fixture_finish(

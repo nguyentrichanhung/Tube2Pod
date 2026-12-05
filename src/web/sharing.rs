@@ -728,6 +728,7 @@ mod tests {
         );
         let state = AppState {
             sharing: Default::default(),
+            tunnel: Default::default(),
             ..state
         };
         state.sharing.start_if_enabled(state.clone()).await.unwrap();

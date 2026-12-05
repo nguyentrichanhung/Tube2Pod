@@ -47,7 +47,7 @@ async fn commit_origin_is_atomic_and_monotonic() {
     assert_eq!(history.len(), 10);
 }
 
-async fn serve(router: Router) -> (Url, tokio::task::JoinHandle<()>) {
+pub(super) async fn serve(router: Router) -> (Url, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
     let task = tokio::spawn(async move {
@@ -137,6 +137,7 @@ async fn verify_without_published_show_checks_health_only() {
         notify: Default::default(),
         relay: Default::default(),
         sharing: Default::default(),
+        tunnel: Default::default(),
     };
     let (origin, server) = serve(crate::web::public::public_router(state)).await;
     assert_eq!(
@@ -239,6 +240,7 @@ async fn verify_published_feed_on_public_router() {
         notify: Default::default(),
         relay: Default::default(),
         sharing: Default::default(),
+        tunnel: Default::default(),
     };
     let server = tokio::spawn(async move {
         axum::serve(listener, crate::web::public::public_router(state))

@@ -206,6 +206,7 @@ mod tests {
                 notify: Arc::new(Notify::new()),
                 relay: Default::default(),
                 sharing: Default::default(),
+                tunnel: Default::default(),
             },
             _dir: dir,
         }
