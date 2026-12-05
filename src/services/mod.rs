@@ -1,6 +1,8 @@
 pub mod cover;
 pub mod feed;
 pub mod ffmpeg;
+#[allow(dead_code, reason = "wired in Task 5")]
+pub mod notify;
 pub mod observability;
 #[allow(
     dead_code,
