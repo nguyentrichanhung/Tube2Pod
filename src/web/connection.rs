@@ -159,8 +159,11 @@ pub async fn revoke(
 ) -> AppResult<Json<serde_json::Value>> {
     csrf::verify(&token, &headers, &form._csrf)?;
     let _guard = crate::services::notify::DEVICE_CHANNEL_LOCK.lock().await;
-    crate::services::notify::remove_channel(&state.cfg.data_dir, &id)?;
     devices::revoke(&state.pool, &id).await?;
+    // Sends check the live device row under this lock even if the file remains.
+    if let Err(error) = crate::services::notify::remove_channel(&state.cfg.data_dir, &id) {
+        tracing::warn!(kind = ?error.kind(), "could not remove revoked device's notification channel");
+    }
     Ok(Json(serde_json::json!({"ok":true})))
 }
 
@@ -177,7 +180,7 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
-    async fn failed_channel_deletion_keeps_device_active_for_retry() {
+    async fn failed_channel_deletion_does_not_prevent_credential_revocation() {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path(), "127.0.0.1:0", None).await;
         sqlx::query(
@@ -212,31 +215,28 @@ mod tests {
                 .body(Body::from(format!("_csrf={csrf}")))
                 .unwrap()
         };
-        assert_eq!(
-            router
-                .clone()
-                .oneshot(make_request())
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
-        let revoked: bool = sqlx::query_scalar("SELECT revoked FROM devices WHERE id = 'phone'")
-            .fetch_one(&state.pool)
+        assert!(!state.tunnel.status().enabled);
+        assert!(crate::db::devices::authorized(&state.pool, "credential")
             .await
-            .unwrap();
-        assert!(!revoked, "failed cleanup must leave retry available");
+            .unwrap());
+        let response = router.clone().oneshot(make_request()).await.unwrap();
+        assert!(
+            !crate::db::devices::authorized(&state.pool, "credential")
+                .await
+                .unwrap(),
+            "notification cleanup failure must not leave a revoked credential usable"
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(channel.is_dir());
         std::fs::remove_dir(&channel).unwrap();
         std::fs::rename(&backup, &channel).unwrap();
         assert_eq!(
             router.oneshot(make_request()).await.unwrap().status(),
             StatusCode::OK
         );
-        let revoked: bool = sqlx::query_scalar("SELECT revoked FROM devices WHERE id = 'phone'")
-            .fetch_one(&state.pool)
+        assert!(!crate::db::devices::authorized(&state.pool, "credential")
             .await
-            .unwrap();
-        assert!(revoked);
+            .unwrap());
         assert!(notify::channels(dir.path()).unwrap().is_empty());
     }
 
