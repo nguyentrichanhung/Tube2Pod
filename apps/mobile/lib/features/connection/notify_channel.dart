@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 class NotifyChannel {
   NotifyChannel(this.url, this.topic, this.key);
@@ -163,5 +164,27 @@ Future<NotifyPayload?> latestPayload(
     timer.cancel();
     await subscription?.cancel();
     if (owned) client.close(force: true);
+  }
+}
+
+const backgroundChannelKey = 'notify_channel_background';
+const backgroundChannelOptions = IOSOptions(
+  accessibility: KeychainAccessibility.first_unlock_this_device,
+);
+
+Future<void> syncBackgroundChannel(
+  FlutterSecureStorage storage,
+  String channel,
+) async {
+  if (await storage.read(
+        key: backgroundChannelKey,
+        iOptions: backgroundChannelOptions,
+      ) !=
+      channel) {
+    await storage.write(
+      key: backgroundChannelKey,
+      value: channel,
+      iOptions: backgroundChannelOptions,
+    );
   }
 }

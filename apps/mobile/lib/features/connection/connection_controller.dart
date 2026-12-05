@@ -136,6 +136,11 @@ class ConnectionController extends ChangeNotifier {
       throw StateError('Danh tính máy chủ không khớp');
     }
     // A new device credential must never reuse the previous device's channel.
+    await storage.write(
+      key: backgroundChannelKey,
+      value: null,
+      iOptions: backgroundChannelOptions,
+    );
     await storage.write(key: 'notify_channel', value: null);
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('notify_rev');
@@ -197,7 +202,11 @@ class ConnectionController extends ChangeNotifier {
 
   Future<void> _enrollNotifications() async {
     try {
-      if (await storage.read(key: 'notify_channel') != null) return;
+      final existing = await storage.read(key: 'notify_channel');
+      if (existing != null) {
+        await syncBackgroundChannel(storage, existing);
+        return;
+      }
       final response = await transport
           .request(endpoint('/v1/notify'), HomeRequest(headers: headers))
           .timeout(const Duration(seconds: 10));
@@ -214,10 +223,9 @@ class ConnectionController extends ChangeNotifier {
           channel.url.hasFragment) {
         return;
       }
-      await storage.write(
-        key: 'notify_channel',
-        value: jsonEncode(channel.toJson()),
-      );
+      final encoded = jsonEncode(channel.toJson());
+      await storage.write(key: 'notify_channel', value: encoded);
+      await syncBackgroundChannel(storage, encoded);
     } catch (_) {
       // An older server or transient failure must not prevent LAN connection.
     }

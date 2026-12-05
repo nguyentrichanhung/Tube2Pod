@@ -172,6 +172,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         if (pending == null) {
           final saved = await connection.storage.read(key: 'notify_channel');
           if (saved == null) return null;
+          try {
+            await syncBackgroundChannel(connection.storage, saved);
+          } catch (_) {
+            // Foreground updates must still work if background migration fails.
+          }
           final channel = NotifyChannel.fromJson(
             jsonDecode(saved) as Map<String, dynamic>,
           );

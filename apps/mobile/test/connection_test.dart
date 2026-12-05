@@ -147,7 +147,16 @@ void main() {
         jsonDecode(storage.values['notify_channel']!)['topic'],
         't2p-AAECAwQFBgcICQoLDA0ODw',
       );
+      expect(
+        storage.values['notify_channel_background'],
+        storage.values['notify_channel'],
+      );
+      storage.values.remove('notify_channel_background');
       await controller.reconnect();
+      expect(
+        storage.values['notify_channel_background'],
+        storage.values['notify_channel'],
+      );
       expect(transport.notifyHeaders.length, 1);
     },
   );

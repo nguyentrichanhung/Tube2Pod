@@ -23,8 +23,10 @@ const settings = InitializationSettings(
 void callbackDispatcher() {
   Workmanager().executeTask((task, inputData) async {
     try {
-      final saved = await const FlutterSecureStorage().read(
-        key: 'notify_channel',
+      const storage = FlutterSecureStorage();
+      final saved = await storage.read(
+        key: backgroundChannelKey,
+        iOptions: backgroundChannelOptions,
       );
       if (saved == null) return true;
       final channel = NotifyChannel.fromJson(
@@ -48,6 +50,12 @@ void callbackDispatcher() {
             iOS: DarwinNotificationDetails(),
           ),
         ),
+        isCurrent: () async =>
+            await storage.read(
+              key: backgroundChannelKey,
+              iOptions: backgroundChannelOptions,
+            ) ==
+            saved,
       );
       return true;
     } catch (_) {
