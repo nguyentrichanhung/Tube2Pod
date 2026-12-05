@@ -191,8 +191,18 @@ class ConnectionController extends ChangeNotifier {
       await prefs.reload();
       rethrow;
     }
-    if (publicOrigin != null && prefs.getString('home_public_origin') == null) {
-      await prefs.setString('home_public_origin', publicOrigin!);
+    final rev = data['tunnel_rev'];
+    if (rev is int && rev > (prefs.getInt('notify_rev') ?? 0)) {
+      if (!await prefs.setInt('notify_rev', rev)) {
+        throw StateError('Không lưu được phiên bản');
+      }
+    }
+    if (publicOrigin != null) {
+      if (!await prefs.setString('home_public_origin', publicOrigin!)) {
+        throw StateError('Không lưu được địa chỉ');
+      }
+    } else {
+      await prefs.remove('home_public_origin');
     }
     await _save();
     if (!remote) await _enrollNotifications();
