@@ -171,17 +171,38 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   bool pollingNotifications = false;
+  int notificationResumeVersion = 0;
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(checkNotifications());
+    if (state == AppLifecycleState.resumed) {
+      notificationResumeVersion++;
+      unawaited(checkNotifications(checkHome: true));
+    }
   }
 
-  Future<void> checkNotifications() async {
+  Future<void> checkNotifications({bool checkHome = false}) async {
     if (pollingNotifications) return;
     pollingNotifications = true;
+    final version = notificationResumeVersion;
     var hadPending = false;
     var applied = false;
     try {
+      if (checkHome) {
+        final prefs = await SharedPreferences.getInstance();
+        if (prefs.getBool(notifyEnabledKey) != true || !mounted) return;
+        final previousOrigin = prefs.getString('home_public_origin');
+        // A transport failure leaves the last authenticated opt-in in place.
+        await connection.reconnect();
+        if (connection.status == ConnectionStatus.revoked || !mounted) return;
+        final currentOrigin = connection.publicOrigin;
+        if (currentOrigin != null &&
+            currentOrigin != previousOrigin &&
+            (connection.status == ConnectionStatus.lan ||
+                connection.status == ConnectionStatus.remote)) {
+          // The home response may have fenced the notification for this new URL.
+          unawaited(refresh().catchError((Object error) => message(error)));
+        }
+      }
       final changed = await connection.synchronize(() async {
         final prefs = await SharedPreferences.getInstance();
         if (prefs.getBool(notifyEnabledKey) != true) return null;
@@ -211,7 +232,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           final payload =
               await (widget.pollNotifications?.call(channel, rev) ??
                   latestPayload(channel, rev));
-          if (payload == null || payload.rev <= rev) return null;
+          if (version != notificationResumeVersion ||
+              payload == null ||
+              payload.rev <= rev) {
+            return null;
+          }
           final old =
               prefs.getString('home_public_origin') ??
               (prefs.getStringList('home_feed_origins') ?? []).firstOrNull;
@@ -234,6 +259,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         rewriteTail = done.future;
         try {
           await previous;
+          if (version != notificationResumeVersion) return null;
           final cached =
               jsonDecode(prefs.getString('public_shows') ?? '[]') as List;
           final changedShows = <AddressChangedShow>[];
@@ -351,7 +377,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       // Retry the persisted update on the next foreground transition.
     } finally {
       pollingNotifications = false;
-      if (hadPending && applied) unawaited(checkNotifications());
+      if (mounted && version != notificationResumeVersion) {
+        unawaited(checkNotifications(checkHome: true));
+      } else if (mounted && hadPending && applied) {
+        unawaited(checkNotifications());
+      }
     }
   }
 
