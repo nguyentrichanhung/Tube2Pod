@@ -396,7 +396,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           )
           .toList();
       await withRewriteLock(() async {
-        for (final show in publicShows) {
+        for (final show in [...result, ...publicShows]) {
           final feed = show['public_feed_url'];
           if (feed is String) {
             show['public_feed_url'] = rewriteFeedOrigins(
@@ -407,14 +407,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           }
         }
         await prefs.setString('public_shows', jsonEncode(publicShows));
+        if (mounted) {
+          publicLoadVersion++;
+          setState(() {
+            shows = result;
+            episodes = all;
+          });
+        }
       });
-      if (mounted) {
-        publicLoadVersion++;
-        setState(() {
-          shows = result;
-          episodes = all;
-        });
-      }
     } catch (e) {
       message(e);
       await loadPublic();

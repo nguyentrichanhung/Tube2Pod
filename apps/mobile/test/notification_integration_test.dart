@@ -1,5 +1,7 @@
 // ignore_for_file: deprecated_member_use
 import 'dart:convert';
+import 'dart:async';
+import 'dart:typed_data';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -7,11 +9,46 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/app/app.dart';
 import 'package:mobile/features/connection/connection_controller.dart';
 import 'package:mobile/features/connection/notify_channel.dart';
+import 'package:mobile/platform/home_transport.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 // ignore: depend_on_referenced_packages
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
-import 'connection_test.dart' show MemoryStorage;
+import 'connection_test.dart' show MemoryStorage, FakeTransport;
+
+class StalledShowTransport extends FakeTransport {
+  final started = Completer<void>();
+  final release = Completer<void>();
+  @override
+  Future<HomeResponse> request(
+    HomeEndpoint endpoint,
+    HomeRequest request,
+  ) async {
+    if (endpoint.uri.path == '/v1/shows') {
+      return HomeResponse(
+        200,
+        Uint8List.fromList(
+          utf8.encode(
+            jsonEncode([
+              {
+                'id': 1,
+                'title': 'Show',
+                'feed_enabled': true,
+                'public_feed_url': 'https://old.example/feed.xml',
+              },
+            ]),
+          ),
+        ),
+      );
+    }
+    if (endpoint.uri.path == '/v1/shows/1/episodes') {
+      if (!started.isCompleted) started.complete();
+      await release.future;
+      return HomeResponse(200, Uint8List.fromList(utf8.encode('[]')));
+    }
+    return super.request(endpoint, request);
+  }
+}
 
 class OfflineHttp extends HttpOverrides {
   @override
@@ -46,6 +83,57 @@ class FailRevisionStore extends InMemorySharedPreferencesStore {
 }
 
 void main() {
+  testWidgets('stalled paired refresh cannot restore old show address', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final transport = StalledShowTransport()
+      ..publicOrigin = 'https://old.example';
+    final controller = ConnectionController(
+      transport: transport,
+      storage: MemoryStorage(),
+      discover: () async => [],
+    );
+    await controller.pair(
+      PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
+    );
+    var update = false;
+    await HttpOverrides.runZoned(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Home(
+            mode: ThemeMode.system,
+            onMode: (_) {},
+            connection: controller,
+            pollNotifications: (_, rev) async => update && rev < 1
+                ? NotifyPayload(1, 'https://new.example', 1)
+                : null,
+          ),
+        ),
+      );
+      for (var i = 0; i < 10 && !transport.started.isCompleted; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(transport.started.isCompleted, isTrue);
+      update = true;
+      final dynamic state = tester.state(find.byType(Home));
+      await (state.checkNotifications() as Future<void>);
+      transport.release.complete();
+      await tester.pumpAndSettle();
+      expect(
+        (state.shows as List).single['public_feed_url'],
+        'https://new.example/feed.xml',
+      );
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        (jsonDecode(
+          prefs.getString('public_shows')!,
+        ) as List).single['public_feed_url'],
+        'https://new.example/feed.xml',
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, createHttpClient: (_) => OfflineClient());
+  });
   testWidgets('startup notification rewrites feeds and opens address screen', (
     tester,
   ) async {
