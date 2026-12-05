@@ -19,6 +19,7 @@ use crate::{
 use reqwest::Client;
 use sqlx::SqlitePool;
 use std::{
+    net::SocketAddr,
     path::Path,
     sync::{Arc, RwLock, Weak},
     time::Duration,
@@ -65,6 +66,7 @@ struct Metadata {
 
 #[derive(Default)]
 pub struct Runtime {
+    target: Option<SocketAddr>,
     // One lock orders commands, registry commits and visible state transitions.
     transition: Arc<Mutex<Option<Worker>>>,
     meta: RwLock<Metadata>,
@@ -78,6 +80,13 @@ struct Worker {
 }
 
 impl Runtime {
+    pub fn with_target(target: SocketAddr) -> Self {
+        Self {
+            target: Some(target),
+            ..Self::default()
+        }
+    }
+
     pub async fn start_if_enabled(self: &Arc<Self>, state: AppState) -> AppResult<()> {
         self.start(state, false).await
     }
@@ -122,6 +131,7 @@ impl Runtime {
         let (stop, cancelled) = watch::channel(false);
         let supervisor = Supervisor {
             runtime: Arc::downgrade(self),
+            target: self.target,
             cfg,
             pool,
             client,
@@ -198,6 +208,11 @@ impl Runtime {
         self.meta.read().unwrap().status.origin.clone()
     }
 
+    pub(crate) fn public_origin_with_history(&self) -> Option<(Url, Vec<String>)> {
+        let meta = self.meta.read().unwrap();
+        Some((meta.status.origin.clone()?, meta.history.clone()))
+    }
+
     pub fn previous_origins(&self) -> Vec<String> {
         self.meta.read().unwrap().history.clone()
     }
@@ -224,6 +239,7 @@ impl Runtime {
 }
 
 struct Supervisor {
+    target: Option<SocketAddr>,
     runtime: Weak<Runtime>,
     cfg: Arc<Config>,
     pool: SqlitePool,
@@ -267,7 +283,10 @@ impl Supervisor {
         if let Some(launcher) = &self.launcher {
             return Ok(Some(launcher.clone()));
         }
-        let target: std::net::SocketAddr = self.cfg.bind_public.parse()?;
+        let target: SocketAddr = match self.target {
+            Some(target) => target,
+            None => self.cfg.bind_public.parse()?,
+        };
         anyhow::ensure!(target.ip().is_loopback(), "public bind must be loopback");
         let mut binary = self.cfg.cloudflared_path.clone();
         if !tokio::fs::try_exists(&binary).await? {

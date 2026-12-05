@@ -142,7 +142,6 @@ fn cloudflared_asset_for(os: &str, arch: &str) -> anyhow::Result<Asset> {
     ))
 }
 
-#[allow(dead_code, reason = "wired in Task 5")]
 pub async fn install_cloudflared(dir: &Path) -> anyhow::Result<PathBuf> {
     let item = cloudflared_asset_for(std::env::consts::OS, std::env::consts::ARCH)?;
     let path = dir.join(item.name);

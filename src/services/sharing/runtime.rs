@@ -227,6 +227,16 @@ impl Runtime {
         Some((meta.public_origin()?, meta.previous_origins.clone()))
     }
 
+    pub(crate) fn retired_and_previous_origins(&self) -> Vec<String> {
+        let meta = self.meta.read().unwrap();
+        let latest = meta.status.address.map(|ip| format!("https://{ip}"));
+        distinct_origins(
+            latest
+                .into_iter()
+                .chain(meta.previous_origins.iter().cloned()),
+        )
+    }
+
     pub fn previous_origins(&self) -> Vec<String> {
         self.meta.read().unwrap().previous_origins.clone()
     }

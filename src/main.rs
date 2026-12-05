@@ -128,6 +128,10 @@ async fn main() -> anyhow::Result<()> {
     let relay_endpoint = get("TUBE2POD_RELAY_ENDPOINT")
         .map(|s| url::Url::parse(&s))
         .transpose()?;
+    let public_listener = tokio::net::TcpListener::bind(public_addr)
+        .await
+        .context("bind public listener")?;
+    let public_addr = public_listener.local_addr()?;
     let relay = Arc::new(
         relay::client::Runtime::load(
             relay_endpoint,
@@ -143,14 +147,11 @@ async fn main() -> anyhow::Result<()> {
         notify,
         relay,
         sharing: Default::default(),
-        tunnel: Default::default(),
+        tunnel: Arc::new(services::tunnel::Runtime::with_target(public_addr)),
     };
     let admin_listener = tokio::net::TcpListener::bind(admin_addr)
         .await
         .context("bind admin listener")?;
-    let public_listener = tokio::net::TcpListener::bind(public_addr)
-        .await
-        .context("bind public listener")?;
 
     let owner_listener = tokio::net::TcpListener::bind(owner_addr)
         .await
@@ -158,7 +159,11 @@ async fn main() -> anyhow::Result<()> {
     let owner_addr = owner_listener.local_addr()?;
     let owner_origin = url::Url::parse(&format!("http://localhost:{}", owner_addr.port()))?;
     let http = axum_server::Control::new();
-    tokio::spawn(shutdown_http(http.clone(), state.sharing.clone()));
+    tokio::spawn(shutdown_http(
+        http.clone(),
+        state.sharing.clone(),
+        state.tunnel.clone(),
+    ));
     let handle = || axum_server::Handle::with_control(http.clone());
     println!("Owner: {owner_origin}");
     tracing::info!(%admin_addr, %public_addr, %owner_addr, "tube2pod listening");
@@ -169,6 +174,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Err(error) = state.sharing.start_if_enabled(state.clone()).await {
         tracing::warn!(%error, "Không khởi động được chia sẻ ra Internet.");
+    }
+    if let Err(error) = state.tunnel.start_if_enabled(state.clone()).await {
+        tracing::warn!(%error, "Không khởi động được đường hầm.");
     }
     let admin = axum_server::Server::<SocketAddr>::from_listener(admin_listener)
         .handle(handle())
@@ -199,6 +207,7 @@ async fn main() -> anyhow::Result<()> {
     if result.is_err() {
         http.shutdown();
     }
+    state.tunnel.shutdown().await;
     state.sharing.shutdown().await;
     worker.abort();
     cleanup.abort();
@@ -216,13 +225,18 @@ fn parse_loopback_bind(name: &str, value: &str) -> anyhow::Result<SocketAddr> {
     Ok(addr)
 }
 
-async fn shutdown_http(http: axum_server::Control, sharing: Arc<services::sharing::Runtime>) {
+async fn shutdown_http(
+    http: axum_server::Control,
+    sharing: Arc<services::sharing::Runtime>,
+    tunnel: Arc<services::tunnel::Runtime>,
+) {
     let desktop = env::var_os("TUBE2POD_DESKTOP_SESSION").is_some();
     tokio::select! {
         _ = shutdown_signal() => {},
         _ = desktop_pipe_closed(), if desktop => {},
     }
     sharing.begin_shutdown();
+    tunnel.shutdown().await;
     http.graceful_shutdown(Some(HTTP_DRAIN));
 }
 

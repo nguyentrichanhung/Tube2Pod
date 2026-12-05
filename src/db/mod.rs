@@ -130,5 +130,4 @@ mod tests {
     }
 }
 
-#[allow(dead_code, reason = "wired in Task 5")]
 pub mod publish_events;

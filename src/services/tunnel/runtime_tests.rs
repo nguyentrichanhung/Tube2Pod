@@ -880,3 +880,194 @@ while :; do sleep 1; done
         .to_string()
         .contains("timed out waiting for cloudflared hostname"));
 }
+
+#[tokio::test]
+async fn connection_rewrites_from_ip_to_tunnel() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let f = Fixture::new(false).await;
+    settings::set(
+        &f.state.pool,
+        "sharing_previous_origins",
+        r#"["https://legacy.example","https://old.example"]"#,
+    )
+    .await
+    .unwrap();
+    settings::set(
+        &f.state.pool,
+        "tunnel_previous_origins",
+        r#"["https://old.example","https://1.1.1.1"]"#,
+    )
+    .await
+    .unwrap();
+    f.state.sharing.enable(f.state.clone()).await.unwrap();
+    f.state.sharing.disable(&f.state.pool).await.unwrap();
+    f.enable().await;
+    f.event("PUBLIC_URL_CHANGED", "delivered").await;
+    let (ticket, _) = crate::db::devices::issue(&f.state.pool, 0).await.unwrap();
+    let token = crate::db::devices::redeem(&f.state.pool, &ticket, "phone", 1)
+        .await
+        .unwrap()
+        .credential;
+    let mobile = crate::mobile_api::MobileState {
+        app: f.state.clone(),
+        server_id: Arc::new("server".into()),
+    };
+    let response = crate::mobile_api::router(mobile, crate::mobile_api::RouteKind::Lan)
+        .oneshot(
+            Request::builder()
+                .uri("/v1/connection")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        json["public_origin"],
+        f.launcher.origins[0].origin().ascii_serialization()
+    );
+    assert_eq!(
+        json["previous_public_origins"],
+        serde_json::json!([
+            "https://old.example",
+            "https://1.1.1.1",
+            "https://legacy.example"
+        ])
+    );
+    f.state.tunnel.shutdown().await;
+}
+
+#[tokio::test]
+async fn origin_precedence_override_tunnel_ip_relay() {
+    use crate::relay::registration::{save_home, RelayRegistration};
+    let mut f = Fixture::new(false).await;
+    let path = f.dir.path().join("relay.json");
+    save_home(
+        &path,
+        &RelayRegistration {
+            id: "test".into(),
+            public_origin: "https://relay.example/".into(),
+            admin_uri: "https://admin.example/".into(),
+            credential: "test".into(),
+        },
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(path.with_extension("enabled"), b"1")
+        .await
+        .unwrap();
+    let addr = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    f.state.relay = Arc::new(
+        crate::relay::client::Runtime::load(
+            Some(format!("https://{addr}").parse().unwrap()),
+            path,
+            addr,
+            addr,
+        )
+        .await
+        .unwrap(),
+    );
+    let origin = |s: &AppState| {
+        s.effective_public_base_url()
+            .unwrap()
+            .unwrap()
+            .origin()
+            .ascii_serialization()
+    };
+    assert_eq!(origin(&f.state), "https://relay.example");
+    f.state.sharing.enable(f.state.clone()).await.unwrap();
+    assert_eq!(origin(&f.state), "https://1.1.1.1");
+    f.enable().await;
+    f.event("PUBLIC_URL_CHANGED", "delivered").await;
+    assert_eq!(
+        origin(&f.state),
+        f.launcher.origins[0].origin().ascii_serialization()
+    );
+    Arc::make_mut(&mut f.state.cfg).public_base_url =
+        Some("https://custom.example/".parse().unwrap());
+    assert_eq!(origin(&f.state), "https://custom.example");
+    assert!(f.state.address_change().is_none());
+    f.state.tunnel.shutdown().await;
+    f.state.sharing.shutdown().await;
+    f.state.relay.set_enabled(false).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn production_launcher_uses_bound_public_port() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = sharing::runtime::tests::fixture(dir.path(), "127.0.0.1:0", None).await;
+    let binary = dir.path().join("fake-cloudflared");
+    tokio::fs::write(&binary, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\nexit 1\n")
+        .await
+        .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::make_mut(&mut state.cfg).cloudflared_path = binary;
+    Arc::make_mut(&mut state.cfg).bind_public = "127.0.0.1:0".into();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    state.tunnel = Arc::new(super::Runtime::with_target(bound));
+    state.tunnel.enable(state.clone()).await.unwrap();
+    let args = dir.path().join("tunnel/args");
+    let contents = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(contents) = tokio::fs::read_to_string(&args).await {
+                break contents;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        contents.lines().any(|arg| arg == format!("http://{bound}")),
+        "{contents}"
+    );
+    state.tunnel.shutdown().await;
+}
+
+#[tokio::test]
+async fn notices_follow_winning_origin() {
+    let mut f = Fixture::new(false).await;
+    settings::set(
+        &f.state.pool,
+        "sharing_address_change",
+        r#"{"from":"https://old.example","to":"https://1.1.1.1","at":1}"#,
+    )
+    .await
+    .unwrap();
+    f.state.sharing.enable(f.state.clone()).await.unwrap();
+    assert!(matches!(
+        f.state.address_change(),
+        Some((Source::Direct, _))
+    ));
+    f.enable().await;
+    f.event("PUBLIC_URL_CHANGED", "delivered").await;
+    assert!(
+        f.state.address_change().is_none(),
+        "direct notice must not leak while tunnel wins"
+    );
+    Arc::make_mut(&mut f.state.cfg).public_base_url =
+        Some("https://custom.example".parse().unwrap());
+    assert!(f.state.address_change().is_none());
+    Arc::make_mut(&mut f.state.cfg).public_base_url = None;
+    f.state.tunnel.shutdown().await;
+    assert!(matches!(
+        f.state.address_change(),
+        Some((Source::Direct, _))
+    ));
+    f.state.sharing.shutdown().await;
+}
