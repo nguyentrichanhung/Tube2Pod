@@ -119,19 +119,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    unawaited(checkNotifications());
     connection.addListener(changed);
     loadSubscriptions();
-    connection
-        .reconnect()
-        .then((_) async {
-          await refresh();
-          unawaited(checkNotifications());
-        })
-        .catchError((Object e) {
-          message(e);
-          loadPublic();
-        });
+    connection.reconnect().then((_) => refresh()).catchError((Object e) {
+      message(e);
+      loadPublic();
+    });
+    // Share the connection queue so an authenticated home answer wins over cached frames.
+    unawaited(checkNotifications());
     timer = Timer.periodic(const Duration(seconds: 1), (_) async {
       if (!playing) return;
       try {
@@ -150,6 +145,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   bool backgroundStarted = false;
   void changed() {
     if (!backgroundStarted &&
+        connection.notificationsEnabled &&
         (connection.status == ConnectionStatus.lan ||
             connection.status == ConnectionStatus.remote)) {
       backgroundStarted = true;
@@ -188,6 +184,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     try {
       final changed = await connection.synchronize(() async {
         final prefs = await SharedPreferences.getInstance();
+        if (prefs.getBool(notifyEnabledKey) != true) return null;
         var pending = prefs.getString('notify_pending');
         if (pending != null) {
           final pendingRev =

@@ -63,6 +63,7 @@ class FakeTransport extends HomeTransport {
   String? adminUri;
   String? publicOrigin;
   int? tunnelRev, tunnelNotifyFloor;
+  bool? tunnelNotificationsEnabled;
   List<String> previousOrigins = [];
   bool omitOrigins = false;
   bool lanUnavailable = false;
@@ -118,6 +119,8 @@ class FakeTransport extends HomeTransport {
             'public_origin': publicOrigin,
             'tunnel_rev': tunnelRev,
             'tunnel_notify_floor': tunnelNotifyFloor,
+            if (tunnelNotificationsEnabled != null)
+              'tunnel_notifications_enabled': tunnelNotificationsEnabled,
             if (!omitOrigins) 'previous_public_origins': previousOrigins,
           };
     return HomeResponse(200, Uint8List.fromList(utf8.encode(jsonEncode(body))));
@@ -157,7 +160,7 @@ void main() {
   test(
     'enrolls notification channel on LAN once using device credential',
     () async {
-      final transport = FakeTransport();
+      final transport = FakeTransport()..tunnelNotificationsEnabled = true;
       final storage = MemoryStorage();
       final controller = ConnectionController(
         transport: transport,
@@ -191,7 +194,9 @@ void main() {
     },
   );
   test('overlapping pair cannot install the previous device channel', () async {
-    final transport = FakeTransport()..blockNotify = Completer<void>();
+    final transport = FakeTransport()
+      ..tunnelNotificationsEnabled = true
+      ..blockNotify = Completer<void>();
     final storage = MemoryStorage();
     final controller = ConnectionController(
       transport: transport,
@@ -376,7 +381,6 @@ void main() {
       '/v1/pair',
       '/v1/pair',
       '/v1/connection',
-      '/v1/notify',
     ]);
   });
   test(
@@ -403,7 +407,7 @@ void main() {
         throwsA(isA<PlatformException>()),
       );
       expect(transport.paths.last, 'https://192.168.1.6:1234/v1/connection');
-      expect(transport.paths.where((p) => p.contains('192.168.1.5')).length, 3);
+      expect(transport.paths.where((p) => p.contains('192.168.1.5')).length, 2);
       transport.mismatch = false;
       await controller.reconnect();
       expect(controller.status, ConnectionStatus.lan);

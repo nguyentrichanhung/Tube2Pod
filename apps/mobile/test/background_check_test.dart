@@ -20,7 +20,9 @@ void main() {
     );
     var rev = 3;
     var empty = true;
+    var requests = 0;
     server.listen((request) async {
+      requests++;
       if (!empty) {
         final box = await Chacha20.poly1305Aead().encrypt(
           utf8.encode(
@@ -49,6 +51,9 @@ void main() {
       calls++;
     }
 
+    expect(await backgroundCheck(channel, prefs, notify), isFalse);
+    expect(requests, 0, reason: 'a stored channel is not opt-in');
+    await prefs.setBool('notify_enabled', true);
     expect(await backgroundCheck(channel, prefs, notify), isFalse);
     expect(calls, 0);
     empty = false;

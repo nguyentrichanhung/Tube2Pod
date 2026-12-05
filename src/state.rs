@@ -23,6 +23,7 @@ pub(crate) struct MobilePublicOrigin {
     pub previous: Vec<String>,
     pub tunnel_rev: Option<u64>,
     pub tunnel_notify_floor: Option<u64>,
+    pub tunnel_notifications_enabled: bool,
 }
 
 impl AppState {
@@ -82,6 +83,7 @@ impl AppState {
             origin,
             previous,
             tunnel_rev,
+            tunnel_notifications_enabled: self.cfg.public_base_url.is_none() && publication.enabled,
             tunnel_notify_floor: if tunnel_rev.is_none() {
                 publication.notify_floor
             } else {

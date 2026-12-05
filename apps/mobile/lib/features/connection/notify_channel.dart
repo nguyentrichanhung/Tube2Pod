@@ -167,6 +167,7 @@ Future<NotifyPayload?> latestPayload(
   }
 }
 
+const notifyEnabledKey = 'notify_enabled';
 const backgroundChannelKey = 'notify_channel_background';
 const backgroundChannelOptions = IOSOptions(
   accessibility: KeychainAccessibility.first_unlock_this_device,

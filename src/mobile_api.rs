@@ -1,5 +1,5 @@
 use crate::{
-    db::{devices, episodes, shows},
+    db::{devices, episodes, settings, shows},
     error::{AppError, AppResult},
     models::{Episode, Show},
     services::shows as show_service,
@@ -101,6 +101,14 @@ async fn notify(State(state): State<MobileState>, headers: HeaderMap) -> AppResu
     let Some(device_id) = devices::device_for_credential(&state.app.pool, credential).await? else {
         return Ok(StatusCode::UNAUTHORIZED.into_response());
     };
+    if state.app.cfg.public_base_url.is_some()
+        || settings::get(&state.app.pool, "tunnel_enabled")
+            .await?
+            .as_deref()
+            != Some("1")
+    {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
     let channel = crate::services::notify::channel_for(&state.app.cfg.data_dir, &device_id)?;
     let mut result = serde_json::to_value(channel)?;
     result["url"] = json!(state.app.cfg.ntfy_url.as_str());
@@ -118,6 +126,7 @@ async fn connection(State(state): State<MobileState>) -> AppResult<Json<Value>> 
     Ok(Json(json!({
         "tunnel_rev": publication.tunnel_rev,
         "tunnel_notify_floor": publication.tunnel_notify_floor,
+        "tunnel_notifications_enabled": publication.tunnel_notifications_enabled,
         "server_id": state.server_id.as_str(),
         "previous_public_origins": publication.previous,
         "admin_uri": relay.map(|r| r.admin_uri),
@@ -487,8 +496,24 @@ mod tests {
         assert!(show_json(&state.app, show).await.unwrap()["public_feed_url"].is_null());
     }
     #[tokio::test]
+    async fn notify_requires_tunnel_opt_in() {
+        let (dir, state, token) = fixture().await;
+        let response = router(state.clone(), RouteKind::Lan)
+            .oneshot(request("GET", "/v1/notify", &token, ""))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!dir.path().join("notify").exists());
+        let connection = connection_response(&state, &token).await;
+        assert_eq!(connection["tunnel_notifications_enabled"], false);
+    }
+
+    #[tokio::test]
     async fn notify_route_is_lan_only() {
         let (_dir, state, token) = fixture().await;
+        settings::set(&state.app.pool, "tunnel_enabled", "1")
+            .await
+            .unwrap();
         let response = router(state, RouteKind::Relay)
             .oneshot(request("GET", "/v1/notify", &token, ""))
             .await
@@ -500,6 +525,9 @@ mod tests {
     async fn notify_returns_stable_channel_per_device() {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
         let (_dir, mut state, token) = fixture().await;
+        settings::set(&state.app.pool, "tunnel_enabled", "1")
+            .await
+            .unwrap();
         Arc::make_mut(&mut state.app.cfg).ntfy_url = "http://127.0.0.1:1234/".parse().unwrap();
         let (ticket, _) = devices::issue(&state.app.pool, 2).await.unwrap();
         let other = devices::redeem(&state.app.pool, &ticket, "tablet", 3)
@@ -643,6 +671,9 @@ mod tests {
     async fn notify_overlapping_revoke_cannot_leave_channel_behind() {
         use fs2::FileExt;
         let (dir, state, token) = fixture().await;
+        settings::set(&state.app.pool, "tunnel_enabled", "1")
+            .await
+            .unwrap();
         crate::services::notify::channel_for(dir.path(), "seed").unwrap();
         crate::services::notify::remove_channel(dir.path(), "seed").unwrap();
         let lock = std::fs::OpenOptions::new()
@@ -688,6 +719,9 @@ mod tests {
     #[tokio::test]
     async fn notify_requires_valid_device() {
         let (_dir, state, token) = fixture().await;
+        settings::set(&state.app.pool, "tunnel_enabled", "1")
+            .await
+            .unwrap();
         let missing = Request::builder()
             .uri("/v1/notify")
             .body(Body::empty())

@@ -71,6 +71,7 @@ struct Metadata {
 }
 
 pub(crate) struct Publication {
+    pub enabled: bool,
     pub active: Option<(Url, Vec<String>, u64)>,
     pub notify_floor: Option<u64>,
 }
@@ -274,6 +275,7 @@ impl Runtime {
     pub(crate) fn publication(&self) -> Publication {
         let meta = self.meta.read().unwrap();
         Publication {
+            enabled: meta.status.enabled,
             active: meta
                 .status
                 .origin

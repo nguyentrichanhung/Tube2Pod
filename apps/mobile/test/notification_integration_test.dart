@@ -104,6 +104,7 @@ class FailRevisionStore extends InMemorySharedPreferencesStore {
   FailRevisionStore()
     : super.withData({
         'flutter.notify_rev': 4,
+        'flutter.notify_enabled': true,
         'flutter.home_public_origin': 'https://old.example',
         'flutter.home_feed_origins': ['https://old.example'],
         'flutter.subscribed_feed_urls': ['https://old.example/feed.xml'],
@@ -182,7 +183,9 @@ void main() {
     (tester) async {
       SharedPreferences.setMockInitialValues({});
       const fallback = 'https://relay.example';
-      final transport = DirectShowTransport()..tunnelRev = 1;
+      final transport = DirectShowTransport()
+        ..tunnelRev = 1
+        ..tunnelNotificationsEnabled = true;
       final controller = ConnectionController(
         transport: transport,
         storage: MemoryStorage(),
@@ -195,7 +198,6 @@ void main() {
         ..publicOrigin = fallback
         ..tunnelRev = null
         ..tunnelNotifyFloor = 2;
-      await controller.reconnect();
       var cachedRev = 2;
       await HttpOverrides.runZoned(() async {
         await tester.pumpWidget(
@@ -229,6 +231,7 @@ void main() {
   ) async {
     SharedPreferences.setMockInitialValues({});
     final transport = StalledShowTransport()
+      ..tunnelNotificationsEnabled = true
       ..publicOrigin = 'https://old.example';
     final controller = ConnectionController(
       transport: transport,
@@ -280,6 +283,7 @@ void main() {
   ) async {
     SharedPreferences.setMockInitialValues({
       'notify_rev': 4,
+      notifyEnabledKey: true,
       'home_public_origin': 'https://old.example',
       'home_feed_origins': ['https://old.example'],
       'subscribed_feed_urls': ['https://old.example/feed.xml'],

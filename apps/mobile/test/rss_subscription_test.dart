@@ -177,39 +177,62 @@ void main() {
       }, createHttpClient: (_) => FixtureClient());
     });
   }
-  testWidgets('notification setup runs only after pairing', (tester) async {
-    SharedPreferences.setMockInitialValues({});
-    final transport = FakeTransport();
-    final controller = ConnectionController(
-      transport: transport,
-      storage: MemoryStorage(),
-      discover: () async => [],
-    );
-    var requests = 0;
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Home(
-          mode: ThemeMode.system,
-          onMode: (_) {},
-          connection: controller,
-          setupNotifications: () async {
-            requests++;
-          },
+  testWidgets(
+    'direct pairing never enrolls, polls, or sets up notifications before tunnel opt-in',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final transport = FakeTransport()..publicOrigin = 'https://192.0.2.1';
+      final storage = MemoryStorage();
+      final controller = ConnectionController(
+        transport: transport,
+        storage: storage,
+        discover: () async => [],
+      );
+      var setups = 0;
+      var polls = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Home(
+            mode: ThemeMode.system,
+            onMode: (_) {},
+            connection: controller,
+            setupNotifications: () async {
+              setups++;
+            },
+            pollNotifications: (_, _) async {
+              polls++;
+              return null;
+            },
+          ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(requests, 0);
-    await controller.pair(
-      PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
-    );
-    await tester.pumpAndSettle();
-    expect(requests, 1);
-    await controller.reconnect();
-    await tester.pumpAndSettle();
-    expect(requests, 1);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
+      );
+      await tester.pumpAndSettle();
+      final dynamic state = tester.state(find.byType(Home));
+      await controller.pair(
+        PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
+      );
+      await controller.reconnect();
+      await (state.checkNotifications() as Future<void>);
+      await tester.pumpAndSettle();
+      expect(controller.status, ConnectionStatus.lan);
+      expect([transport.notifyHeaders.length, polls, setups], [0, 0, 0]);
+      expect(storage.values['notify_channel'], isNull);
+      expect(storage.values['notify_channel_background'], isNull);
+
+      transport.tunnelNotificationsEnabled = true;
+      await controller.reconnect();
+      await (state.checkNotifications() as Future<void>);
+      await tester.pumpAndSettle();
+      expect([transport.notifyHeaders.length, polls, setups], [1, 1, 1]);
+      // Disabling at home must stop polling even when secure storage still has a channel.
+      transport.tunnelNotificationsEnabled = false;
+      await controller.reconnect();
+      await (state.checkNotifications() as Future<void>);
+      await tester.pumpAndSettle();
+      expect([transport.notifyHeaders.length, polls, setups], [1, 1, 1]);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
   testWidgets('subscription stores the current canonical home URL', (
     tester,
   ) async {
@@ -244,7 +267,8 @@ void main() {
       });
       final controller = ConnectionController(
         transport: FailingShowsTransport()
-          ..publicOrigin = 'https://old.example',
+          ..publicOrigin = 'https://old.example'
+          ..tunnelNotificationsEnabled = true,
         storage: MemoryStorage(),
         discover: () async => [],
       );
@@ -293,6 +317,7 @@ void main() {
     tester,
   ) async {
     SharedPreferences.setMockInitialValues({
+      notifyEnabledKey: true,
       'home_public_origin': 'https://old.example',
       'home_feed_origins': ['https://old.example'],
       'public_shows': jsonEncode([

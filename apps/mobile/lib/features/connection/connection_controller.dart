@@ -52,6 +52,7 @@ class ConnectionController extends ChangeNotifier {
   final FlutterSecureStorage storage;
   final Future<List<Uri>> Function()? discover;
   ConnectionStatus status = ConnectionStatus.disconnected;
+  bool notificationsEnabled = false;
   String? serverId, serverKey, credential, adminUri, publicOrigin;
   Uri? lanUri, currentUri;
   List<String> previousOrigins = const [];
@@ -135,14 +136,15 @@ class ConnectionController extends ChangeNotifier {
         (grant['credential'] as String).isEmpty) {
       throw StateError('Danh tính máy chủ không khớp');
     }
-    // A new device credential must never reuse the previous device's channel.
+    // A new device credential must never reuse the previous device's opt-in or channel.
+    final prefs = await SharedPreferences.getInstance();
+    await _setNotificationOptIn(prefs, false);
     await storage.write(
       key: backgroundChannelKey,
       value: null,
       iOptions: backgroundChannelOptions,
     );
     await storage.write(key: 'notify_channel', value: null);
-    final prefs = await SharedPreferences.getInstance();
     await prefs.remove('notify_rev');
     await prefs.remove('notify_notified_rev');
     await prefs.remove('home_public_origin');
@@ -178,6 +180,8 @@ class ConnectionController extends ChangeNotifier {
         (data['previous_public_origins'] as List?)?.cast<String>().toList() ??
         const [];
     final prefs = await SharedPreferences.getInstance();
+    final enableNotifications = data['tunnel_notifications_enabled'] == true;
+    if (!enableNotifications) await _setNotificationOptIn(prefs, false);
     try {
       if (!await prefs.setStringList('home_feed_origins', [
         ?publicOrigin,
@@ -206,9 +210,24 @@ class ConnectionController extends ChangeNotifier {
       await prefs.remove('home_public_origin');
     }
     await _save();
-    if (!remote) await _enrollNotifications();
+    if (enableNotifications) {
+      if (!remote) await _enrollNotifications();
+      await _setNotificationOptIn(prefs, true);
+    }
     status = remote ? ConnectionStatus.remote : ConnectionStatus.lan;
     notifyListeners();
+  }
+
+  Future<void> _setNotificationOptIn(
+    SharedPreferences prefs,
+    bool enabled,
+  ) async {
+    if ((prefs.getBool(notifyEnabledKey) ?? false) != enabled &&
+        !await prefs.setBool(notifyEnabledKey, enabled)) {
+      await prefs.reload();
+      throw StateError('Không lưu được cài đặt thông báo');
+    }
+    notificationsEnabled = enabled;
   }
 
   Future<void> _enrollNotifications() async {

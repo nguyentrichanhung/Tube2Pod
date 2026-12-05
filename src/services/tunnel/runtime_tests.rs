@@ -392,6 +392,7 @@ async fn mobile_connection_does_not_advertise_a_revision_before_activation() {
     assert_eq!(activating["public_origin"], "https://relay.example");
     assert!(activating["tunnel_rev"].is_null(), "{activating}");
     assert_eq!(activating["tunnel_notify_floor"], 1);
+    assert_eq!(activating["tunnel_notifications_enabled"], true);
     assert_eq!(f.revs(), [1]);
 
     resume.send(()).unwrap();
@@ -408,6 +409,7 @@ async fn mobile_connection_does_not_advertise_a_revision_before_activation() {
     assert_eq!(offline["public_origin"], "https://relay.example");
     assert!(offline["tunnel_rev"].is_null(), "{offline}");
     assert_eq!(offline["tunnel_notify_floor"], 2);
+    assert_eq!(offline["tunnel_notifications_enabled"], false);
 
     let mut restarted = f.state.clone();
     restarted.tunnel = Arc::new(super::Runtime::default());

@@ -12,6 +12,7 @@ Future<bool> backgroundCheck(
   Future<bool> Function()? isCurrent,
 }) async {
   await prefs.reload();
+  if (prefs.getBool(notifyEnabledKey) != true) return false;
   final fingerprint = await Sha256().hash(
     utf8.encode(jsonEncode(channel.toJson())),
   );
@@ -21,9 +22,12 @@ Future<bool> backgroundCheck(
   final seen = notified > applied ? notified : applied;
   final payload = await latestPayload(channel, seen);
   if (payload == null || payload.rev <= seen) return false;
-  await prefs.reload();
-  if (payload.rev <= (prefs.getInt('notify_rev') ?? 0)) return false;
   if (isCurrent != null && !await isCurrent()) return false;
+  await prefs.reload();
+  if (prefs.getBool(notifyEnabledKey) != true ||
+      payload.rev <= (prefs.getInt('notify_rev') ?? 0)) {
+    return false;
+  }
   await notify();
   if (!await prefs.setInt(key, payload.rev)) {
     throw StateError('Không lưu được phiên bản thông báo');

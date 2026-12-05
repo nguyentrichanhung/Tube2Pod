@@ -33,7 +33,7 @@ Future<String> message(NotifyChannel channel, int rev) async {
 
 void main() {
   test('authenticated stale frame is ignored after home refresh', () async {
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({notifyEnabledKey: true});
     final transport = FakeTransport()
       ..publicOrigin = 'https://new.example'
       ..tunnelRev = 5;
@@ -65,8 +65,10 @@ void main() {
     expect(prefs.getString('home_public_origin'), 'https://new.example');
   });
   test('live fallback suppresses a cached background frame, not the next revision', () async {
-    SharedPreferences.setMockInitialValues({});
-    final transport = FakeTransport()..tunnelRev = 1;
+    SharedPreferences.setMockInitialValues({notifyEnabledKey: true});
+    final transport = FakeTransport()
+      ..tunnelRev = 1
+      ..tunnelNotificationsEnabled = true;
     final controller = ConnectionController(
       transport: transport,
       storage: MemoryStorage(),
@@ -107,7 +109,7 @@ void main() {
     expect(count, 1);
   });
   test('home watermark advanced during poll suppresses stale notification', () async {
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({notifyEnabledKey: true});
     final prefs = await SharedPreferences.getInstance();
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
@@ -137,7 +139,7 @@ void main() {
     expect(notified, isFalse);
   });
   test('re-pair during poll discards old result and preserves new watermark', () async {
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({notifyEnabledKey: true});
     final prefs = await SharedPreferences.getInstance();
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
@@ -190,7 +192,7 @@ void main() {
     expect(count, 1);
   });
   test('old notification completion cannot suppress new enrollment', () async {
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({notifyEnabledKey: true});
     final prefs = await SharedPreferences.getInstance();
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));

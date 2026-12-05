@@ -23,6 +23,9 @@ const settings = InitializationSettings(
 void callbackDispatcher() {
   Workmanager().executeTask((task, inputData) async {
     try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      if (prefs.getBool(notifyEnabledKey) != true) return true;
       const storage = FlutterSecureStorage();
       final saved = await storage.read(
         key: backgroundChannelKey,
@@ -34,7 +37,6 @@ void callbackDispatcher() {
       );
       final notifications = FlutterLocalNotificationsPlugin();
       await notifications.initialize(settings: settings);
-      final prefs = await SharedPreferences.getInstance();
       await backgroundCheck(
         channel,
         prefs,
