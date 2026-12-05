@@ -56,7 +56,7 @@ pub(super) async fn serve(router: Router) -> (Url, tokio::task::JoinHandle<()>) 
     (url, task)
 }
 
-fn local_client() -> reqwest::Client {
+pub(super) fn local_client() -> reqwest::Client {
     reqwest::Client::builder().no_proxy().build().unwrap()
 }
 
@@ -66,7 +66,12 @@ async fn verify_checks_feed_head_and_range() {
         .route("/healthz", get(|| async { "ok" }))
         .route(
             "/feed/x.xml",
-            get(|| async { "<rss><enclosure url=\"http://old.invalid/audio/x\"/></rss>" }),
+            get(|headers: axum::http::HeaderMap| async move {
+                format!(
+                    r#"<rss><enclosure url="http://{}/audio/x"/></rss>"#,
+                    headers[axum::http::header::HOST].to_str().unwrap()
+                )
+            }),
         )
         .route("/audio/x", get(|| async { "1234" }));
     let (origin, server) = serve(app).await;
@@ -139,24 +144,14 @@ async fn verify_without_published_show_checks_health_only() {
     server.abort();
 }
 
-#[tokio::test]
-async fn verify_published_feed_on_public_router() {
+pub(super) async fn publish_episode(state: &crate::state::AppState) -> String {
     use crate::db::{
         episodes::{self, NewEpisode},
         shows::{self, NewShow},
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = crate::config::Config::from_lookup(|key| match key {
-        "DATA_DIR" => Some(dir.path().display().to_string()),
-        "PUBLIC_BASE_URL" => Some("https://old.example.test".into()),
-        _ => None,
-    })
-    .unwrap();
-    let pool = crate::db::test_pool().await;
+    let pool = &state.pool;
     let show = shows::create(
-        &pool,
+        pool,
         NewShow {
             title: "Show".into(),
             description: "Description".into(),
@@ -168,12 +163,12 @@ async fn verify_published_feed_on_public_router() {
     )
     .await
     .unwrap();
-    let show = shows::set_cover(&pool, show.id, "cover.jpg", false, false)
+    let show = shows::set_cover(pool, show.id, "cover.jpg", false, false)
         .await
         .unwrap();
-    let show = shows::set_feed_enabled(&pool, show.id, true).await.unwrap();
+    let show = shows::set_feed_enabled(pool, show.id, true).await.unwrap();
     let episode = episodes::create(
-        &pool,
+        pool,
         NewEpisode {
             show_id: show.id,
             video_id: "v1".into(),
@@ -190,7 +185,8 @@ async fn verify_published_feed_on_public_router() {
     )
     .await
     .unwrap();
-    let path = cfg
+    let path = state
+        .cfg
         .data_dir
         .join("audio")
         .join(format!("{}-1.mp3", episode.uuid));
@@ -198,19 +194,11 @@ async fn verify_published_feed_on_public_router() {
         .await
         .unwrap();
     tokio::fs::write(&path, b"123456").await.unwrap();
-    episodes::set_audio(
-        &pool,
-        &episode.uuid,
-        path.to_str().unwrap(),
-        6,
-        1,
-        "hash",
-        1,
-    )
-    .await
-    .unwrap();
+    episodes::set_audio(pool, &episode.uuid, path.to_str().unwrap(), 6, 1, "hash", 1)
+        .await
+        .unwrap();
     episodes::fixture_finish(
-        &pool,
+        pool,
         &episode.uuid,
         crate::models::stage::PUBLISHED,
         crate::models::status::PUBLISHED,
@@ -218,31 +206,35 @@ async fn verify_published_feed_on_public_router() {
     )
     .await
     .unwrap();
-    let selected = probe(&pool).await.unwrap().unwrap();
-    assert_eq!(selected.feed_path, format!("/feed/{}.xml", show.feed_token));
-    let state = crate::state::AppState {
-        pool,
-        cfg: Arc::new(cfg),
-        notify: Default::default(),
-        relay: Default::default(),
-        sharing: Default::default(),
-        tunnel: Default::default(),
-    };
-    let server = tokio::spawn(async move {
-        axum::serve(listener, crate::web::public::public_router(state))
-            .await
-            .unwrap();
-    });
+    format!("/feed/{}.xml", show.feed_token)
+}
+
+#[tokio::test]
+async fn verify_rejects_an_enclosure_advertised_on_a_different_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("audio.mp3");
+    tokio::fs::write(&file, b"1234").await.unwrap();
+    let media = Router::new().route_service("/audio/x", tower_http::services::ServeFile::new(file));
+    let (old, old_server) = serve(media.clone()).await;
+    let advertised = old.join("/audio/x").unwrap();
+    let (candidate, server) = serve(media.route("/healthz", get(|| async { "ok" })).route(
+        "/feed/x.xml",
+        get(move || async move { format!(r#"<rss><enclosure url="{advertised}"/></rss>"#) }),
+    ))
+    .await;
     assert_eq!(
         verify(
             &local_client(),
-            &origin,
-            Some(selected),
-            Duration::from_secs(3)
+            &candidate,
+            Some(Probe {
+                feed_path: "/feed/x.xml".into()
+            }),
+            Duration::from_secs(1)
         )
         .await,
-        Ok(())
+        Err(VerifyError::Feed)
     );
+    old_server.abort();
     server.abort();
 }
 

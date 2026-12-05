@@ -29,7 +29,7 @@ use tokio::{
     task::JoinHandle,
     time::{self, Instant},
 };
-use url::Url;
+use url::{Position, Url};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,6 +61,9 @@ pub enum TunnelState {
 #[derive(Default)]
 struct Metadata {
     status: TunnelStatus,
+    verification_origin: Option<Url>,
+    // Keep the cache policy restricted until the child has stopped.
+    restrict_cache: bool,
     history: Vec<String>,
 }
 
@@ -102,7 +105,7 @@ impl Runtime {
             if !*existing.stop.borrow() && !existing.join.is_finished() {
                 return Ok(());
             }
-            Self::stop_worker(&mut worker).await;
+            self.stop_worker(&mut worker).await;
         }
         let AppState { pool, cfg, .. } = state;
         if !enable && cfg.public_base_url.is_some() {
@@ -130,7 +133,9 @@ impl Runtime {
                 since: now_ts(),
                 ..Default::default()
             },
+            restrict_cache: true,
             history,
+            ..Default::default()
         };
         let (stop, cancelled) = watch::channel(false);
         let supervisor = Supervisor {
@@ -164,8 +169,7 @@ impl Runtime {
         worker: &mut Option<Worker>,
     ) -> AppResult<()> {
         settings::set_many(pool, &[("tunnel_enabled", "0")]).await?;
-        self.mark_off();
-        Self::stop_worker(worker).await;
+        self.stop_worker(worker).await;
         Ok(())
     }
 
@@ -185,19 +189,18 @@ impl Runtime {
 
     pub async fn shutdown(&self) {
         let mut worker = self.transition.lock().await;
-        self.mark_off();
-        Self::stop_worker(&mut worker).await;
+        self.stop_worker(&mut worker).await;
     }
 
-    fn mark_off(&self) {
-        let mut meta = self.meta.write().unwrap();
-        meta.status = TunnelStatus {
-            since: now_ts(),
-            ..Default::default()
-        };
-    }
-
-    async fn stop_worker(worker: &mut Option<Worker>) {
+    async fn stop_worker(&self, worker: &mut Option<Worker>) {
+        {
+            let mut meta = self.meta.write().unwrap();
+            meta.verification_origin = None;
+            meta.status = TunnelStatus {
+                since: now_ts(),
+                ..Default::default()
+            };
+        }
         if let Some(worker) = worker.as_mut() {
             worker.stop.send_replace(true);
             if let Err(error) = (&mut worker.join).await {
@@ -205,10 +208,24 @@ impl Runtime {
             }
         }
         *worker = None;
+        self.meta.write().unwrap().restrict_cache = false;
     }
 
     pub fn status(&self) -> TunnelStatus {
         self.meta.read().unwrap().status.clone()
+    }
+
+    pub(crate) fn restrict_cache(&self) -> bool {
+        self.meta.read().unwrap().restrict_cache
+    }
+
+    pub(crate) fn verification_origin_for_host(&self, host: &str) -> Option<Url> {
+        // Host only selects the launcher-discovered URL; it never supplies an origin.
+        let meta = self.meta.read().unwrap();
+        let origin = meta.verification_origin.as_ref()?;
+        origin[Position::BeforeHost..Position::AfterPort]
+            .eq_ignore_ascii_case(host)
+            .then(|| origin.clone())
     }
 
     pub fn public_origin(&self) -> Option<Url> {
@@ -273,7 +290,12 @@ impl Supervisor {
         }
     }
 
-    async fn phase(&self, state: TunnelState, error: Option<&str>) -> bool {
+    async fn phase(
+        &self,
+        state: TunnelState,
+        error: Option<&str>,
+        candidate: Option<&Url>,
+    ) -> bool {
         let Some((runtime, _guard)) = self.lock().await else {
             return false;
         };
@@ -281,6 +303,7 @@ impl Supervisor {
         meta.status.state = state;
         meta.status.since = now_ts();
         meta.status.origin = None;
+        meta.verification_origin = candidate.cloned();
         if let Some(error) = error {
             meta.status.last_error = Some(error.to_owned());
         }
@@ -299,7 +322,7 @@ impl Supervisor {
         anyhow::ensure!(target.ip().is_loopback(), "public bind must be loopback");
         let mut binary = self.cfg.cloudflared_path.clone();
         if !tokio::fs::try_exists(&binary).await? {
-            if !self.phase(TunnelState::Installing, None).await {
+            if !self.phase(TunnelState::Installing, None, None).await {
                 return Ok(None);
             }
             // A missing override does not authorize writes outside the managed tools directory.
@@ -321,7 +344,7 @@ impl Supervisor {
         let Some(launcher) = launcher else {
             return Ok(None);
         };
-        if !self.phase(TunnelState::Starting, None).await {
+        if !self.phase(TunnelState::Starting, None, None).await {
             return Ok(None);
         }
         // The launcher owns graceful cleanup once its child has spawned.
@@ -370,7 +393,7 @@ impl Supervisor {
                         )
                     }
                 };
-                if self.phase(state, Some(error)).await {
+                if self.phase(state, Some(error), None).await {
                     self.log(event, process.as_ref().map(|p| p.origin()), None)
                         .await;
                     retry = Some(state);
@@ -386,6 +409,7 @@ impl Supervisor {
                     TunnelState::Reconnecting {
                         retry_at: now_ts() + backoff,
                     },
+                    None,
                     None,
                 )
                 .await;
@@ -405,7 +429,10 @@ impl Supervisor {
         delivery: &mut Option<DeliverySchedule>,
     ) -> Option<Failure> {
         let origin = process.origin().clone();
-        if !self.phase(TunnelState::Verifying, None).await {
+        if !self
+            .phase(TunnelState::Verifying, None, Some(&origin))
+            .await
+        {
             return None;
         }
         let check = async {
@@ -502,6 +529,7 @@ impl Supervisor {
             meta.status.change = change;
             meta.history = history;
         }
+        meta.verification_origin = None;
         meta.status.origin = Some(origin.clone());
         meta.status.state = TunnelState::Online;
         meta.status.since = now_ts();
