@@ -204,67 +204,64 @@ async fn install_assets(
         .context("create tools directory")?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
-        .read_timeout(Duration::from_secs(60))
-        .build()?;
-    let temporary = dir.join(format!(".download-{}", uuid::Uuid::new_v4()));
+        .read_timeout(Duration::from_secs(60));
+    #[cfg(test)]
+    let client = client.no_proxy();
+    let client = client.build()?;
+    // Keep partial downloads and binaries under a drop-cleaned directory on
+    // the destination filesystem so the final verified rename stays local.
+    let staging = tempfile::Builder::new()
+        .prefix(".install-")
+        .tempdir_in(dir)?;
+    let temporary = staging.path().join("download");
+    let binary = staging
+        .path()
+        .join(format!("tool{}", std::env::consts::EXE_SUFFIX));
     let mut cached: Option<(&str, &str)> = None;
-    let result = async {
-        for item in assets {
-            let destination = dir.join(item.name);
-            if version(&destination, item.name).await.is_ok() {
-                continue;
-            }
-            progress(item.name);
-            let binary = dir.join(format!(
-                ".tool-{}{}",
-                uuid::Uuid::new_v4(),
-                if cfg!(windows) { ".exe" } else { "" }
-            ));
-            let result = async {
-                if cached != Some((&item.url, &item.sha256)) {
-                    let mut response = download(&client, &item.url)
-                        .await
-                        .context("download tool")?;
-                    let mut file = tokio::fs::File::create(&temporary)
-                        .await
-                        .context("create download file")?;
-                    let mut hash = Sha256::new();
-                    while let Some(chunk) =
-                        response.chunk().await.context("download interrupted")?
-                    {
-                        hash.update(&chunk);
-                        file.write_all(&chunk).await.context("write download")?;
-                    }
-                    file.flush().await.context("finish download")?;
-                    drop(file);
-                    if format!("{:x}", hash.finalize()) != item.sha256 {
-                        bail!("{} integrity check failed", item.name);
-                    }
-                    cached = Some((&item.url, &item.sha256));
-                }
-                extract(&temporary, &binary, item)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))?;
-                }
-                version(&binary, item.name)
-                    .await
-                    .with_context(|| format!("check {}", item.name))?;
-                tokio::fs::rename(&binary, &destination)
-                    .await
-                    .with_context(|| format!("install {}", item.name))?;
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-            let _ = tokio::fs::remove_file(&binary).await;
-            result.with_context(|| format!("prepare {}", item.name))?;
+    for item in assets {
+        let destination = dir.join(item.name);
+        if version(&destination, item.name).await.is_ok() {
+            continue;
         }
-        Ok(())
+        progress(item.name);
+        async {
+            if cached != Some((&item.url, &item.sha256)) {
+                let mut response = download(&client, &item.url)
+                    .await
+                    .context("download tool")?;
+                let mut file = tokio::fs::File::create(&temporary)
+                    .await
+                    .context("create download file")?;
+                let mut hash = Sha256::new();
+                while let Some(chunk) = response.chunk().await.context("download interrupted")? {
+                    hash.update(&chunk);
+                    file.write_all(&chunk).await.context("write download")?;
+                }
+                file.flush().await.context("finish download")?;
+                drop(file);
+                if format!("{:x}", hash.finalize()) != item.sha256 {
+                    bail!("{} integrity check failed", item.name);
+                }
+                cached = Some((&item.url, &item.sha256));
+            }
+            extract(&temporary, &binary, item)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))?;
+            }
+            version(&binary, item.name)
+                .await
+                .with_context(|| format!("check {}", item.name))?;
+            tokio::fs::rename(&binary, &destination)
+                .await
+                .with_context(|| format!("install {}", item.name))?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await
+        .with_context(|| format!("prepare {}", item.name))?;
     }
-    .await;
-    let _ = tokio::fs::remove_file(&temporary).await;
-    result
+    Ok(())
 }
 
 /// GETs `url`, retrying rate limits and transient server errors (mirrors answer 429 under load).
@@ -565,6 +562,55 @@ mod tests {
         install_assets(dir.path(), &retry, |_| {}).await.unwrap();
         server.abort();
         install_assets(dir.path(), &retry, |_| {}).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_download_removes_staging() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/stalled", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let tools = dir.path().to_owned();
+        let download = tokio::spawn(async move {
+            let asset = Asset {
+                name: "cloudflared",
+                url,
+                sha256: String::new(),
+                format: Format::Raw,
+            };
+            install_assets(&tools, &[asset], |_| {}).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                // The installer is mid-body once its staged file exists.
+                let has_file = std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+                    let path = entry.unwrap().path();
+                    path.is_file()
+                        || path
+                            .read_dir()
+                            .is_ok_and(|mut entries| entries.next().is_some())
+                });
+                if has_file {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        download.abort();
+        assert!(download.await.unwrap_err().is_cancelled());
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        server.abort();
     }
 
     #[tokio::test]

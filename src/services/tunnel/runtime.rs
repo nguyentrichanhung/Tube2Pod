@@ -1,4 +1,5 @@
 use super::{
+    delivery::DeliverySchedule,
     launcher::{stop_requested, Cloudflared, ExitedBeforeDiscovery, Launcher, Running},
     registry::{commit_origin, Commit},
     verify::{probe, verify},
@@ -7,14 +8,11 @@ use crate::{
     config::Config,
     db::{
         now_ts,
-        publish_events::{self, record, EventKind},
+        publish_events::{record, EventKind},
         settings,
     },
     error::AppResult,
-    services::{
-        notify::{self, Delivery, Payload},
-        sharing::runtime::AddressChange,
-    },
+    services::{notify, sharing::runtime::AddressChange},
     setup::tools::install_cloudflared,
     state::AppState,
 };
@@ -33,8 +31,6 @@ use tokio::{
 use url::Url;
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
-const REPUBLISH_INTERVAL: Duration = Duration::from_secs(6 * 3600);
-const DELIVERY_RETRIES: [u64; 4] = [60, 300, 900, 3600];
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default)]
@@ -412,12 +408,29 @@ impl Supervisor {
         let delivery = delivery
             .as_mut()
             .expect("verified origin has a delivery schedule");
-        tokio::select! {
-            biased;
-            _ = self.cancelled() => None,
-            result = process.exited() => Some(disconnected(result, started.elapsed() >= HEALTH_INTERVAL)),
-            stable = self.health(&origin, started) => Some(Failure::Disconnected { stable, error: "Địa chỉ công khai không phản hồi." }),
-            _ = self.deliver(delivery) => unreachable!("delivery loop does not return"),
+        let mut exited = std::pin::pin!(process.exited());
+        let mut health = std::pin::pin!(self.health(&origin, started));
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = self.cancelled() => return None,
+                result = &mut exited => return Some(disconnected(result, started.elapsed() >= HEALTH_INTERVAL)),
+                stable = &mut health => return Some(Failure::Disconnected { stable, error: "Địa chỉ công khai không phản hồi." }),
+                result = async {
+                    delivery.ready().await;
+                    if delivery.awaiting_record() {
+                        None
+                    } else {
+                        Some(notify::publish(&self.publisher, &self.cfg.ntfy_url, &self.cfg.data_dir, &delivery.payload).await)
+                    }
+                } => result,
+            };
+            if let Some(result) = result {
+                delivery.received(result);
+            }
+            // Do not drop the result transaction on an exit or shutdown signal.
+            // On an error retain the completed POST and retry its write, not its send.
+            delivery.acknowledge(&self.pool).await;
         }
     }
 
@@ -449,11 +462,9 @@ impl Supervisor {
             }
         };
         let persisted = if delivery.as_ref().is_none_or(|sent| sent.payload.rev != rev) {
-            let event = sqlx::query_as::<_, DeliveryEvent>("SELECT id, created_at, delivery, attempts FROM publish_events WHERE kind = 'PUBLIC_URL_CHANGED' AND origin = ? AND rev = ? ORDER BY id DESC LIMIT 1")
-                .bind(&origin_text).bind(rev as i64).fetch_optional(&self.pool).await?;
             let change = load_change(&self.pool).await?;
             let history = load_history(&self.pool).await?;
-            *delivery = Some(DeliverySchedule::new(origin_text, rev, event));
+            *delivery = Some(DeliverySchedule::load(&self.pool, origin_text, rev).await?);
             Some((change, history))
         } else {
             None
@@ -472,16 +483,22 @@ impl Supervisor {
 
     async fn health(&self, origin: &Url, started: Instant) -> bool {
         let health = origin.join("/healthz").expect("HTTP tunnel origin");
-        let mut last_success = started;
+        let mut failed_since = None;
+        let mut checked_healthy = false;
         let mut tick = time::interval_at(started + HEALTH_INTERVAL, HEALTH_INTERVAL);
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
             let response = self.client.get(health.clone()).send().await;
             if response.is_ok_and(|r| r.status() == reqwest::StatusCode::OK) {
-                last_success = Instant::now();
-            } else if last_success.elapsed() >= self.cfg.tunnel_health_fail {
-                return last_success != started;
+                failed_since = None;
+                checked_healthy = true;
+            } else if health_threshold_reached(
+                &mut failed_since,
+                Instant::now(),
+                self.cfg.tunnel_health_fail,
+            ) {
+                return checked_healthy;
             }
         }
     }
@@ -491,58 +508,18 @@ impl Supervisor {
             tracing::warn!(%error, ?event, "could not record tunnel event");
         }
     }
+}
 
-    async fn deliver(&self, schedule: &mut DeliverySchedule) {
-        loop {
-            let next = schedule
-                .retry
-                .unwrap_or(schedule.refresh)
-                .min(schedule.refresh);
-            if next > Instant::now() {
-                time::sleep_until(next).await;
-            }
-            let now = Instant::now();
-            if schedule.refresh <= now {
-                schedule.refresh = now + REPUBLISH_INTERVAL;
-                schedule.failures = 0;
-            }
-            let result = notify::publish(
-                &self.publisher,
-                &self.cfg.ntfy_url,
-                &self.cfg.data_dir,
-                &schedule.payload,
-            )
-            .await;
-            let (delivery, error) = match &result {
-                Delivery::Delivered => ("delivered", None),
-                Delivery::NoDevices => ("none", None),
-                Delivery::Failed(error) => ("failed", Some(error.as_str())),
-            };
-            schedule.retry = error.and_then(|_| {
-                let delay = DELIVERY_RETRIES.get(schedule.failures)?;
-                schedule.failures += 1;
-                Some(Instant::now() + Duration::from_secs(*delay))
-            });
-            if let Some(id) = schedule.event {
-                if let Err(error) =
-                    publish_events::set_delivery(&self.pool, id, delivery, error).await
-                {
-                    tracing::warn!(%error, "could not record tunnel notification delivery");
-                }
-            }
-            if error.is_some() {
-                if let Err(error) = record(
-                    &self.pool,
-                    EventKind::NotificationDeliveryFailed,
-                    Some(&schedule.payload.origin),
-                    Some(schedule.payload.rev),
-                    "none",
-                )
-                .await
-                {
-                    tracing::warn!(%error, "could not record tunnel notification failure");
-                }
-            }
+pub(super) fn health_threshold_reached(
+    first_failure: &mut Option<Instant>,
+    now: Instant,
+    threshold: Duration,
+) -> bool {
+    match first_failure {
+        Some(first) => now - *first >= threshold,
+        None => {
+            *first_failure = Some(now);
+            false
         }
     }
 }
@@ -559,52 +536,6 @@ fn disconnected(result: anyhow::Result<()>, stable: bool) -> Failure {
     Failure::Disconnected {
         stable,
         error: "Tiến trình tunnel đã dừng.",
-    }
-}
-
-#[derive(sqlx::FromRow)]
-struct DeliveryEvent {
-    id: i64,
-    created_at: i64,
-    delivery: String,
-    attempts: i64,
-}
-
-struct DeliverySchedule {
-    payload: Payload,
-    event: Option<i64>,
-    refresh: Instant,
-    retry: Option<Instant>,
-    failures: usize,
-}
-
-impl DeliverySchedule {
-    fn new(origin: String, rev: u64, event: Option<DeliveryEvent>) -> Self {
-        let now = Instant::now();
-        let (retry, failures) = match event.as_ref() {
-            Some(event) if event.delivery == "pending" => (Some(now), 0),
-            Some(event) if event.delivery == "failed" => {
-                let failures = usize::try_from(event.attempts).unwrap_or(0);
-                let retry = failures
-                    .checked_sub(1)
-                    .and_then(|i| DELIVERY_RETRIES.get(i))
-                    .map(|seconds| now + Duration::from_secs(*seconds));
-                (retry, failures)
-            }
-            _ => (None, 0),
-        };
-        Self {
-            payload: Payload {
-                v: 1,
-                rev,
-                origin,
-                issued_at: event.as_ref().map_or_else(now_ts, |event| event.created_at),
-            },
-            event: event.map(|event| event.id),
-            refresh: now + REPUBLISH_INTERVAL,
-            retry,
-            failures,
-        }
     }
 }
 

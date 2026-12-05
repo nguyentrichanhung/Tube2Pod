@@ -1,3 +1,4 @@
+mod delivery;
 pub mod launcher;
 pub mod registry;
 pub mod runtime;

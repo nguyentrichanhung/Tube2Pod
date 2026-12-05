@@ -54,14 +54,14 @@ pub async fn record<'e>(
     Ok(sqlx::query("INSERT INTO publish_events (kind, origin, rev, created_at, delivery) VALUES (?, ?, ?, ?, ?)")
         .bind(kind.as_str()).bind(origin).bind(rev).bind(now_ts()).bind(delivery).execute(executor).await?.last_insert_rowid())
 }
-pub async fn set_delivery(
-    pool: &SqlitePool,
+pub async fn set_delivery<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
     id: i64,
     delivery: &str,
     error: Option<&str>,
 ) -> AppResult<()> {
     sqlx::query("UPDATE publish_events SET delivery = ?, attempts = attempts + 1, last_error = ? WHERE id = ?")
-        .bind(delivery).bind(error).bind(id).execute(pool).await?;
+        .bind(delivery).bind(error).bind(id).execute(executor).await?;
     Ok(())
 }
 pub async fn recent(pool: &SqlitePool, limit: i64) -> AppResult<Vec<Event>> {

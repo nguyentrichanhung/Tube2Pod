@@ -422,18 +422,63 @@ async fn health_failures_restart_after_threshold() {
     f.enable().await;
     f.event("PUBLIC_URL_CHANGED", "delivered").await;
     f.endpoints.unhealthy.store(true, SeqCst);
-    advance_past(Duration::from_secs(60)).await;
-    f.wait_for(|| f.endpoints.health_checks.load(SeqCst) == 2)
-        .await;
-    assert!(f.state.tunnel.public_origin().is_some());
-    assert_eq!(f.launcher.starts.load(SeqCst), 1);
-    advance_past(Duration::from_secs(60)).await;
+    for checks in 2..=3 {
+        advance_past(Duration::from_secs(60)).await;
+        f.wait_for(|| f.endpoints.health_checks.load(SeqCst) == checks)
+            .await;
+        assert_eq!(f.state.tunnel.status().state, TunnelState::Online);
+    }
+    // A full threshold after the first response is guaranteed by now:
+    // the second request cannot begin before the first response is processed.
+    advance_past(Duration::from_secs(121)).await;
     f.event("TUNNEL_RECONNECTING", "none").await;
     f.endpoints.unhealthy.store(false, SeqCst);
     advance_past(Duration::from_secs(1)).await;
     f.event("TUNNEL_RECOVERED", "none").await;
     assert_eq!(f.launcher.starts.load(SeqCst), 2);
     f.state.tunnel.shutdown().await;
+}
+
+#[test]
+fn health_failure_streak_reaches_threshold_at_exact_boundary() {
+    use super::runtime::health_threshold_reached;
+    let mut first = None;
+    let at = time::Instant::now();
+    let threshold = Duration::from_secs(60);
+    assert!(!health_threshold_reached(&mut first, at, threshold));
+    assert!(!health_threshold_reached(
+        &mut first,
+        at + Duration::from_millis(59_999),
+        threshold
+    ));
+    assert!(health_threshold_reached(
+        &mut first,
+        at + threshold,
+        threshold
+    ));
+}
+
+#[tokio::test]
+async fn transient_health_failure_resets_the_one_minute_streak() {
+    let mut f = Fixture::new(false).await;
+    Arc::make_mut(&mut f.state.cfg).tunnel_health_fail = Duration::from_secs(60);
+    f.pause();
+    f.enable().await;
+    f.event("PUBLIC_URL_CHANGED", "delivered").await;
+    for (checks, unhealthy) in [(2, true), (3, false), (4, true), (5, false)] {
+        f.endpoints.unhealthy.store(unhealthy, SeqCst);
+        advance_past(Duration::from_secs(61)).await;
+        f.wait_for(|| f.endpoints.health_checks.load(SeqCst) == checks)
+            .await;
+        assert_eq!(f.state.tunnel.status().state, TunnelState::Online);
+    }
+    assert_eq!(f.launcher.starts.load(SeqCst), 1);
+    f.state.tunnel.shutdown().await;
+    assert!(!publish_events::recent(&f.state.pool, 20)
+        .await
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "TUNNEL_DISCONNECTED"));
 }
 
 #[tokio::test]
@@ -689,4 +734,149 @@ async fn spawn_rejects_a_symlinked_home_outside_the_data_root() {
     std::os::unix::fs::symlink(outside.path(), &launcher.home).unwrap();
     assert!(launcher.start().await.is_err());
     assert!(!outside.path().join("escaped").exists());
+}
+
+async fn move_saved_deadline(f: &Fixture, key: &str, remaining_secs: i64) {
+    let json = settings::get(&f.state.pool, "tunnel_delivery_schedule")
+        .await
+        .unwrap()
+        .expect("persisted notification schedule");
+    let mut schedule: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(schedule[key].is_i64(), "missing saved {key}");
+    let refresh = schedule["refresh_at"].as_i64().unwrap();
+    if key == "retry_at" {
+        // The first retry is one minute after this periodic send, not after
+        // the final retry slot implied by the lifetime attempt count.
+        assert_eq!(
+            schedule[key].as_i64().unwrap() - (refresh - 21_600_000),
+            60_000
+        );
+    } else {
+        assert_eq!(
+            refresh,
+            f.event("PUBLIC_URL_CHANGED", "delivered").await.created_at * 1000 + 21_600_000
+        );
+    }
+    // Model elapsed wall time during downtime, separately from paused Tokio time.
+    schedule[key] = (chrono::Utc::now().timestamp_millis() + remaining_secs * 1000).into();
+    settings::set(
+        &f.state.pool,
+        "tunnel_delivery_schedule",
+        &schedule.to_string(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn supervisor_restart_keeps_remaining_refresh_delay() {
+    let mut f = Fixture::new(false).await;
+    f.pause();
+    f.enable().await;
+    f.event("PUBLIC_URL_CHANGED", "delivered").await;
+    f.state.tunnel.shutdown().await;
+    move_saved_deadline(&f, "refresh_at", 120).await;
+    f.state
+        .tunnel
+        .start_if_enabled(f.state.clone())
+        .await
+        .unwrap();
+    f.wait_for(|| f.state.tunnel.status().state == TunnelState::Online)
+        .await;
+    time::advance(Duration::from_secs(119)).await;
+    assert_eq!(f.revs(), [1]);
+    advance_past(Duration::from_secs(1)).await;
+    f.wait_for(|| f.revs() == [1, 1]).await;
+    f.state.tunnel.shutdown().await;
+}
+
+#[tokio::test]
+async fn supervisor_restart_uses_retry_cycle_not_lifetime_attempts() {
+    let mut f = Fixture::new(false).await;
+    f.pause();
+    f.enable().await;
+    let event = f.event("PUBLIC_URL_CHANGED", "delivered").await;
+    // Model older successful periodic sends without waiting through them.
+    sqlx::query("UPDATE publish_events SET attempts = 8 WHERE id = ?")
+        .bind(event.id)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    f.endpoints.fail_delivery.store(true, SeqCst);
+    advance_past(Duration::from_secs(6 * 3600)).await;
+    f.event("NOTIFICATION_DELIVERY_FAILED", "none").await;
+    assert_eq!(f.event("PUBLIC_URL_CHANGED", "failed").await.attempts, 9);
+    f.state.tunnel.shutdown().await;
+    move_saved_deadline(&f, "retry_at", 20).await;
+    f.endpoints.fail_delivery.store(false, SeqCst);
+    f.state
+        .tunnel
+        .start_if_enabled(f.state.clone())
+        .await
+        .unwrap();
+    f.wait_for(|| f.state.tunnel.status().state == TunnelState::Online)
+        .await;
+    time::advance(Duration::from_secs(19)).await;
+    assert_eq!(f.revs(), [1, 1]);
+    advance_past(Duration::from_secs(1)).await;
+    assert_eq!(
+        f.event("PUBLIC_URL_CHANGED", "delivered").await.attempts,
+        10
+    );
+    assert_eq!(f.revs(), [1, 1, 1]);
+    f.state.tunnel.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconnect_records_failed_acknowledgement_without_reposting() {
+    let mut f = Fixture::new(false).await;
+    sqlx::query("CREATE TRIGGER reject_delivery BEFORE UPDATE OF delivery ON publish_events BEGIN SELECT RAISE(ABORT, 'fixture'); END").execute(&f.state.pool).await.unwrap();
+    f.enable().await;
+    f.wait_for(|| f.revs() == [1]).await;
+    f.assert_no_more_posts(&[1]).await;
+    assert_eq!(f.event("PUBLIC_URL_CHANGED", "pending").await.attempts, 0);
+    f.pause();
+    f.exit();
+    f.event("TUNNEL_RECONNECTING", "none").await;
+    sqlx::query("DROP TRIGGER reject_delivery")
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    advance_past(Duration::from_secs(1)).await;
+    assert_eq!(f.event("PUBLIC_URL_CHANGED", "delivered").await.attempts, 1);
+    assert_eq!(f.revs(), [1]);
+    f.state.tunnel.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn discovery_times_out_and_forces_kill_after_term_grace() {
+    let mut f = Fixture::new(false).await;
+    let launcher = script_launcher(
+        f.dir.path(),
+        r#"
+trap 'touch term' TERM
+touch ready
+while :; do sleep 1; done
+"#,
+    );
+    let home = launcher.home.clone();
+    f.pause();
+    let launch = tokio::spawn(async move { launcher.start().await });
+    f.wait_for(|| home.join("ready").exists()).await;
+    time::advance(Duration::from_secs(59)).await;
+    assert!(!home.join("term").exists());
+    assert!(!launch.is_finished());
+    advance_past(Duration::from_secs(1)).await;
+    f.wait_for(|| home.join("term").exists()).await;
+    time::advance(Duration::from_millis(4999)).await;
+    assert!(!launch.is_finished());
+    advance_past(Duration::from_millis(1)).await;
+    f.wait_for(|| launch.is_finished()).await;
+    let Err(error) = launch.await.unwrap() else {
+        panic!("hostname discovery should time out")
+    };
+    assert!(error
+        .to_string()
+        .contains("timed out waiting for cloudflared hostname"));
 }

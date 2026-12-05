@@ -254,3 +254,57 @@ impl Drop for Process {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::get, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Arc,
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_retries_empty_hostname_at_half_second() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let endpoint = polls.clone();
+        let (url, server) = super::super::tests::serve(Router::new().route(
+            "/quicktunnel",
+            get(move || {
+                let endpoint = endpoint.clone();
+                async move {
+                    if endpoint.fetch_add(1, SeqCst) == 0 {
+                        r#"{"hostname":""}"#
+                    } else {
+                        r#"{"hostname":"fixture.trycloudflare.com"}"#
+                    }
+                }
+            }),
+        ))
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let worker = tokio::spawn(async move {
+            let metrics = url.socket_addrs(|| None).unwrap()[0];
+            discover(&client, metrics).await
+        });
+        // Yield with a real deadline so the paused clock only moves explicitly.
+        let wall_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while polls.load(SeqCst) == 0 {
+            assert!(std::time::Instant::now() < wall_deadline);
+            tokio::task::yield_now().await;
+        }
+        time::advance(Duration::from_millis(499)).await;
+        assert_eq!(polls.load(SeqCst), 1);
+        time::advance(Duration::from_millis(2)).await;
+        while !worker.is_finished() {
+            assert!(std::time::Instant::now() < wall_deadline);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            worker.await.unwrap().unwrap().as_str(),
+            "https://fixture.trycloudflare.com/"
+        );
+        assert_eq!(polls.load(SeqCst), 2);
+        server.abort();
+    }
+}
