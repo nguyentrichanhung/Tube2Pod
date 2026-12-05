@@ -72,7 +72,9 @@ class Home extends StatefulWidget {
     required this.onMode,
     this.connection,
     this.pollNotifications,
+    this.setupNotifications,
   });
+  final Future<void> Function()? setupNotifications;
   final ConnectionController? connection;
   final Future<NotifyPayload?> Function(NotifyChannel, int)? pollNotifications;
   final ThemeMode mode;
@@ -90,6 +92,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   List<Map<String, dynamic>> subscriptions = [];
   List<Map<String, dynamic>> subscriptionEpisodes = [];
   int subscriptionVersion = 0;
+  int publicLoadVersion = 0;
   int pendingRewriteCount = 0;
   Future<void> rewriteTail = Future.value();
   List<Map<String, dynamic>> get visibleSubscriptions => subscriptions
@@ -150,7 +153,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             connection.status == ConnectionStatus.remote)) {
       backgroundStarted = true;
       unawaited(
-        setupBackgroundChecks().catchError((Object _) {
+        (widget.setupNotifications ?? setupBackgroundChecks)().catchError((
+          Object _,
+        ) {
           backgroundStarted = false;
         }),
       );
@@ -296,6 +301,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           }
           connection.previousOrigins = [?old, ...connection.previousOrigins];
           connection.publicOrigin = origin;
+          publicLoadVersion++;
           if (mounted) {
             setState(() {
               for (final show in shows) {
@@ -403,6 +409,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         await prefs.setString('public_shows', jsonEncode(publicShows));
       });
       if (mounted) {
+        publicLoadVersion++;
         setState(() {
           shows = result;
           episodes = all;
@@ -466,6 +473,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   Future<void> loadPublic() async {
+    final version = ++publicLoadVersion;
     final prefs = await SharedPreferences.getInstance();
     final cached = jsonDecode(prefs.getString('public_shows') ?? '[]') as List;
     final all = <Map<String, dynamic>>[];
@@ -474,7 +482,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         all.addAll(await readFeed(show['public_feed_url'] as String, show));
       } catch (_) {}
     }
-    if (mounted) {
+    if (mounted && version == publicLoadVersion) {
       setState(() {
         shows = cached;
         episodes = all;
@@ -956,7 +964,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                           ).urls.single;
                           final urls =
                               prefs.getStringList('subscribed_feed_urls') ?? [];
-                          urls.remove(effectiveUrl);
+                          final origins =
+                              prefs.getStringList('home_feed_origins') ?? [];
+                          final origin = prefs.getString('home_public_origin');
+                          urls.removeWhere(
+                            (url) =>
+                                rewriteFeedOrigins(
+                                  [url],
+                                  origins,
+                                  origin,
+                                ).urls.single ==
+                                effectiveUrl,
+                          );
                           if (!await prefs.setStringList(
                             'subscribed_feed_urls',
                             urls,
@@ -969,10 +988,24 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         if (mounted) {
                           setState(() {
                             subscriptions.removeWhere(
-                              (s) => s['id'] == effectiveUrl,
+                              (s) =>
+                                  rewriteFeedOrigins(
+                                    [s['id'] as String],
+                                    prefs.getStringList('home_feed_origins') ??
+                                        [],
+                                    prefs.getString('home_public_origin'),
+                                  ).urls.single ==
+                                  effectiveUrl,
                             );
                             subscriptionEpisodes.removeWhere(
-                              (e) => e['show_id'] == effectiveUrl,
+                              (e) =>
+                                  rewriteFeedOrigins(
+                                    [e['show_id'] as String],
+                                    prefs.getStringList('home_feed_origins') ??
+                                        [],
+                                    prefs.getString('home_public_origin'),
+                                  ).urls.single ==
+                                  effectiveUrl,
                             );
                           });
                         }

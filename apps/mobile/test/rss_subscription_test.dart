@@ -157,6 +157,39 @@ void main() {
       }, createHttpClient: (_) => FixtureClient());
     });
   }
+  testWidgets('notification setup runs only after pairing', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final transport = FakeTransport();
+    final controller = ConnectionController(
+      transport: transport,
+      storage: MemoryStorage(),
+      discover: () async => [],
+    );
+    var requests = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Home(
+          mode: ThemeMode.system,
+          onMode: (_) {},
+          connection: controller,
+          setupNotifications: () async {
+            requests++;
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(requests, 0);
+    await controller.pair(
+      PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
+    );
+    await tester.pumpAndSettle();
+    expect(requests, 1);
+    await controller.reconnect();
+    await tester.pumpAndSettle();
+    expect(requests, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
   testWidgets('subscription stores the current canonical home URL', (
     tester,
   ) async {
@@ -204,6 +237,10 @@ void main() {
       discover: () async => [],
     );
     var update = false;
+    slowFeed = Completer<void>();
+    addTearDown(() {
+      slowFeed = null;
+    });
     final urls = <String>[];
     await HttpOverrides.runZoned(() async {
       await tester.pumpWidget(
@@ -225,6 +262,16 @@ void main() {
       await (state.checkNotifications() as Future<void>);
       await tester.pumpAndSettle();
       expect(urls, contains('https://new.example/feed.xml'));
+      expect(
+        (state.shows as List).single['public_feed_url'],
+        'https://new.example/feed.xml',
+      );
+      slowFeed!.complete();
+      await tester.pumpAndSettle();
+      expect(
+        (state.shows as List).single['public_feed_url'],
+        'https://new.example/feed.xml',
+      );
       await tester.pumpWidget(const SizedBox.shrink());
     }, createHttpClient: (_) => CountingClient(urls));
   });
@@ -260,12 +307,8 @@ void main() {
         await controller.reconnect();
         final dynamic state = tester.state(find.byType(Home));
         final prefs = await SharedPreferences.getInstance();
-        await (state.rewriteSubscriptions(prefs) as Future<void>);
-        await tester.pumpAndSettle();
         expect(prefs.getString('home_public_origin'), 'https://new.example');
-        expect(prefs.getStringList('subscribed_feed_urls'), [
-          'https://new.example/feed.xml',
-        ]);
+        expect(prefs.getStringList('subscribed_feed_urls'), [oldUrl]);
         await (state.showEpisodes((state.subscriptions as List).single)
             as Future<void>);
         await tester.pumpAndSettle();
