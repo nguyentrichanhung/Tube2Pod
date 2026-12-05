@@ -97,6 +97,7 @@ async fn notify(State(state): State<MobileState>, headers: HeaderMap) -> AppResu
     let Some(credential) = credential else {
         return Ok(StatusCode::UNAUTHORIZED.into_response());
     };
+    let _guard = crate::services::notify::DEVICE_CHANNEL_LOCK.lock().await;
     let Some(device_id) = devices::device_for_credential(&state.app.pool, credential).await? else {
         return Ok(StatusCode::UNAUTHORIZED.into_response());
     };
@@ -520,6 +521,142 @@ mod tests {
                 .len(),
             32
         );
+    }
+
+    async fn revoke_device(state: &MobileState, id: &str) -> Response {
+        let app = Router::new()
+            .route("/revoke/{id}", post(crate::web::connection::revoke))
+            .layer(axum::Extension(crate::web::csrf::CsrfToken(
+                "token".into(),
+                None,
+            )))
+            .with_state(state.app.clone());
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/revoke/{id}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("_csrf=token"))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn notify_revocation_removes_channel_before_next_delivery() {
+        use crate::services::notify::{self, Delivery, Payload};
+        let (dir, state, token) = fixture().await;
+        let (ticket, _) = devices::issue(&state.app.pool, 2).await.unwrap();
+        let active = devices::redeem(&state.app.pool, &ticket, "tablet", 3)
+            .await
+            .unwrap();
+        async fn provision(state: &MobileState, token: &str) -> Value {
+            let response = router(state.clone(), RouteKind::Lan)
+                .oneshot(request("GET", "/v1/notify", token, ""))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+        let revoked = provision(&state, &token).await;
+        let active_channel = provision(&state, &active.credential).await;
+        let id: String = sqlx::query_scalar("SELECT id FROM devices WHERE credential = ?")
+            .bind(&token)
+            .fetch_one(&state.app.pool)
+            .await
+            .unwrap();
+        let path = dir.path().join("notify").join(format!("{id}.json"));
+        assert!(path.exists());
+        assert_eq!(revoke_device(&state, &id).await.status(), StatusCode::OK);
+        assert!(!path.exists());
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/{topic}",
+            post(move |Path(topic): Path<String>| {
+                let tx = tx.clone();
+                async move {
+                    tx.send(topic).unwrap();
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = notify::publisher_client(reqwest::Client::builder().no_proxy()).unwrap();
+        let result = notify::publish(
+            &client,
+            &url,
+            dir.path(),
+            &Payload {
+                v: 1,
+                rev: 1,
+                origin: "https://example.test".into(),
+                issued_at: 0,
+            },
+        )
+        .await;
+        assert_eq!(result, Delivery::Delivered);
+        let topic = rx.try_recv().unwrap();
+        assert_eq!(topic, active_channel["topic"].as_str().unwrap());
+        assert_ne!(topic, revoked["topic"].as_str().unwrap());
+        assert!(rx.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn notify_overlapping_revoke_cannot_leave_channel_behind() {
+        use fs2::FileExt;
+        let (dir, state, token) = fixture().await;
+        crate::services::notify::channel_for(dir.path(), "seed").unwrap();
+        crate::services::notify::remove_channel(dir.path(), "seed").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("notify/.create.lock"))
+            .unwrap();
+        lock.lock_exclusive().unwrap();
+        let id: String = sqlx::query_scalar("SELECT id FROM devices WHERE credential = ?")
+            .bind(&token)
+            .fetch_one(&state.app.pool)
+            .await
+            .unwrap();
+        let task_state = state.clone();
+        let task_token = token.clone();
+        let provisioning = tokio::spawn(async move {
+            router(task_state, RouteKind::Lan)
+                .oneshot(request("GET", "/v1/notify", &task_token, ""))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!provisioning.is_finished());
+        let task_state = state.clone();
+        let task_id = id.clone();
+        let revocation = tokio::spawn(async move { revoke_device(&task_state, &task_id).await });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        FileExt::unlock(&lock).unwrap();
+        assert_eq!(provisioning.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(revocation.await.unwrap().status(), StatusCode::OK);
+        assert!(!dir
+            .path()
+            .join("notify")
+            .join(format!("{id}.json"))
+            .exists());
+        let after = router(state, RouteKind::Lan)
+            .oneshot(request("GET", "/v1/notify", &token, ""))
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

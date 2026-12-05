@@ -158,6 +158,8 @@ pub async fn revoke(
     Form(form): Form<CsrfForm>,
 ) -> AppResult<Json<serde_json::Value>> {
     csrf::verify(&token, &headers, &form._csrf)?;
+    let _guard = crate::services::notify::DEVICE_CHANNEL_LOCK.lock().await;
+    crate::services::notify::remove_channel(&state.cfg.data_dir, &id)?;
     devices::revoke(&state.pool, &id).await?;
     Ok(Json(serde_json::json!({"ok":true})))
 }

@@ -24,6 +24,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
 };
 
+// Serialize credential checks and channel creation with device revocation.
+pub(crate) static DEVICE_CHANNEL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     pub topic: String,
