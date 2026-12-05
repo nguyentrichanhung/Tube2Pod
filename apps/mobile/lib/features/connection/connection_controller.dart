@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -10,7 +9,6 @@ import 'package:multicast_dns/multicast_dns.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../platform/home_transport.dart';
-import 'notify_channel.dart';
 
 class PairEnvelopeV1 {
   PairEnvelopeV1(this.serverId, this.lanUri, this.serverKey, this.ticket);
@@ -52,7 +50,6 @@ class ConnectionController extends ChangeNotifier {
   final FlutterSecureStorage storage;
   final Future<List<Uri>> Function()? discover;
   ConnectionStatus status = ConnectionStatus.disconnected;
-  bool notificationsEnabled = false;
   String? serverId, serverKey, credential, adminUri, publicOrigin;
   Uri? lanUri, currentUri;
   List<String> previousOrigins = const [];
@@ -90,22 +87,7 @@ class ConnectionController extends ChangeNotifier {
     return jsonDecode(utf8.decode(result.body));
   }
 
-  Future<void> _operationTail = Future.value();
-  Future<T> synchronize<T>(Future<T> Function() action) async {
-    final previous = _operationTail;
-    final done = Completer<void>();
-    _operationTail = done.future;
-    try {
-      await previous;
-      return await action();
-    } finally {
-      done.complete();
-    }
-  }
-
-  Future<void> pair(PairEnvelopeV1 envelope) =>
-      synchronize(() => _pair(envelope));
-  Future<void> _pair(PairEnvelopeV1 envelope) async {
+  Future<void> pair(PairEnvelopeV1 envelope) async {
     final response = await transport.request(
       HomeEndpoint(
         uri: envelope.lanUri.resolve('/v1/pair'),
@@ -136,27 +118,13 @@ class ConnectionController extends ChangeNotifier {
         (grant['credential'] as String).isEmpty) {
       throw StateError('Danh tính máy chủ không khớp');
     }
-    // A new device credential must never reuse the previous device's opt-in or channel.
-    final prefs = await SharedPreferences.getInstance();
-    await _setNotificationOptIn(prefs, false);
-    await storage.write(
-      key: backgroundChannelKey,
-      value: null,
-      iOptions: backgroundChannelOptions,
-    );
-    await storage.write(key: 'notify_channel', value: null);
-    await prefs.remove('notify_rev');
-    await prefs.remove('notify_notified_rev');
-    await prefs.remove('home_public_origin');
-    await prefs.remove('notify_pending');
-    final sameHome = serverId == envelope.serverId;
     serverId = envelope.serverId;
     serverKey = envelope.serverKey;
     lanUri = envelope.lanUri;
     currentUri = lanUri;
     credential = grant['credential'] as String;
     await _save();
-    await _check(retainRepairOrigins: sameHome);
+    await _check();
   }
 
   Future<void> _save() => storage.write(
@@ -170,10 +138,7 @@ class ConnectionController extends ChangeNotifier {
     }),
   );
 
-  Future<void> _check({
-    bool remote = false,
-    bool retainRepairOrigins = true,
-  }) async {
+  Future<void> _check({bool remote = false}) async {
     final data = await request('/v1/connection') as Map<String, dynamic>;
     if (data['server_id'] != serverId) {
       throw const FormatException('Danh tính máy chủ không khớp');
@@ -184,20 +149,11 @@ class ConnectionController extends ChangeNotifier {
         (data['previous_public_origins'] as List?)?.cast<String>().toList() ??
         const [];
     final prefs = await SharedPreferences.getInstance();
-    final enableNotifications = data['tunnel_notifications_enabled'] == true;
-    if (!enableNotifications) await _setNotificationOptIn(prefs, false);
     try {
-      // During a tunnel outage the fallback may have no history of its own.
-      // Keep known origins for repair, not as the current effective address.
-      final origins = {
+      if (!await prefs.setStringList('home_feed_origins', [
         ?publicOrigin,
         ...previousOrigins,
-        if (retainRepairOrigins &&
-            data['tunnel_rev'] == null &&
-            (enableNotifications || data['tunnel_notify_floor'] is int))
-          ...?prefs.getStringList('home_feed_origins'),
-      };
-      if (!await prefs.setStringList('home_feed_origins', origins.toList())) {
+      ])) {
         throw StateError('Không lưu được địa chỉ máy nhà');
       }
     } catch (_) {
@@ -206,74 +162,12 @@ class ConnectionController extends ChangeNotifier {
       await prefs.reload();
       rethrow;
     }
-    // A fallback can retire announcements without claiming their origin.
-    final rev = data['tunnel_rev'] ?? data['tunnel_notify_floor'];
-    if (rev is int && rev > (prefs.getInt('notify_rev') ?? 0)) {
-      if (!await prefs.setInt('notify_rev', rev)) {
-        throw StateError('Không lưu được phiên bản');
-      }
-    }
-    if (publicOrigin != null) {
-      if (!await prefs.setString('home_public_origin', publicOrigin!)) {
-        throw StateError('Không lưu được địa chỉ');
-      }
-    } else {
-      await prefs.remove('home_public_origin');
-    }
     await _save();
-    if (enableNotifications) {
-      if (!remote) await _enrollNotifications();
-      await _setNotificationOptIn(prefs, true);
-    }
     status = remote ? ConnectionStatus.remote : ConnectionStatus.lan;
     notifyListeners();
   }
 
-  Future<void> _setNotificationOptIn(
-    SharedPreferences prefs,
-    bool enabled,
-  ) async {
-    if ((prefs.getBool(notifyEnabledKey) ?? false) != enabled &&
-        !await prefs.setBool(notifyEnabledKey, enabled)) {
-      await prefs.reload();
-      throw StateError('Không lưu được cài đặt thông báo');
-    }
-    notificationsEnabled = enabled;
-  }
-
-  Future<void> _enrollNotifications() async {
-    try {
-      final existing = await storage.read(key: 'notify_channel');
-      if (existing != null) {
-        await syncBackgroundChannel(storage, existing);
-        return;
-      }
-      final response = await transport
-          .request(endpoint('/v1/notify'), HomeRequest(headers: headers))
-          .timeout(const Duration(seconds: 10));
-      if (response.status != 200) return;
-      final channel = NotifyChannel.fromJson(
-        jsonDecode(utf8.decode(response.body)) as Map<String, dynamic>,
-      );
-      if (channel.key.length != 32 ||
-          !RegExp(r'^t2p-[A-Za-z0-9_-]{21}[AQgw]$').hasMatch(channel.topic) ||
-          !channel.url.hasAuthority ||
-          !['http', 'https'].contains(channel.url.scheme) ||
-          channel.url.userInfo.isNotEmpty ||
-          channel.url.hasQuery ||
-          channel.url.hasFragment) {
-        return;
-      }
-      final encoded = jsonEncode(channel.toJson());
-      await storage.write(key: 'notify_channel', value: encoded);
-      await syncBackgroundChannel(storage, encoded);
-    } catch (_) {
-      // An older server or transient failure must not prevent LAN connection.
-    }
-  }
-
-  Future<void> reconnect() => synchronize(_reconnect);
-  Future<void> _reconnect() async {
+  Future<void> reconnect() async {
     if (credential == null) {
       final saved = await storage.read(key: 'home');
       if (saved == null) return;
