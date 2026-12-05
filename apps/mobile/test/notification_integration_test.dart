@@ -16,6 +16,41 @@ import 'package:shared_preferences_platform_interface/shared_preferences_platfor
 
 import 'connection_test.dart' show MemoryStorage, FakeTransport;
 
+class DirectShowTransport extends FakeTransport {
+  @override
+  Future<HomeResponse> request(
+    HomeEndpoint endpoint,
+    HomeRequest request,
+  ) async {
+    final show = {
+      'id': 1,
+      'title': 'Direct show',
+      'feed_enabled': true,
+      'public_feed_url': '$publicOrigin/feed.xml',
+      'ready_count': 0,
+    };
+    final body = switch (endpoint.uri.path) {
+      '/v1/shows' => [show],
+      '/v1/shows/1' => show,
+      '/v1/shows/1/episodes' => [],
+      _ => null,
+    };
+    if (body == null) return super.request(endpoint, request);
+    return HomeResponse(200, Uint8List.fromList(utf8.encode(jsonEncode(body))));
+  }
+}
+
+class RecordingFeedClient extends OfflineClient {
+  RecordingFeedClient(this.requests);
+  final List<Uri> requests;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) {
+    requests.add(url);
+    return super.getUrl(url);
+  }
+}
+
 class StalledShowTransport extends FakeTransport {
   final started = Completer<void>();
   final release = Completer<void>();
@@ -83,6 +118,65 @@ class FailRevisionStore extends InMemorySharedPreferencesStore {
 }
 
 void main() {
+  testWidgets(
+    'paired refresh preserves the returned direct IP when it returns to A',
+    (tester) async {
+      const a = 'https://192.0.2.1';
+      const b = 'https://192.0.2.2';
+      SharedPreferences.setMockInitialValues({});
+      final transport = DirectShowTransport()..publicOrigin = a;
+      final controller = ConnectionController(
+        transport: transport,
+        storage: MemoryStorage(),
+        discover: () async => [],
+      );
+      await controller.pair(
+        PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
+      );
+      transport.publicOrigin = b;
+      transport.previousOrigins = [a];
+      final feeds = <Uri>[];
+      await HttpOverrides.runZoned(() async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Home(
+              mode: ThemeMode.system,
+              onMode: (_) {},
+              connection: controller,
+              pollNotifications: (_, _) async => null,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(controller.publicOrigin, b);
+        await tester.tap(find.text('Quản trị'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Direct show'));
+        await tester.pumpAndSettle();
+        expect(find.text('Tập sẵn sàng'), findsOneWidget);
+
+        transport.publicOrigin = a;
+        transport.previousOrigins = [b];
+        await tester.pageBack(); // ManageShow pops and the app refreshes without reconnecting.
+        await tester.pumpAndSettle();
+        expect(controller.publicOrigin, b);
+        await tester.tap(find.text('Show'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Direct show'));
+        await tester.pumpAndSettle();
+        expect(feeds, [Uri.parse('$a/feed.xml')]);
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getInt('notify_rev'), isNull);
+        expect(
+          (jsonDecode(
+            prefs.getString('public_shows')!,
+          ) as List).single['public_feed_url'],
+          '$a/feed.xml',
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, createHttpClient: (_) => RecordingFeedClient(feeds));
+    },
+  );
   testWidgets('stalled paired refresh cannot restore old show address', (
     tester,
   ) async {

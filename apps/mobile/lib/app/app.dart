@@ -367,6 +367,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     try {
       final prefs = await SharedPreferences.getInstance();
       await rewriteSubscriptions(prefs);
+      final addressAtRequest = (
+        connection.publicOrigin,
+        prefs.getInt('notify_rev'),
+      );
       final result = await connection.request('/v1/shows') as List;
       final all = <Map<String, dynamic>>[];
       for (final show in result) {
@@ -380,34 +384,39 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           });
         }
       }
-      final publicShows = result
-          .where(
-            (s) =>
-                s['feed_enabled'] == true &&
-                Uri.tryParse(s['public_feed_url']?.toString() ?? '')?.scheme ==
-                    'https',
-          )
-          .map(
-            (s) => {
-              'id': s['id'],
-              'title': s['title'],
-              'description': s['description'],
-              'feed_enabled': true,
-              'public_feed_url': s['public_feed_url'],
-            },
-          )
-          .toList();
       await withRewriteLock(() async {
-        for (final show in [...result, ...publicShows]) {
-          final feed = show['public_feed_url'];
-          if (feed is String) {
-            show['public_feed_url'] = rewriteFeedOrigins(
-              [feed],
-              connection.previousOrigins,
-              connection.publicOrigin,
-            ).urls.single;
+        // A fresh /v1/shows response outranks the pre-request home snapshot.
+        if (addressAtRequest !=
+            (connection.publicOrigin, prefs.getInt('notify_rev'))) {
+          for (final show in result) {
+            final feed = show['public_feed_url'];
+            if (feed is String) {
+              show['public_feed_url'] = rewriteFeedOrigins(
+                [feed],
+                connection.previousOrigins,
+                connection.publicOrigin,
+              ).urls.single;
+            }
           }
         }
+        final publicShows = result
+            .where(
+              (s) =>
+                  s['feed_enabled'] == true &&
+                  Uri.tryParse(s['public_feed_url']?.toString() ?? '')
+                          ?.scheme ==
+                      'https',
+            )
+            .map(
+              (s) => {
+                'id': s['id'],
+                'title': s['title'],
+                'description': s['description'],
+                'feed_enabled': true,
+                'public_feed_url': s['public_feed_url'],
+              },
+            )
+            .toList();
         await prefs.setString('public_shows', jsonEncode(publicShows));
         if (mounted) {
           usingPublicFeeds = false;
