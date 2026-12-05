@@ -1362,7 +1362,7 @@ pub(crate) mod tests {
     }
 
     async fn wait_for_discoveries(network: &FakeNetwork, count: usize) {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(POLL_LIMIT, async {
             while network.echo_flags().len() < count {
                 tokio::task::yield_now().await;
             }
@@ -1391,8 +1391,12 @@ pub(crate) mod tests {
         .unwrap();
         // Production config refuses port 0; tests need an OS-chosen port.
         cfg.bind_sharing = bind.parse().unwrap();
+        // File DB, as in production: a cancelled query makes sqlx reopen its connection,
+        // which would silently empty an in-memory database under CI load.
+        let pool = crate::db::connect(&dir.join("tube2pod.db")).await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
         let state = AppState {
-            pool: crate::db::test_pool().await,
+            pool,
             cfg: Arc::new(cfg),
             notify: Default::default(),
             relay: Default::default(),
@@ -1868,7 +1872,7 @@ pub(crate) mod tests {
         network.wait_until_entered().await;
         let app = state.clone();
         let stop = tokio::spawn(async move { app.sharing.shutdown().await });
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(POLL_LIMIT, async {
             while !refresh.retiring.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             }
@@ -1990,7 +1994,7 @@ pub(crate) mod tests {
         let gate = state.sharing.accept_certificates.lock().await;
         let app = state.clone();
         let start = tokio::spawn(async move { app.sharing.start_if_enabled(app.clone()).await });
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(POLL_LIMIT, async {
             while state.sharing.public_origin().is_none() {
                 tokio::task::yield_now().await;
             }
@@ -2078,7 +2082,7 @@ pub(crate) mod tests {
         let old = state.clone();
         let mut forget =
             tokio::spawn(async move { old.sharing.forget(&old.pool, &old.cfg.data_dir).await });
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(POLL_LIMIT, async {
             while tokio::net::TcpStream::connect(old_addr).await.is_ok() {
                 tokio::task::yield_now().await;
             }
@@ -2254,7 +2258,7 @@ pub(crate) mod tests {
             .expect("a new IP must not inherit A's cooldown")
             .unwrap();
         change_address(&state, FIRST).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(POLL_LIMIT, async {
             while state.sharing.status().renew_at == 0 {
                 tokio::task::yield_now().await;
             }
@@ -2398,7 +2402,7 @@ pub(crate) mod tests {
         )
         .await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(POLL_LIMIT, async {
             while !matches!(state.sharing.status().cert, CertState::Verified { not_after, .. } if not_after > now_ts()) {
                 tokio::task::yield_now().await;
             }
@@ -2453,7 +2457,7 @@ pub(crate) mod tests {
         )
         .await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(POLL_LIMIT, async {
             while !matches!(state.sharing.status().cert, CertState::Verified { not_after, .. } if not_after > now_ts()) {
                 tokio::task::yield_now().await;
             }
@@ -2492,7 +2496,7 @@ pub(crate) mod tests {
         )
         .await;
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(POLL_LIMIT, async {
             while state.sharing.status().renew_at == 0 {
                 tokio::task::yield_now().await;
             }
@@ -2557,7 +2561,7 @@ pub(crate) mod tests {
                 .is_err()
         );
         drop(first);
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(POLL_LIMIT, async {
             while !matches!(state.sharing.status().cert, CertState::Failed { .. }) {
                 tokio::task::yield_now().await;
             }
@@ -2704,7 +2708,7 @@ pub(crate) mod tests {
         };
         tokio::pin!(enable);
         assert!(futures_util::poll!(&mut enable).is_pending());
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(POLL_LIMIT, async {
             while runtime.accept_certificates.try_lock().is_ok() {
                 tokio::task::yield_now().await;
             }
@@ -2925,17 +2929,35 @@ pub(crate) mod tests {
             .clone()
     }
 
+    /// Ceiling for real-time polls; they return as soon as the condition holds.
+    const POLL_LIMIT: Duration = Duration::from_secs(30);
+
     async fn wait_for_address(state: &AppState, ip: Ipv4Addr) {
-        // Generous ceiling: slow CI runners (macOS Intel) took over 3 s to readdress.
-        tokio::time::timeout(Duration::from_secs(30), async {
+        let reached = tokio::time::timeout(POLL_LIMIT, async {
             while state.sharing.status().address != Some(ip) {
                 tokio::task::yield_now().await;
             }
             // Wait for the readdress transition to finish installing workers.
             drop(state.sharing.workers.lock().await);
         })
-        .await
-        .unwrap();
+        .await;
+        if reached.is_err() {
+            let status = state.sharing.status();
+            let decision = match state.sharing.workers.try_lock() {
+                Ok(workers) => format!(
+                    "{:?}",
+                    workers.as_ref().map(|w| {
+                        let d = w.recheck_network.finished.borrow();
+                        (d.sequence, d.candidate)
+                    })
+                ),
+                Err(_) => "workers locked (transition running)".into(),
+            };
+            panic!(
+                "address never became {ip}: address={:?} enabled={} change={:?} decision={decision}",
+                status.address, status.enabled, status.change
+            );
+        }
     }
 
     #[tokio::test]
@@ -3146,7 +3168,7 @@ pub(crate) mod tests {
             if disable {
                 let app = state.clone();
                 let stop = tokio::spawn(async move { app.sharing.disable(&app.pool).await });
-                tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::time::timeout(POLL_LIMIT, async {
                     while state.sharing.status().enabled {
                         tokio::task::yield_now().await;
                     }
@@ -3208,7 +3230,7 @@ pub(crate) mod tests {
         network.wait_until_entered().await;
         let app = state.clone();
         let recheck = tokio::spawn(async move { app.sharing.recheck(app.clone()).await });
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(POLL_LIMIT, async {
             while refresh.begin() == 0 {
                 tokio::task::yield_now().await;
             }
@@ -3313,7 +3335,7 @@ pub(crate) mod tests {
                     _ => app.sharing.shutdown().await,
                 }
             });
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(POLL_LIMIT, async {
                 while state.sharing.status().enabled {
                     tokio::task::yield_now().await;
                 }
