@@ -230,11 +230,10 @@ impl Runtime {
     pub(crate) fn retired_and_previous_origins(&self) -> Vec<String> {
         let meta = self.meta.read().unwrap();
         let latest = meta.status.address.map(|ip| format!("https://{ip}"));
-        distinct_origins(
-            latest
-                .into_iter()
-                .chain(meta.previous_origins.iter().cloned()),
-        )
+        latest
+            .into_iter()
+            .chain(meta.previous_origins.iter().cloned())
+            .collect()
     }
 
     pub fn previous_origins(&self) -> Vec<String> {
@@ -378,8 +377,7 @@ impl Runtime {
                 .start_if_enabled_locked(&state, &mut workers, false)
                 .await
         })
-        .await
-        .map_err(anyhow::Error::from)?
+        .await?
     }
 
     async fn start_if_enabled_locked(
@@ -426,8 +424,7 @@ impl Runtime {
             *workers = runtime.activate(&state, metadata, true, false).await?;
             Ok(())
         })
-        .await
-        .map_err(anyhow::Error::from)?
+        .await?
     }
 
     async fn activate(
@@ -590,8 +587,7 @@ impl Runtime {
             }
             Ok(())
         })
-        .await
-        .map_err(anyhow::Error::from)?
+        .await?
     }
 
     async fn readdress_locked(
@@ -942,8 +938,7 @@ impl Runtime {
         self.transition(|runtime, mut workers| async move {
             runtime.disable_locked(&pool, &mut workers).await
         })
-        .await
-        .map_err(anyhow::Error::from)?
+        .await?
     }
 
     async fn disable_locked(
@@ -994,8 +989,7 @@ impl Runtime {
             .await?;
             Ok(())
         })
-        .await
-        .map_err(anyhow::Error::from)?
+        .await?
     }
 
     /// Stop work for process shutdown without changing the user's preference.

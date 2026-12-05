@@ -267,7 +267,7 @@ async fn install_assets(
 async fn download(client: &reqwest::Client, url: &str) -> anyhow::Result<reqwest::Response> {
     use reqwest::StatusCode;
     const BACKOFF: [u64; 3] = [10, 30, 60];
-    for attempt in 0.. {
+    for backoff in BACKOFF.into_iter().map(Some).chain(std::iter::once(None)) {
         let response = client.get(url).send().await?;
         let status = response.status();
         let transient = matches!(
@@ -277,14 +277,14 @@ async fn download(client: &reqwest::Client, url: &str) -> anyhow::Result<reqwest
                 | StatusCode::SERVICE_UNAVAILABLE
                 | StatusCode::GATEWAY_TIMEOUT
         );
-        if !transient || attempt == BACKOFF.len() {
+        let Some(backoff) = backoff.filter(|_| transient) else {
             return Ok(response.error_for_status()?);
-        }
+        };
         let wait = response
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-            .unwrap_or(BACKOFF[attempt])
+            .unwrap_or(backoff)
             .min(120);
         tracing::warn!(%url, %status, wait, "tool download busy, retrying");
         tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -618,7 +618,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            for n in 0.. {
+            let mut n = 0_u64;
+            loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buf = [0; 1024];
                 let read = stream.read(&mut buf).await.unwrap();
@@ -629,6 +630,7 @@ mod tests {
                     "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 };
                 stream.write_all(head.as_bytes()).await.unwrap();
+                n += 1;
             }
         });
         let client = reqwest::Client::new();
@@ -668,7 +670,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0; 1024];
-            stream.read(&mut request).await.unwrap();
+            assert!(stream.read(&mut request).await.unwrap() > 0);
             stream
                 .write_all(
                     format!(

@@ -91,6 +91,7 @@ impl Runtime {
         self.start(state, false).await
     }
 
+    #[allow(dead_code, reason = "sharing controls use this runtime API")]
     pub async fn enable(self: &Arc<Self>, state: AppState) -> AppResult<()> {
         self.start(state, true).await
     }
@@ -147,11 +148,13 @@ impl Runtime {
         Ok(())
     }
 
+    #[allow(dead_code, reason = "sharing controls use this runtime API")]
     pub async fn disable(&self, pool: &SqlitePool) -> AppResult<()> {
         let mut worker = self.transition.lock().await;
         self.disable_locked(pool, &mut worker).await
     }
 
+    #[allow(dead_code, reason = "sharing controls use this runtime API")]
     async fn disable_locked(
         &self,
         pool: &SqlitePool,
@@ -163,6 +166,7 @@ impl Runtime {
         Ok(())
     }
 
+    #[allow(dead_code, reason = "sharing controls use this runtime API")]
     pub async fn forget(&self, pool: &SqlitePool, data_dir: &Path) -> AppResult<()> {
         let mut worker = self.transition.lock().await;
         self.disable_locked(pool, &mut worker).await?;
@@ -213,10 +217,12 @@ impl Runtime {
         Some((meta.status.origin.clone()?, meta.history.clone()))
     }
 
+    #[allow(dead_code, reason = "sharing controls use this runtime API")]
     pub fn previous_origins(&self) -> Vec<String> {
         self.meta.read().unwrap().history.clone()
     }
 
+    #[allow(dead_code, reason = "sharing controls use this runtime API")]
     pub async fn dismiss_change(
         &self,
         pool: &SqlitePool,

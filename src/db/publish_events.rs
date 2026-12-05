@@ -29,6 +29,10 @@ impl EventKind {
         }
     }
 }
+#[allow(
+    dead_code,
+    reason = "event history is consumed by the forthcoming sharing UI"
+)]
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Event {
     pub id: i64,
@@ -64,6 +68,10 @@ pub async fn set_delivery<'e>(
         .bind(delivery).bind(error).bind(id).execute(executor).await?;
     Ok(())
 }
+#[allow(
+    dead_code,
+    reason = "event history is consumed by the forthcoming sharing UI"
+)]
 pub async fn recent(pool: &SqlitePool, limit: i64) -> AppResult<Vec<Event>> {
     Ok(
         sqlx::query_as("SELECT * FROM publish_events ORDER BY id DESC LIMIT ?")

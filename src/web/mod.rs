@@ -91,6 +91,7 @@ pub fn admin_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+#[allow(dead_code, reason = "retained for alternate owner router integration")]
 pub fn owner_router(state: AppState, origin: url::Url) -> Router {
     admin_router(state).layer(middleware::from_fn_with_state(origin, owner_origin))
 }

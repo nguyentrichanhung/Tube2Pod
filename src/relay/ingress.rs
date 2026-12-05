@@ -6,11 +6,12 @@ use tokio::{
     sync::{mpsc, Mutex},
 };
 
+type Senders = HashMap<(String, Kind), mpsc::Sender<TcpStream>>;
 type Queues = HashMap<(String, Kind), Arc<Mutex<mpsc::Receiver<TcpStream>>>>;
 #[derive(Clone)]
 pub struct Broker {
     registrations: Arc<Registrations>,
-    senders: Arc<Mutex<HashMap<(String, Kind), mpsc::Sender<TcpStream>>>>,
+    senders: Arc<Mutex<Senders>>,
     queues: Arc<Mutex<Queues>>,
     domain: String,
 }

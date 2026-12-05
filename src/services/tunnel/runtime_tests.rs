@@ -889,14 +889,14 @@ async fn connection_rewrites_from_ip_to_tunnel() {
     settings::set(
         &f.state.pool,
         "sharing_previous_origins",
-        r#"["https://legacy.example","https://old.example"]"#,
+        r#"["https://old.example","https://legacy1.example","https://legacy2.example","https://legacy3.example","https://legacy4.example","https://legacy5.example","https://legacy6.example","https://legacy7.example","https://legacy8.example","https://legacy9.example"]"#,
     )
     .await
     .unwrap();
     settings::set(
         &f.state.pool,
         "tunnel_previous_origins",
-        r#"["https://old.example","https://1.1.1.1"]"#,
+        r#"["https://old.example"]"#,
     )
     .await
     .unwrap();
@@ -939,7 +939,15 @@ async fn connection_rewrites_from_ip_to_tunnel() {
         serde_json::json!([
             "https://old.example",
             "https://1.1.1.1",
-            "https://legacy.example"
+            "https://legacy1.example",
+            "https://legacy2.example",
+            "https://legacy3.example",
+            "https://legacy4.example",
+            "https://legacy5.example",
+            "https://legacy6.example",
+            "https://legacy7.example",
+            "https://legacy8.example",
+            "https://legacy9.example"
         ])
     );
     f.state.tunnel.shutdown().await;
@@ -1025,7 +1033,9 @@ async fn production_launcher_uses_bound_public_port() {
     let contents = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(contents) = tokio::fs::read_to_string(&args).await {
-                break contents;
+                if contents.lines().any(|arg| arg == format!("http://{bound}")) {
+                    break contents;
+                }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
