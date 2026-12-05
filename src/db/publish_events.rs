@@ -40,8 +40,8 @@ pub struct Event {
     pub attempts: i64,
     pub last_error: Option<String>,
 }
-pub async fn record(
-    pool: &SqlitePool,
+pub async fn record<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
     kind: EventKind,
     origin: Option<&str>,
     rev: Option<u64>,
@@ -52,7 +52,7 @@ pub async fn record(
         .transpose()
         .map_err(|e| AppError::Internal(e.into()))?;
     Ok(sqlx::query("INSERT INTO publish_events (kind, origin, rev, created_at, delivery) VALUES (?, ?, ?, ?, ?)")
-        .bind(kind.as_str()).bind(origin).bind(rev).bind(now_ts()).bind(delivery).execute(pool).await?.last_insert_rowid())
+        .bind(kind.as_str()).bind(origin).bind(rev).bind(now_ts()).bind(delivery).execute(executor).await?.last_insert_rowid())
 }
 pub async fn set_delivery(
     pool: &SqlitePool,

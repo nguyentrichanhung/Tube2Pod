@@ -1,13 +1,15 @@
-use anyhow::{bail, ensure, Context};
+use anyhow::{ensure, Context};
 use async_trait::async_trait;
 use std::{
+    future::{pending, Future},
     net::{SocketAddr, TcpListener},
     path::PathBuf,
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     time::Duration,
 };
 use tokio::{
     process::{Child, Command},
+    sync::watch,
     time,
 };
 use url::Url;
@@ -15,6 +17,17 @@ use url::Url;
 #[async_trait]
 pub trait Launcher: Send + Sync {
     async fn start(&self) -> anyhow::Result<Box<dyn Running>>;
+
+    async fn start_until_cancelled(
+        &self,
+        stop: watch::Receiver<bool>,
+    ) -> anyhow::Result<Option<Box<dyn Running>>> {
+        tokio::select! {
+            biased;
+            _ = stop_requested(stop) => Ok(None),
+            result = self.start() => result.map(Some),
+        }
+    }
 }
 
 #[async_trait]
@@ -33,6 +46,33 @@ pub struct Cloudflared {
 #[async_trait]
 impl Launcher for Cloudflared {
     async fn start(&self) -> anyhow::Result<Box<dyn Running>> {
+        self.launch(pending())
+            .await?
+            .context("cloudflared launch cancelled")
+    }
+
+    async fn start_until_cancelled(
+        &self,
+        stop: watch::Receiver<bool>,
+    ) -> anyhow::Result<Option<Box<dyn Running>>> {
+        self.launch(stop_requested(stop)).await
+    }
+}
+
+pub(super) async fn stop_requested(mut stop: watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cloudflared exited before receiving a hostname: {0}")]
+pub(super) struct ExitedBeforeDiscovery(ExitStatus);
+
+impl Cloudflared {
+    async fn launch(
+        &self,
+        stop: impl Future<Output = ()> + Send,
+    ) -> anyhow::Result<Option<Box<dyn Running>>> {
+        tokio::pin!(stop);
         ensure!(
             self.target.ip().is_loopback(),
             "cloudflared target must be loopback"
@@ -41,8 +81,16 @@ impl Launcher for Cloudflared {
         let binary = tokio::fs::canonicalize(&self.binary)
             .await
             .context("resolve cloudflared")?;
-        tokio::fs::create_dir_all(&self.home).await?;
-        let home = tokio::fs::canonicalize(&self.home).await?;
+        let data_root = self.home.parent().context("tunnel home has no data root")?;
+        tokio::fs::create_dir_all(data_root).await?;
+        let data_root = tokio::fs::canonicalize(data_root).await?;
+        let home = data_root.join(self.home.file_name().context("invalid tunnel home")?);
+        tokio::fs::create_dir_all(&home).await?;
+        let home = tokio::fs::canonicalize(home).await?;
+        ensure!(
+            home != data_root && home.starts_with(&data_root),
+            "tunnel home must be inside the data root"
+        );
         // shortcut: releasing the ephemeral port before spawn leaves a small race;
         // a failed bind is recovered by the supervisor's next launch.
         let metrics = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
@@ -71,6 +119,11 @@ impl Launcher for Cloudflared {
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
+        tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(None),
+            _ = std::future::ready(()) => {},
+        }
         let child = command.spawn().context("spawn cloudflared")?;
         let mut process = Process {
             #[cfg(unix)]
@@ -81,19 +134,20 @@ impl Launcher for Cloudflared {
         };
         let discovery = time::timeout(Duration::from_secs(60), async {
             tokio::select! {
-                result = process.child.wait() => bail!("cloudflared exited before receiving a hostname: {}", result?),
-                result = discover(&client, metrics) => result,
+                biased;
+                _ = &mut stop => Ok(None),
+                result = process.child.wait() => Err(ExitedBeforeDiscovery(result?).into()),
+                result = discover(&client, metrics) => result.map(Some),
             }
-        }).await;
+        })
+        .await
+        .context("timed out waiting for cloudflared hostname")
+        .and_then(|result| result);
         match discovery {
-            Ok(Ok(origin)) => Ok(Box::new(Tunnel { process, origin })),
-            Ok(Err(error)) => {
+            Ok(Some(origin)) => Ok(Some(Box::new(Tunnel { process, origin }))),
+            cancelled_or_failed => {
                 process.stop().await;
-                Err(error)
-            }
-            Err(_) => {
-                process.stop().await;
-                bail!("timed out waiting for cloudflared hostname")
+                cancelled_or_failed.map(|_| None)
             }
         }
     }

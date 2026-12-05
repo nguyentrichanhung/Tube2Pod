@@ -17,7 +17,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::mpsc, task::JoinHandle, time};
+use tokio::{
+    sync::{mpsc, Notify},
+    task::JoinHandle,
+    time,
+};
 use url::Url;
 
 struct FakeLauncher {
@@ -69,6 +73,7 @@ struct Endpoints {
     health_checks: AtomicUsize,
     fail_delivery: AtomicBool,
     posts: Mutex<Vec<notify::Payload>>,
+    posted: Notify,
 }
 
 struct Fixture {
@@ -121,6 +126,7 @@ impl Fixture {
                         .lock()
                         .unwrap()
                         .push(notify::open(&channel, &body).unwrap());
+                    sink.posted.notify_one();
                     if sink.fail_delivery.load(SeqCst) {
                         StatusCode::SERVICE_UNAVAILABLE
                     } else {
@@ -177,13 +183,17 @@ impl Fixture {
     }
 
     async fn event(&self, kind: &str, delivery: &str) -> publish_events::Event {
+        self.event_after(kind, delivery, 0).await
+    }
+
+    async fn event_after(&self, kind: &str, delivery: &str, after: i64) -> publish_events::Event {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(event) = publish_events::recent(&self.state.pool, 20)
                 .await
                 .unwrap()
                 .into_iter()
-                .find(|e| e.kind == kind && e.delivery == delivery)
+                .find(|e| e.id > after && e.kind == kind && e.delivery == delivery)
             {
                 return event;
             }
@@ -193,6 +203,24 @@ impl Fixture {
             );
             tokio::task::yield_now().await;
         }
+    }
+
+    async fn assert_no_more_posts(&self, expected: &[u64]) {
+        // Recovery commits before the HTTP worker runs. Let that worker run and
+        // watch the sink, rather than taking a snapshot at the recovery event.
+        let changed = time::timeout(Duration::from_millis(100), async {
+            loop {
+                if self.revs() != expected {
+                    return;
+                }
+                self.endpoints.posted.notified().await;
+            }
+        });
+        assert!(
+            changed.await.is_err(),
+            "unexpected revisions: {:?}",
+            self.revs()
+        );
     }
 
     fn revs(&self) -> Vec<u64> {
@@ -268,7 +296,10 @@ async fn restart_with_same_origin_does_not_notify() {
     f.event("TUNNEL_RECONNECTING", "none").await;
     advance_past(Duration::from_secs(1)).await;
     f.event("TUNNEL_RECOVERED", "none").await;
-    assert_eq!(f.revs(), [1]);
+    time::resume();
+    f.wait_for(|| f.state.tunnel.status().state == TunnelState::Online)
+        .await;
+    f.assert_no_more_posts(&[1]).await;
     assert_eq!(f.launcher.starts.load(SeqCst), 2);
     f.state.tunnel.shutdown().await;
 }
@@ -286,7 +317,9 @@ async fn start_if_enabled_recovers_saved_origin_without_an_immediate_notificatio
         .await
         .unwrap();
     f.event("TUNNEL_RECOVERED", "none").await;
-    assert_eq!(f.revs(), [1]);
+    f.wait_for(|| f.state.tunnel.status().state == TunnelState::Online)
+        .await;
+    f.assert_no_more_posts(&[1]).await;
     assert_eq!(f.launcher.starts.load(SeqCst), 2);
     f.state.tunnel.shutdown().await;
 }
@@ -334,6 +367,29 @@ async fn process_exit_restarts_with_backoff_and_new_origin_notifies() {
 }
 
 #[tokio::test]
+async fn repeated_process_exits_double_backoff_up_to_five_minutes() {
+    let mut f = Fixture::new(false).await;
+    f.pause();
+    f.enable().await;
+    f.event("PUBLIC_URL_CHANGED", "delivered").await;
+    let mut last = 0;
+    for (attempt, delay) in [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]
+        .into_iter()
+        .enumerate()
+    {
+        f.exit();
+        last = f.event_after("TUNNEL_RECONNECTING", "none", last).await.id;
+        time::advance(Duration::from_millis(delay * 1000 - 1)).await;
+        assert_eq!(f.launcher.starts.load(SeqCst), attempt + 1);
+        advance_past(Duration::from_millis(1)).await;
+        f.wait_for(|| f.state.tunnel.status().state == TunnelState::Online)
+            .await;
+        assert_eq!(f.launcher.starts.load(SeqCst), attempt + 2);
+    }
+    f.state.tunnel.shutdown().await;
+}
+
+#[tokio::test]
 async fn verify_failure_marks_unavailable_and_does_not_commit() {
     let mut f = Fixture::new(false).await;
     f.endpoints.unhealthy.store(true, SeqCst);
@@ -342,7 +398,12 @@ async fn verify_failure_marks_unavailable_and_does_not_commit() {
     f.wait_for(|| f.endpoints.health_checks.load(SeqCst) == 1)
         .await;
     assert_eq!(f.state.tunnel.public_origin(), None);
-    advance_past(Duration::from_secs(120)).await;
+    time::advance(Duration::from_secs(119)).await;
+    // Yield back to the verifier; do not require an extra HTTP request here.
+    // Its previous response may still have been in flight at the clock jump.
+    tokio::task::yield_now().await;
+    assert_eq!(f.state.tunnel.status().state, TunnelState::Verifying);
+    advance_past(Duration::from_secs(1)).await;
     f.event("PUBLISHING_UNAVAILABLE", "none").await;
     assert_eq!(f.state.tunnel.status().state, TunnelState::Unavailable);
     assert_eq!(f.state.tunnel.public_origin(), None);
@@ -381,15 +442,24 @@ async fn failed_delivery_retries_then_succeeds() {
     f.pause();
     f.endpoints.fail_delivery.store(true, SeqCst);
     f.enable().await;
-    f.event("NOTIFICATION_DELIVERY_FAILED", "none").await;
+    let mut failure = f.event("NOTIFICATION_DELIVERY_FAILED", "none").await;
     assert_eq!(f.event("PUBLIC_URL_CHANGED", "failed").await.attempts, 1);
     assert!(f.state.tunnel.public_origin().is_some());
-    f.endpoints.fail_delivery.store(false, SeqCst);
-    time::advance(Duration::from_secs(59)).await;
-    assert_eq!(f.revs(), [1]);
-    advance_past(Duration::from_secs(1)).await;
-    assert_eq!(f.event("PUBLIC_URL_CHANGED", "delivered").await.attempts, 2);
-    assert_eq!(f.revs(), [1, 1]);
+    for (attempt, delay) in [60, 300, 900, 3600].into_iter().enumerate() {
+        if attempt == 3 {
+            f.endpoints.fail_delivery.store(false, SeqCst);
+        }
+        time::advance(Duration::from_secs(delay - 1)).await;
+        assert_eq!(f.revs().len(), attempt + 1);
+        advance_past(Duration::from_secs(1)).await;
+        if attempt < 3 {
+            failure = f
+                .event_after("NOTIFICATION_DELIVERY_FAILED", "none", failure.id)
+                .await;
+        }
+    }
+    assert_eq!(f.event("PUBLIC_URL_CHANGED", "delivered").await.attempts, 5);
+    assert_eq!(f.revs(), [1; 5]);
     f.state.tunnel.shutdown().await;
 }
 
@@ -500,4 +570,123 @@ async fn spawn_uses_isolated_home() {
     assert!(args.starts_with(
         "tunnel\n--no-autoupdate\n--url\nhttp://127.0.0.1:8401\n--metrics\n127.0.0.1:"
     ));
+}
+
+#[tokio::test]
+async fn event_write_failure_rolls_back_origin_and_delivery() {
+    let mut f = Fixture::new(false).await;
+    sqlx::query("CREATE TRIGGER reject_rss BEFORE INSERT ON publish_events WHEN NEW.kind = 'RSS_URL_CHANGED' BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        .execute(&f.state.pool).await.unwrap();
+    f.pause();
+    f.enable().await;
+    f.event("TUNNEL_RECONNECTING", "none").await;
+    assert_eq!(
+        settings::get(&f.state.pool, "tunnel_origin").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        settings::get(&f.state.pool, "tunnel_rev").await.unwrap(),
+        None
+    );
+    assert!(!publish_events::recent(&f.state.pool, 20)
+        .await
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "PUBLIC_URL_CHANGED"));
+    assert!(f.revs().is_empty());
+    sqlx::query("DROP TRIGGER reject_rss")
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    advance_past(Duration::from_secs(1)).await;
+    assert_eq!(
+        f.event("PUBLIC_URL_CHANGED", "delivered").await.rev,
+        Some(1)
+    );
+    assert_eq!(f.event("RSS_URL_CHANGED", "none").await.rev, Some(1));
+    assert_eq!(f.revs(), [1]);
+    f.state.tunnel.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_resumes_a_committed_pending_delivery() {
+    let f = Fixture::new(false).await;
+    let pool = &f.state.pool;
+    // Model shutdown after the database commit but before the first POST.
+    super::registry::commit_origin(pool, &f.launcher.origins[0])
+        .await
+        .unwrap();
+    settings::set(pool, "tunnel_enabled", "1").await.unwrap();
+    f.state
+        .tunnel
+        .start_if_enabled(f.state.clone())
+        .await
+        .unwrap();
+    assert_eq!(f.event("PUBLIC_URL_CHANGED", "delivered").await.attempts, 1);
+    assert_eq!(f.revs(), [1]);
+    f.state.tunnel.shutdown().await;
+}
+
+#[cfg(unix)]
+fn script_launcher(dir: &std::path::Path, body: &str) -> super::launcher::Cloudflared {
+    use std::os::unix::fs::PermissionsExt;
+    let binary = dir.join("fake-cloudflared");
+    std::fs::write(&binary, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    super::launcher::Cloudflared {
+        binary,
+        target: "127.0.0.1:8401".parse().unwrap(),
+        home: dir.join("tunnel"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exit_before_discovery_records_disconnected_then_reconnects() {
+    let mut f = Fixture::new(false).await;
+    f.state
+        .tunnel
+        .set_launcher(Arc::new(script_launcher(f.dir.path(), "exit 7")));
+    f.pause();
+    f.enable().await;
+    let retry = f.event("TUNNEL_RECONNECTING", "none").await;
+    let events = publish_events::recent(&f.state.pool, 20).await.unwrap();
+    assert_eq!(events[1].kind, "TUNNEL_DISCONNECTED");
+    assert!(events[1].id < retry.id);
+    assert!(events
+        .iter()
+        .all(|event| event.kind != "PUBLISHING_UNAVAILABLE"));
+    f.state.tunnel.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disable_awaits_sigterm_handler_during_discovery() {
+    let f = Fixture::new(false).await;
+    let launcher = script_launcher(
+        f.dir.path(),
+        r#"
+trap 'sleep 0.1; touch terminated; exit 0' TERM
+touch ready
+while :; do sleep 1; done
+"#,
+    );
+    let home = launcher.home.clone();
+    f.state.tunnel.set_launcher(Arc::new(launcher));
+    f.enable().await;
+    f.wait_for(|| home.join("ready").exists()).await;
+    f.state.tunnel.disable(&f.state.pool).await.unwrap();
+    assert!(home.join("terminated").exists());
+    assert_eq!(f.state.tunnel.status().state, TunnelState::Off);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_rejects_a_symlinked_home_outside_the_data_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let launcher = script_launcher(dir.path(), "touch escaped; exit 1");
+    std::os::unix::fs::symlink(outside.path(), &launcher.home).unwrap();
+    assert!(launcher.start().await.is_err());
+    assert!(!outside.path().join("escaped").exists());
 }

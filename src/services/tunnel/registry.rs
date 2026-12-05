@@ -1,5 +1,9 @@
 use crate::{
-    db::{now_ts, settings},
+    db::{
+        now_ts,
+        publish_events::{record, EventKind},
+        settings,
+    },
     error::{AppError, AppResult},
     services::sharing::runtime::AddressChange,
 };
@@ -67,6 +71,23 @@ pub async fn commit_origin(pool: &SqlitePool, origin: &Url) -> AppResult<Commit>
             .execute(&mut *tx)
             .await?;
     }
+    // The pending event is also the durable handoff to the notification worker.
+    record(
+        &mut *tx,
+        EventKind::PublicUrlChanged,
+        Some(&origin),
+        Some(rev),
+        "pending",
+    )
+    .await?;
+    record(
+        &mut *tx,
+        EventKind::RssUrlChanged,
+        Some(&origin),
+        Some(rev),
+        "none",
+    )
+    .await?;
     tx.commit().await?;
     Ok(Commit::Changed { rev, change })
 }

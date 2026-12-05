@@ -1,5 +1,5 @@
 use super::{
-    launcher::{Cloudflared, Launcher, Running},
+    launcher::{stop_requested, Cloudflared, ExitedBeforeDiscovery, Launcher, Running},
     registry::{commit_origin, Commit},
     verify::{probe, verify},
 };
@@ -103,17 +103,12 @@ impl Runtime {
             return Ok(());
         }
         let history = load_history(&pool).await?;
-        let change = settings::get(&pool, "tunnel_change")
-            .await?
-            .map(|json| serde_json::from_str(&json))
-            .transpose()?;
-        let client = Client::builder()
-            .timeout(CLIENT_TIMEOUT)
+        let change = load_change(&pool).await?;
+        let client = http_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(anyhow::Error::from)?;
-        let publisher = notify::publisher_client(Client::builder().timeout(CLIENT_TIMEOUT))
-            .map_err(anyhow::Error::from)?;
+        let publisher = notify::publisher_client(http_builder()).map_err(anyhow::Error::from)?;
         if enable {
             settings::set_many(&pool, &[("tunnel_enabled", "1")]).await?;
         }
@@ -245,7 +240,7 @@ struct Supervisor {
 
 impl Supervisor {
     async fn cancelled(&self) {
-        let _ = self.cancelled.clone().wait_for(|stop| *stop).await;
+        stop_requested(self.cancelled.clone()).await;
     }
 
     async fn lock(&self) -> Option<(Arc<Runtime>, OwnedMutexGuard<Option<Worker>>)> {
@@ -271,13 +266,10 @@ impl Supervisor {
         true
     }
 
-    async fn launch(&self) -> anyhow::Result<Option<Box<dyn Running>>> {
+    async fn prepare_launcher(&self) -> anyhow::Result<Option<Arc<dyn Launcher>>> {
         #[cfg(test)]
         if let Some(launcher) = &self.launcher {
-            if !self.phase(TunnelState::Starting, None).await {
-                return Ok(None);
-            }
-            return launcher.start().await.map(Some);
+            return Ok(Some(launcher.clone()));
         }
         let target: std::net::SocketAddr = self.cfg.bind_public.parse()?;
         anyhow::ensure!(target.ip().is_loopback(), "public bind must be loopback");
@@ -289,34 +281,42 @@ impl Supervisor {
             // A missing override does not authorize writes outside the managed tools directory.
             binary = install_cloudflared(&self.cfg.data_dir.join("tools")).await?;
         }
-        if !self.phase(TunnelState::Starting, None).await {
-            return Ok(None);
-        }
-        Cloudflared {
+        Ok(Some(Arc::new(Cloudflared {
             binary,
             target,
             home: self.cfg.data_dir.join("tunnel"),
+        })))
+    }
+
+    async fn launch(&self) -> anyhow::Result<Option<Box<dyn Running>>> {
+        let launcher = tokio::select! {
+            biased;
+            _ = self.cancelled() => return Ok(None),
+            launcher = self.prepare_launcher() => launcher?,
+        };
+        let Some(launcher) = launcher else {
+            return Ok(None);
+        };
+        if !self.phase(TunnelState::Starting, None).await {
+            return Ok(None);
         }
-        .start()
-        .await
-        .map(Some)
+        // The launcher owns graceful cleanup once its child has spawned.
+        launcher.start_until_cancelled(self.cancelled.clone()).await
     }
 
     async fn run(self) {
         let mut backoff = 1;
         let mut delivery = None;
         loop {
-            let process = tokio::select! {
-                biased;
-                _ = self.cancelled() => break,
-                launched = self.launch() => launched,
-            };
-            let (process, failure) = match process {
+            let (process, failure) = match self.launch().await {
                 Ok(Some(mut process)) => {
                     let failure = self.connected(&mut *process, &mut delivery).await;
                     (Some(process), failure)
                 }
                 Ok(None) => break,
+                Err(error) if error.is::<ExitedBeforeDiscovery>() => {
+                    (None, Some(disconnected(Err(error), false)))
+                }
                 Err(error) => {
                     tracing::warn!(%error, "could not launch cloudflared");
                     (
@@ -430,33 +430,8 @@ impl Supervisor {
             return Ok(false);
         };
         let origin_text = origin.origin().ascii_serialization();
-        let changed = match commit_origin(&self.pool, origin).await? {
-            Commit::Changed { rev, change } => {
-                let id = record(
-                    &self.pool,
-                    EventKind::PublicUrlChanged,
-                    Some(&origin_text),
-                    Some(rev),
-                    "pending",
-                )
-                .await?;
-                record(
-                    &self.pool,
-                    EventKind::RssUrlChanged,
-                    Some(&origin_text),
-                    Some(rev),
-                    "none",
-                )
-                .await?;
-                *delivery = Some(DeliverySchedule::new(
-                    origin_text,
-                    rev,
-                    Some(id),
-                    now_ts(),
-                    true,
-                ));
-                Some((change, load_history(&self.pool).await?))
-            }
+        let rev = match commit_origin(&self.pool, origin).await? {
+            Commit::Changed { rev, .. } => rev,
             Commit::Unchanged => {
                 let rev = settings::get_or(&self.pool, "tunnel_rev", "0")
                     .await?
@@ -470,23 +445,21 @@ impl Supervisor {
                     "none",
                 )
                 .await?;
-                if delivery.as_ref().is_none_or(|sent| sent.payload.rev != rev) {
-                    let event: Option<(i64, i64)> = sqlx::query_as("SELECT id, created_at FROM publish_events WHERE kind = 'PUBLIC_URL_CHANGED' AND origin = ? AND rev = ? ORDER BY id DESC LIMIT 1")
-                        .bind(&origin_text).bind(rev as i64).fetch_optional(&self.pool).await?;
-                    let (id, issued_at) = event.map_or((None, now_ts()), |(id, at)| (Some(id), at));
-                    *delivery = Some(DeliverySchedule::new(
-                        origin_text,
-                        rev,
-                        id,
-                        issued_at,
-                        false,
-                    ));
-                }
-                None
+                rev
             }
         };
+        let persisted = if delivery.as_ref().is_none_or(|sent| sent.payload.rev != rev) {
+            let event = sqlx::query_as::<_, DeliveryEvent>("SELECT id, created_at, delivery, attempts FROM publish_events WHERE kind = 'PUBLIC_URL_CHANGED' AND origin = ? AND rev = ? ORDER BY id DESC LIMIT 1")
+                .bind(&origin_text).bind(rev as i64).fetch_optional(&self.pool).await?;
+            let change = load_change(&self.pool).await?;
+            let history = load_history(&self.pool).await?;
+            *delivery = Some(DeliverySchedule::new(origin_text, rev, event));
+            Some((change, history))
+        } else {
+            None
+        };
         let mut meta = runtime.meta.write().unwrap();
-        if let Some((change, history)) = changed {
+        if let Some((change, history)) = persisted {
             meta.status.change = change;
             meta.history = history;
         }
@@ -589,6 +562,14 @@ fn disconnected(result: anyhow::Result<()>, stable: bool) -> Failure {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct DeliveryEvent {
+    id: i64,
+    created_at: i64,
+    delivery: String,
+    attempts: i64,
+}
+
 struct DeliverySchedule {
     payload: Payload,
     event: Option<i64>,
@@ -598,21 +579,47 @@ struct DeliverySchedule {
 }
 
 impl DeliverySchedule {
-    fn new(origin: String, rev: u64, event: Option<i64>, issued_at: i64, immediate: bool) -> Self {
+    fn new(origin: String, rev: u64, event: Option<DeliveryEvent>) -> Self {
         let now = Instant::now();
+        let (retry, failures) = match event.as_ref() {
+            Some(event) if event.delivery == "pending" => (Some(now), 0),
+            Some(event) if event.delivery == "failed" => {
+                let failures = usize::try_from(event.attempts).unwrap_or(0);
+                let retry = failures
+                    .checked_sub(1)
+                    .and_then(|i| DELIVERY_RETRIES.get(i))
+                    .map(|seconds| now + Duration::from_secs(*seconds));
+                (retry, failures)
+            }
+            _ => (None, 0),
+        };
         Self {
             payload: Payload {
                 v: 1,
                 rev,
                 origin,
-                issued_at,
+                issued_at: event.as_ref().map_or_else(now_ts, |event| event.created_at),
             },
-            event,
+            event: event.map(|event| event.id),
             refresh: now + REPUBLISH_INTERVAL,
-            retry: immediate.then_some(now),
-            failures: 0,
+            retry,
+            failures,
         }
     }
+}
+
+fn http_builder() -> reqwest::ClientBuilder {
+    let builder = Client::builder().timeout(CLIENT_TIMEOUT);
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    builder
+}
+
+async fn load_change(pool: &SqlitePool) -> AppResult<Option<AddressChange>> {
+    Ok(settings::get(pool, "tunnel_change")
+        .await?
+        .map(|json| serde_json::from_str(&json))
+        .transpose()?)
 }
 
 async fn load_history(pool: &SqlitePool) -> AppResult<Vec<String>> {
