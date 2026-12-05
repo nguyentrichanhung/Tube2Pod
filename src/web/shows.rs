@@ -198,7 +198,11 @@ impl ShowsQuery {
     }
 
     fn url_for(&self, page: i64) -> String {
-        self.url(page, self.filter.as_deref().unwrap_or("all"), self.sort_value())
+        self.url(
+            page,
+            self.filter.as_deref().unwrap_or("all"),
+            self.sort_value(),
+        )
     }
 
     fn filter_url(&self, filter: &str) -> String {
@@ -343,13 +347,8 @@ pub async fn detail(
     let pagination = Pagination::new(total, query.page.unwrap_or(1), 25, "tập", |page| {
         format!("/shows/{id}?tab=episodes&page={page}")
     });
-    let episodes = episodes::list_for_show_page(
-        &state.pool,
-        id,
-        25,
-        (pagination.page - 1) * 25,
-    )
-    .await?;
+    let episodes =
+        episodes::list_for_show_page(&state.pool, id, 25, (pagination.page - 1) * 25).await?;
     let rows: Vec<LibraryRow> = episodes
         .into_iter()
         .map(|episode| LibraryRow {
@@ -381,7 +380,12 @@ pub async fn detail(
             checklist,
             can_enable,
             feed_url,
-            change: state.sharing.status().change.as_ref().map(super::sharing::change_notice),
+            change: state
+                .sharing
+                .status()
+                .change
+                .as_ref()
+                .map(super::sharing::change_notice),
             cover_url,
             selectable: false,
             show_column: false,
@@ -1734,11 +1738,17 @@ mod tests {
             show_at(&context, &format!("Show {index:02}"), 1000 + index).await;
         }
         let first = shows_html(&context, "/shows").await;
-        assert_eq!(first.matches("<article class=\"card show-card\">").count(), 12);
+        assert_eq!(
+            first.matches("<article class=\"card show-card\">").count(),
+            12
+        );
         assert!(first.contains("1–12 / 13 show"));
         assert!(first.contains("page=2"));
         let second = shows_html(&context, "/shows?page=2").await;
-        assert_eq!(second.matches("<article class=\"card show-card\">").count(), 1);
+        assert_eq!(
+            second.matches("<article class=\"card show-card\">").count(),
+            1
+        );
         assert!(second.contains("13–13 / 13 show"));
     }
 
@@ -1747,7 +1757,10 @@ mod tests {
         let context = ctx().await;
         show_at(&context, "Một", 100).await;
         let html = shows_html(&context, "/shows?page=99").await;
-        assert_eq!(html.matches("<article class=\"card show-card\">").count(), 1);
+        assert_eq!(
+            html.matches("<article class=\"card show-card\">").count(),
+            1
+        );
         assert!(html.contains("1–1 / 1 show"));
     }
 
@@ -1763,11 +1776,21 @@ mod tests {
             .await
             .unwrap();
         let searched = shows_html(&context, "/shows?q=l%E1%BB%8Bch+s%E1%BB%AD").await;
-        assert_eq!(searched.matches("<article class=\"card show-card\">").count(), 2);
+        assert_eq!(
+            searched
+                .matches("<article class=\"card show-card\">")
+                .count(),
+            2
+        );
         assert!(!searched.contains("Khoa Học Vui"));
         assert!(searched.contains("filter=feed_on"));
         let filtered = shows_html(&context, "/shows?filter=feed_off").await;
-        assert_eq!(filtered.matches("<article class=\"card show-card\">").count(), 2);
+        assert_eq!(
+            filtered
+                .matches("<article class=\"card show-card\">")
+                .count(),
+            2
+        );
         assert!(filtered.contains(&format!("href=\"/shows/{}\"", off.id)));
         assert!(!filtered.contains(&format!("href=\"/shows/{}\"", on.id)));
     }
@@ -1817,8 +1840,7 @@ mod tests {
         assert!(first.contains("1–25 / 30 tập"));
         assert!(first.contains("page=2"));
         assert!(!first.contains("Xem trong Thư viện"));
-        let second =
-            shows_html(&context, &format!("/shows/{}?tab=episodes&page=2", show.id)).await;
+        let second = shows_html(&context, &format!("/shows/{}?tab=episodes&page=2", show.id)).await;
         assert_eq!(second.matches("href=\"/episodes/").count(), 5);
         assert!(second.contains("26–30 / 30 tập"));
     }
@@ -1828,7 +1850,11 @@ mod tests {
         let context = ctx().await;
         let show = complete_show(&context, "Nhiều tập").await;
         add_episodes(&context, &show, 30).await;
-        let last = shows_html(&context, &format!("/shows/{}?tab=episodes&page=99", show.id)).await;
+        let last = shows_html(
+            &context,
+            &format!("/shows/{}?tab=episodes&page=99", show.id),
+        )
+        .await;
         assert!(last.contains("26–30 / 30 tập"));
         let info = shows_html(&context, &format!("/shows/{}?tab=info&page=2", show.id)).await;
         assert!(info.contains(&format!("action=\"/shows/{}/edit\"", show.id)));

@@ -467,7 +467,10 @@ mod tests {
         .unwrap();
         assert_eq!(second.len(), 1);
         assert_eq!(count_matching(&pool, None, None).await.unwrap(), 3);
-        assert_eq!(count_matching(&pool, Some("lịch sử"), None).await.unwrap(), 2);
+        assert_eq!(
+            count_matching(&pool, Some("lịch sử"), None).await.unwrap(),
+            2
+        );
         let (on, off_count) = feed_counts(&pool).await.unwrap();
         assert_eq!((on, off_count), (1, 2));
     }
