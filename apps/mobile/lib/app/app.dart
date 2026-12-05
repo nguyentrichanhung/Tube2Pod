@@ -605,15 +605,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       'feed_enabled': true,
       'public_feed_url': url,
     };
+    final originAtFetch = connection.publicOrigin;
     final items = await readFeed(url, show);
     var effectiveUrl = url;
     await withRewriteLock(() async {
-      final origins = prefs.getStringList('home_feed_origins') ?? [];
-      effectiveUrl = rewriteFeedOrigins(
-        [url],
-        origins,
-        prefs.getString('home_public_origin'),
-      ).urls.single;
+      // Keep the URL we actually fetched unless we saw the home address change.
+      final currentOrigin = connection.publicOrigin;
+      if (currentOrigin != originAtFetch) {
+        effectiveUrl = rewriteFeedOrigins(
+          [url],
+          connection.previousOrigins,
+          currentOrigin,
+        ).urls.single;
+      }
       final current = prefs.getStringList('subscribed_feed_urls') ?? [];
       if (current.contains(effectiveUrl)) {
         throw const FormatException('Show đã được thêm');
@@ -628,11 +632,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       subscriptionVersion++;
     });
     if (effectiveUrl != url) {
-      show['id'] = effectiveUrl;
-      show['public_feed_url'] = effectiveUrl;
-      for (final item in items) {
-        if (item['show_id'] == url) item['show_id'] = effectiveUrl;
-      }
+      unawaited(
+        loadSubscriptions().catchError((Object error) => message(error)),
+      );
+      return;
     }
     if (mounted) {
       setState(() {

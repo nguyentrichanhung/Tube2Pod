@@ -233,25 +233,97 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
-  testWidgets('subscription stores the current canonical home URL', (
-    tester,
-  ) async {
-    SharedPreferences.setMockInitialValues({
-      'home_public_origin': 'https://new.example',
-      'home_feed_origins': ['https://old.example', 'https://new.example'],
-    });
-    await HttpOverrides.runZoned(() async {
-      await tester.pumpWidget(const Tube2PodApp());
-      await tester.pumpAndSettle();
-      final dynamic state = tester.state(find.byType(Home));
-      await (state.subscribe(oldUrl) as Future<void>);
-      final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getStringList('subscribed_feed_urls'), [
-        'https://new.example/feed.xml',
-      ]);
-      await tester.pumpWidget(const SizedBox.shrink());
-    }, createHttpClient: (_) => FixtureClient());
-  });
+  testWidgets(
+    'adding a live direct feed keeps its URL despite stale home history',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      const a = 'https://192.0.2.1';
+      const b = 'https://192.0.2.2';
+      final transport = FakeTransport()
+        ..publicOrigin = b
+        ..previousOrigins = [a];
+      final controller = ConnectionController(
+        transport: transport,
+        storage: MemoryStorage(),
+        discover: () async => [],
+      );
+      await controller.pair(
+        PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
+      );
+      await HttpOverrides.runZoned(() async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Home(
+              mode: ThemeMode.system,
+              onMode: (_) {},
+              connection: controller,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(controller.publicOrigin, b);
+        await tester.tap(find.text('Show').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Dán link RSS'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), '$a/feed.xml');
+        await tester.tap(find.text('Thêm show'));
+        await tester.pumpAndSettle();
+        expect(find.text('Show thật'), findsOneWidget);
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getInt('notify_rev'), isNull);
+        expect(prefs.getStringList('subscribed_feed_urls'), ['$a/feed.xml']);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, createHttpClient: (_) => AddressFeedClient());
+    },
+  );
+  testWidgets(
+    'adding a feed reconciles an address change observed during the fetch',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final transport = FakeTransport()..publicOrigin = 'https://old.example';
+      final controller = ConnectionController(
+        transport: transport,
+        storage: MemoryStorage(),
+        discover: () async => [],
+      );
+      await controller.pair(
+        PairEnvelopeV1('home', Uri.parse('https://home'), 'AQ', 'ticket'),
+      );
+      slowFeed = Completer<void>();
+      addTearDown(() => slowFeed = null);
+      final requests = <String>[];
+      await HttpOverrides.runZoned(() async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Home(
+              mode: ThemeMode.system,
+              onMode: (_) {},
+              connection: controller,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final dynamic state = tester.state(find.byType(Home));
+        final adding = state.subscribe(oldUrl) as Future<void>;
+        await tester.pump();
+        expect(requests, [oldUrl]);
+        transport
+          ..previousOrigins = ['https://old.example']
+          ..publicOrigin = 'https://new.example';
+        await controller.reconnect();
+        slowFeed!.complete();
+        await adding;
+        await tester.pumpAndSettle();
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getStringList('subscribed_feed_urls'), [
+          'https://new.example/feed.xml',
+        ]);
+        expect(requests, [oldUrl, 'https://new.example/feed.xml']);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, createHttpClient: (_) => CountingClient(requests));
+    },
+  );
   for (final outage in [false, true]) {
     testWidgets(
       'paired RSS fallback repairs links and playback (no-origin outage: $outage)',
