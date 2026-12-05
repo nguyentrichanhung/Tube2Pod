@@ -381,11 +381,8 @@ pub async fn detail(
             can_enable,
             feed_url,
             change: state
-                .sharing
-                .status()
-                .change
-                .as_ref()
-                .map(super::sharing::change_notice),
+                .address_change()
+                .map(|(source, change)| super::sharing::change_notice(source, &change)),
             cover_url,
             selectable: false,
             show_column: false,
