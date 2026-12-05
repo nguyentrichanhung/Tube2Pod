@@ -342,7 +342,20 @@ pub async fn publish(
         Err(error) => return Delivery::Failed(format!("read notify channels: {}", error.kind())),
     };
     let mut failure = None;
-    for (_, channel) in channels {
+    for (id, channel) in channels {
+        let _guard = DEVICE_CHANNEL_LOCK.lock().await;
+        match existing_channel(&match channel_path(data_dir, &id) {
+            Ok(path) => path,
+            Err(error) => {
+                return Delivery::Failed(format!("read notify channel: {}", error.kind()))
+            }
+        }) {
+            Ok(Some(current)) if current == channel => {}
+            Ok(_) => continue,
+            Err(error) => {
+                return Delivery::Failed(format!("read notify channel: {}", error.kind()))
+            }
+        }
         let mut url = ntfy.clone();
         match url.path_segments_mut() {
             Ok(mut path) => {
@@ -683,6 +696,47 @@ mod tests {
                 .unwrap();
             assert_eq!(open(&channel, body), Some(payload()));
         }
+    }
+
+    #[tokio::test]
+    async fn revoked_queued_channel_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        channel_for(dir.path(), "phone").unwrap();
+        channel_for(dir.path(), "tablet").unwrap();
+        let queued = channels(dir.path()).unwrap().pop().unwrap();
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server_release = release.clone();
+        let app = Router::new().route(
+            "/{topic}",
+            post(move |AxumPath(topic): AxumPath<String>| {
+                let tx = started_tx.clone();
+                let release = server_release.clone();
+                async move {
+                    tx.send(topic).unwrap();
+                    release.notified().await;
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let path = dir.path().to_owned();
+        let task =
+            tokio::spawn(async move { publish(&local_client(), &url, &path, &payload()).await });
+        assert_ne!(started_rx.recv().await.unwrap(), queued.1.topic);
+        let path = dir.path().to_owned();
+        let revoker = tokio::spawn(async move {
+            let _guard = DEVICE_CHANNEL_LOCK.lock().await;
+            remove_channel(&path, &queued.0).unwrap();
+        });
+        tokio::task::yield_now().await;
+        release.notify_one();
+        revoker.await.unwrap();
+        assert_eq!(task.await.unwrap(), Delivery::Delivered);
+        assert!(started_rx.try_recv().is_err());
+        server.abort();
     }
 
     #[tokio::test]
