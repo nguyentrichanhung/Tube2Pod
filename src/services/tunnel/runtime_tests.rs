@@ -550,7 +550,26 @@ async fn disable_stops_process_and_clears_public_origin() {
 }
 
 #[tokio::test]
-async fn forget_removes_tunnel_settings_and_dir() {
+async fn saved_tunnel_does_not_start_with_configured_public_origin() {
+    let mut f = Fixture::new(false).await;
+    Arc::make_mut(&mut f.state.cfg).public_base_url =
+        Some("https://custom.example".parse().unwrap());
+    settings::set(&f.state.pool, "tunnel_enabled", "1")
+        .await
+        .unwrap();
+    f.state
+        .tunnel
+        .start_if_enabled(f.state.clone())
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(f.launcher.starts.load(SeqCst), 0);
+    assert!(f.revs().is_empty());
+    assert!(!f.state.tunnel.status().enabled);
+}
+
+#[tokio::test]
+async fn forget_preserves_revision_for_enrolled_devices() {
     let f = Fixture::new(false).await;
     let home = f.dir.path().join("tunnel");
     std::fs::create_dir(&home).unwrap();
@@ -573,7 +592,21 @@ async fn forget_removes_tunnel_settings_and_dir() {
         .fetch_one(&f.state.pool)
         .await
         .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(count, 1);
+    assert_eq!(
+        settings::get(&f.state.pool, "tunnel_rev")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("1")
+    );
+    let next = url::Url::parse("https://next.trycloudflare.com").unwrap();
+    assert!(matches!(
+        super::registry::commit_origin(&f.state.pool, &next)
+            .await
+            .unwrap(),
+        super::registry::Commit::Changed { rev: 2, .. }
+    ));
     assert_eq!(
         settings::get(&f.state.pool, "tunnelWithoutUnderscore")
             .await

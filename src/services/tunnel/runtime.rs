@@ -105,6 +105,9 @@ impl Runtime {
             Self::stop_worker(&mut worker).await;
         }
         let AppState { pool, cfg, .. } = state;
+        if !enable && cfg.public_base_url.is_some() {
+            return Ok(());
+        }
         if !enable && settings::get(&pool, "tunnel_enabled").await?.as_deref() != Some("1") {
             return Ok(());
         }
@@ -170,7 +173,7 @@ impl Runtime {
     pub async fn forget(&self, pool: &SqlitePool, data_dir: &Path) -> AppResult<()> {
         let mut worker = self.transition.lock().await;
         self.disable_locked(pool, &mut worker).await?;
-        sqlx::query("DELETE FROM settings WHERE key GLOB 'tunnel_*'")
+        sqlx::query("DELETE FROM settings WHERE key GLOB 'tunnel_*' AND key != 'tunnel_rev'")
             .execute(pool)
             .await?;
         *self.meta.write().unwrap() = Metadata::default();
