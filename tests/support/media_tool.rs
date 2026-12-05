@@ -23,6 +23,12 @@ fn main() {
         "ok" => println!("fixture 1"),
         "fail" => std::process::exit(7),
         "probe" | "metadata" | "print" => println!("{}", get("output").unwrap()),
+        "quicktunnel-fail" => {
+            use std::io::Write;
+            let output = fs::read(executable.with_extension("stderr")).unwrap();
+            std::io::stderr().write_all(&output).unwrap();
+            std::process::exit(1);
+        }
         "quicktunnel" => {
             use std::io::{BufRead, BufReader, Write};
             let environment =

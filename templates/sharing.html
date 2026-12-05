@@ -20,6 +20,7 @@
     <div class="stack">
       <h2>Qua tunnel — không cần cấu hình router</h2>
       <p>{{ tunnel_state }}</p>
+      {% if let Some(message) = tunnel_notice %}<p role="status">{{ message }}</p>{% endif %}
       {% if let Some(origin) = tunnel_origin %}<label>Địa chỉ công khai<input readonly value="{{ origin }}" onclick="this.select()"></label>{% endif %}
       <p>Feed, MP3 và ảnh bìa sẽ đi qua Cloudflare; Cloudflare không cam kết dịch vụ này và có thể giới hạn audio; mỗi lần địa chỉ đổi bạn phải theo dõi lại trong Apple Podcasts</p>
       {% if tunnel_enabled %}<form method="post" action="/settings/sharing/tunnel/disable"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="btn" type="submit">Tắt tunnel</button></form>

@@ -115,6 +115,7 @@ struct SharingTemplate {
     csrf: String,
     tunnel_enabled: bool,
     tunnel_state: &'static str,
+    tunnel_notice: Option<String>,
     tunnel_origin: Option<String>,
     events: Vec<String>,
     configured_origin: Option<String>,
@@ -209,6 +210,21 @@ async fn render(
         TunnelState::Reconnecting { .. } => "Đang kết nối lại",
         TunnelState::Unavailable => "Không chia sẻ được",
     };
+    let tunnel_notice = match tunnel.state {
+        TunnelState::Reconnecting { retry_at } => {
+            tunnel
+                .last_error
+                .map(|reason| match DateTime::from_timestamp(retry_at, 0) {
+                    Some(at) => format!(
+                        "{reason} Tube2Pod sẽ thử lại lúc {}.",
+                        at.with_timezone(&Local).format("%H:%M")
+                    ),
+                    None => reason,
+                })
+        }
+        TunnelState::Unavailable => tunnel.last_error,
+        _ => None,
+    };
     let events = crate::db::publish_events::recent(&state.pool, 5)
         .await?
         .into_iter()
@@ -283,6 +299,7 @@ async fn render(
             csrf: token.0,
             tunnel_enabled: tunnel.enabled,
             tunnel_state,
+            tunnel_notice,
             tunnel_origin: if tunnel.state == TunnelState::Online {
                 tunnel.origin.map(|url| url.to_string())
             } else {

@@ -411,15 +411,20 @@ impl Supervisor {
                     (Some(process), failure)
                 }
                 Ok(None) => break,
-                Err(error) if error.is::<ExitedBeforeDiscovery>() => {
-                    (None, Some(disconnected(Err(error), false)))
-                }
                 Err(error) => {
-                    tracing::warn!(%error, "could not launch cloudflared");
-                    (
-                        None,
-                        Some(Failure::Unavailable("Không thể khởi động tunnel.")),
-                    )
+                    let failure = if let Some(exit) = error.downcast_ref::<ExitedBeforeDiscovery>()
+                    {
+                        Failure::Disconnected {
+                            stable: false,
+                            error: exit
+                                .provisioning
+                                .map_or(PROCESS_STOPPED, |failure| failure.reason()),
+                        }
+                    } else {
+                        tracing::warn!(%error, "could not launch cloudflared");
+                        Failure::Unavailable("Không thể khởi động tunnel.")
+                    };
+                    (None, Some(failure))
                 }
             };
             let mut retry = None;
@@ -663,13 +668,15 @@ enum Failure {
     Disconnected { stable: bool, error: &'static str },
 }
 
+const PROCESS_STOPPED: &str = "Tiến trình tunnel đã dừng.";
+
 fn disconnected(result: anyhow::Result<()>, stable: bool) -> Failure {
     if let Err(error) = result {
         tracing::warn!(%error, "cloudflared stopped");
     }
     Failure::Disconnected {
         stable,
-        error: "Tiến trình tunnel đã dừng.",
+        error: PROCESS_STOPPED,
     }
 }
 

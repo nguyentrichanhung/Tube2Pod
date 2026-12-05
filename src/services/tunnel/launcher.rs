@@ -1,15 +1,19 @@
 use anyhow::{ensure, Context};
 use async_trait::async_trait;
 use std::{
+    collections::VecDeque,
     future::{pending, Future},
     net::{SocketAddr, TcpListener},
     path::PathBuf,
     process::{ExitStatus, Stdio},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    process::{Child, Command},
+    io::AsyncReadExt,
+    process::{Child, ChildStderr, Command},
     sync::watch,
+    task::JoinHandle,
     time,
 };
 use url::Url;
@@ -64,8 +68,49 @@ pub(super) async fn stop_requested(mut stop: watch::Receiver<bool>) {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("cloudflared exited before receiving a hostname: {0}")]
-pub(super) struct ExitedBeforeDiscovery(ExitStatus);
+#[error("cloudflared exited before receiving a hostname: {status}")]
+pub(super) struct ExitedBeforeDiscovery {
+    status: ExitStatus,
+    pub provisioning: Option<ProvisioningFailure>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ProvisioningFailure {
+    RateLimited,
+    Other,
+}
+
+impl ProvisioningFailure {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::RateLimited => "Cloudflare tạm từ chối cấp địa chỉ (giới hạn tần suất).",
+            Self::Other => "Cloudflare chưa cấp được địa chỉ công khai.",
+        }
+    }
+
+    fn from_stderr(stderr: &str) -> Option<Self> {
+        let stderr = stderr.to_ascii_lowercase();
+        if stderr
+            .split("quick tunnel provisioning failed with status ")
+            .skip(1)
+            .any(|rest| rest.split(|c: char| !c.is_ascii_digit()).next() == Some("429"))
+        {
+            Some(Self::RateLimited)
+        } else if [
+            "quick tunnel provisioning failed",
+            "failed to request quick tunnel",
+            "failed to read quick tunnel response",
+            "failed to unmarshal quick tunnel response",
+        ]
+        .iter()
+        .any(|message| stderr.contains(message))
+        {
+            Some(Self::Other)
+        } else {
+            None
+        }
+    }
+}
 
 impl Cloudflared {
     async fn launch(
@@ -108,6 +153,8 @@ impl Cloudflared {
                 &format!("http://{}", self.target),
                 "--metrics",
                 &metrics.to_string(),
+                "--loglevel",
+                "info",
             ])
             .env("HOME", &home)
             .env("USERPROFILE", &home)
@@ -115,7 +162,7 @@ impl Cloudflared {
             .current_dir(home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
@@ -124,8 +171,10 @@ impl Cloudflared {
             _ = &mut stop => return Ok(None),
             _ = std::future::ready(()) => {},
         }
-        let child = command.spawn().context("spawn cloudflared")?;
+        let mut child = command.spawn().context("spawn cloudflared")?;
+        let stderr = StderrCapture::new(child.stderr.take().expect("piped cloudflared stderr"));
         let mut process = Process {
+            stderr,
             #[cfg(unix)]
             group: child
                 .id()
@@ -136,7 +185,10 @@ impl Cloudflared {
             tokio::select! {
                 biased;
                 _ = &mut stop => Ok(None),
-                result = process.child.wait() => Err(ExitedBeforeDiscovery(result?).into()),
+                result = process.child.wait() => Err(ExitedBeforeDiscovery {
+                    status: result?,
+                    provisioning: None,
+                }.into()),
                 result = discover(&client, metrics) => result.map(Some),
             }
         })
@@ -145,9 +197,21 @@ impl Cloudflared {
         .and_then(|result| result);
         match discovery {
             Ok(Some(origin)) => Ok(Some(Box::new(Tunnel { process, origin }))),
-            cancelled_or_failed => {
+            Ok(None) => {
                 process.stop().await;
-                cancelled_or_failed.map(|_| None)
+                Ok(None)
+            }
+            Err(mut error) => {
+                process.stop().await;
+                let exit = error.downcast_mut::<ExitedBeforeDiscovery>();
+                let provisioning = process
+                    .stderr
+                    .report(exit.as_ref().map(|exit| exit.status))
+                    .await;
+                if let Some(exit) = exit {
+                    exit.provisioning = provisioning;
+                }
+                Err(error)
             }
         }
     }
@@ -204,6 +268,7 @@ impl Running for Tunnel {
 
     async fn exited(&mut self) -> anyhow::Result<()> {
         let status = self.process.child.wait().await?;
+        self.process.stderr.report(Some(status)).await;
         ensure!(status.success(), "cloudflared exited: {status}");
         Ok(())
     }
@@ -213,8 +278,75 @@ impl Running for Tunnel {
     }
 }
 
+const STDERR_LIMIT: usize = 4 * 1024;
+
+#[derive(Default)]
+struct StderrTail {
+    bytes: VecDeque<u8>,
+    partial_line: bool,
+}
+
+struct StderrCapture {
+    tail: Arc<Mutex<StderrTail>>,
+    task: JoinHandle<()>,
+}
+
+impl StderrCapture {
+    fn new(mut stderr: ChildStderr) -> Self {
+        let tail = Arc::new(Mutex::new(StderrTail::default()));
+        let buffer = tail.clone();
+        let task = tokio::spawn(async move {
+            let mut chunk = [0; 1024];
+            while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
+                let mut tail = buffer.lock().unwrap();
+                let discard = (tail.bytes.len() + n).saturating_sub(STDERR_LIMIT);
+                if discard > 0 {
+                    let last_discarded = tail.bytes.drain(..discard).next_back();
+                    tail.partial_line = last_discarded != Some(b'\n');
+                }
+                tail.bytes.extend(&chunk[..n]);
+            }
+        });
+        Self { tail, task }
+    }
+
+    async fn report(&mut self, status: Option<ExitStatus>) -> Option<ProvisioningFailure> {
+        // Drain the final writes without waiting forever on an inherited pipe.
+        let _ = time::timeout(Duration::from_millis(250), &mut self.task).await;
+        self.task.abort();
+        let mut tail = self.tail.lock().unwrap();
+        let partial_line = tail.partial_line;
+        let text = String::from_utf8_lossy(tail.bytes.make_contiguous());
+        let stderr = if partial_line {
+            text.split_once('\n').map_or("", |(_, full)| full)
+        } else {
+            &text
+        };
+        let provisioning = ProvisioningFailure::from_stderr(stderr);
+        // Even at info, omit diagnostics containing paths, escapes or bare feed tokens.
+        let lines: Vec<_> = stderr
+            .lines()
+            .filter(|line| {
+                !line.contains(['/', '\\', '%'])
+                    && !line
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                        .any(|word| word.len() >= 43) // 32-byte base64url feed token
+            })
+            .collect();
+        tracing::warn!(?status, ?provisioning, stderr = ?lines, "cloudflared stopped");
+        provisioning
+    }
+}
+
+impl Drop for StderrCapture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct Process {
     child: Child,
+    stderr: StderrCapture,
     #[cfg(unix)]
     group: Option<rustix::process::Pid>,
 }

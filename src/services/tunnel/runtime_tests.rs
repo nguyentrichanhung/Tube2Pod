@@ -935,6 +935,100 @@ async fn startup_resumes_a_committed_pending_delivery() {
     f.state.tunnel.shutdown().await;
 }
 
+const RATE_LIMIT_STDERR: &str = "2026-12-05T23:35:00Z ERR quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed";
+
+fn failing_cloudflared(dir: &std::path::Path, stderr: &str) -> super::launcher::Cloudflared {
+    let binary = crate::test_tools::tool(dir, "cloudflared", "quicktunnel-fail");
+    std::fs::write(binary.with_extension("stderr"), stderr).unwrap();
+    super::launcher::Cloudflared {
+        binary,
+        target: "127.0.0.1:8401".parse().unwrap(),
+        home: dir.join("tunnel"),
+    }
+}
+
+#[tokio::test]
+async fn child_stderr_is_logged_safely_and_rate_limit_is_explained() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use chrono::{DateTime, Local};
+    use tower::ServiceExt;
+
+    let mut f = Fixture::new(false).await;
+    let log_path = f.dir.path().join("tube2pod.log");
+    // Avoid caching this callsite's interest from a parallel test with no subscriber.
+    let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::fs::File::create(&log_path).unwrap())
+            .finish(),
+    );
+    let token = "0123456789abcdef0123456789abcdef0123456789a";
+    let stderr = format!(
+        "stale stderr\n{:8192}\nstartup diagnostic\n{RATE_LIMIT_STDERR}\nERR https://example.test/feed/{token}\nERR feed token={token}\n",
+        ""
+    );
+    f.state
+        .tunnel
+        .set_launcher(Arc::new(failing_cloudflared(f.dir.path(), &stderr)));
+    f.pause();
+    f.enable().await;
+    f.event("TUNNEL_RECONNECTING", "none").await;
+
+    let status = f.state.tunnel.status();
+    let reason = "Cloudflare tạm từ chối cấp địa chỉ (giới hạn tần suất).";
+    assert_eq!(status.last_error.as_deref(), Some(reason));
+    let TunnelState::Reconnecting { retry_at } = status.state else {
+        panic!("expected a scheduled retry");
+    };
+    let time = DateTime::from_timestamp(retry_at, 0)
+        .unwrap()
+        .with_timezone(&Local)
+        .format("%H:%M");
+    let response = crate::web::admin_router(f.state.clone())
+        .oneshot(
+            Request::get("/settings/sharing")
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        html.contains(&format!("{reason} Tube2Pod sẽ thử lại lúc {time}.")),
+        "{html}"
+    );
+    assert!(!html.contains("Tunnelstore"));
+    let logs = std::fs::read_to_string(log_path).unwrap();
+    assert!(
+        logs.lines().any(|line| line.contains(" WARN ")
+            && line.contains("status 429")
+            && line.contains("Tunnelstore request failed")),
+        "{logs}"
+    );
+    assert!(logs.contains("startup diagnostic"), "{logs}");
+    assert!(
+        !logs.contains("example.test") && !logs.contains(token),
+        "{logs}"
+    );
+    assert!(
+        !logs.contains("stale stderr") && logs.len() < 2048,
+        "{logs}"
+    );
+    f.state.tunnel.shutdown().await;
+}
+
 #[cfg(unix)]
 fn script_launcher(dir: &std::path::Path, body: &str) -> super::launcher::Cloudflared {
     use std::os::unix::fs::PermissionsExt;
