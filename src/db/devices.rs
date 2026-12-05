@@ -92,6 +92,15 @@ pub async fn device_for_credential(
     )
 }
 
+pub async fn is_active(pool: &SqlitePool, device_id: &str) -> AppResult<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id = ? AND revoked = 0)")
+            .bind(device_id)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
 pub async fn authorized(pool: &SqlitePool, credential: &str) -> AppResult<bool> {
     let found: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM devices WHERE credential = ? AND revoked = 0)",

@@ -491,7 +491,7 @@ impl Supervisor {
                     if delivery.awaiting_record() {
                         None
                     } else {
-                        Some(notify::publish(&self.publisher, &self.cfg.ntfy_url, &self.cfg.data_dir, &delivery.payload).await)
+                        Some(notify::publish(&self.publisher, &self.cfg.ntfy_url, &self.cfg.data_dir, &self.pool, &delivery.payload).await)
                     }
                 } => result,
             };

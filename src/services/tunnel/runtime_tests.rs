@@ -114,6 +114,12 @@ impl Fixture {
             tasks.push(public);
             origins.push(second);
         }
+        sqlx::query(
+            "INSERT INTO devices (id, label, credential) VALUES ('phone', 'Phone', 'fixture')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
         let channel = Arc::new(notify::channel_for(dir.path(), "phone").unwrap());
         let sink = endpoints.clone();
         let (ntfy, ntfy_task) = serve(Router::new().route(

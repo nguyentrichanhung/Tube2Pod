@@ -4,6 +4,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
 use std::{
     fs,
     io::{self, BufReader},
@@ -24,7 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
 };
 
-// Serialize credential checks and channel creation with device revocation.
+// Order channel provisioning and each authorized POST against owner revocation.
 pub(crate) static DEVICE_CHANNEL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +335,7 @@ pub async fn publish(
     client: &reqwest::Client,
     ntfy: &Url,
     data_dir: &Path,
+    pool: &SqlitePool,
     payload: &Payload,
 ) -> Delivery {
     let channels = match channels(data_dir) {
@@ -342,8 +344,22 @@ pub async fn publish(
         Err(error) => return Delivery::Failed(format!("read notify channels: {}", error.kind())),
     };
     let mut failure = None;
+    let mut delivered = false;
     for (id, channel) in channels {
         let _guard = DEVICE_CHANNEL_LOCK.lock().await;
+        match crate::db::devices::is_active(pool, &id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(error) = remove_channel(data_dir, &id) {
+                    failure
+                        .get_or_insert_with(|| format!("remove notify channel: {}", error.kind()));
+                }
+                continue;
+            }
+            Err(_) => {
+                return Delivery::Failed("could not check notify device authorization".into())
+            }
+        }
         match existing_channel(&match channel_path(data_dir, &id) {
             Ok(path) => path,
             Err(error) => {
@@ -370,14 +386,21 @@ pub async fn publish(
             .send()
             .await
         {
-            Ok(response) if response.status().is_success() => continue,
+            Ok(response) if response.status().is_success() => {
+                delivered = true;
+                continue;
+            }
             Ok(response) => format!("ntfy returned HTTP {}", response.status().as_u16()),
             // A reqwest error can include the URL, which contains the secret topic.
             Err(_) => "ntfy request failed".into(),
         };
         failure.get_or_insert(error);
     }
-    failure.map_or(Delivery::Delivered, Delivery::Failed)
+    match failure {
+        Some(error) => Delivery::Failed(error),
+        None if delivered => Delivery::Delivered,
+        None => Delivery::NoDevices,
+    }
 }
 
 mod key_base64 {
@@ -676,14 +699,29 @@ mod tests {
         .unwrap()
     }
 
+    async fn active_devices(ids: &[&str]) -> SqlitePool {
+        let pool = crate::db::test_pool().await;
+        for id in ids {
+            sqlx::query("INSERT INTO devices (id, label, credential) VALUES (?, ?, ?)")
+                .bind(id)
+                .bind(id)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool
+    }
+
     #[tokio::test]
     async fn publish_posts_to_every_device_topic() {
         let (url, posts, server) = fake_ntfy(StatusCode::CREATED).await;
         let dir = tempfile::tempdir().unwrap();
         let a = channel_for(dir.path(), "phone").unwrap();
         let b = channel_for(dir.path(), "tablet").unwrap();
+        let pool = active_devices(&["phone", "tablet"]).await;
         assert_eq!(
-            publish(&local_client(), &url, dir.path(), &payload()).await,
+            publish(&local_client(), &url, dir.path(), &pool, &payload()).await,
             Delivery::Delivered
         );
         server.abort();
@@ -699,44 +737,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoked_queued_channel_is_not_sent() {
+    async fn publish_removes_intact_orphan_and_revoked_channels_without_sending() {
+        use crate::db::{devices, test_pool};
+        let (url, posts, server) = fake_ntfy(StatusCode::CREATED).await;
         let dir = tempfile::tempdir().unwrap();
-        channel_for(dir.path(), "phone").unwrap();
-        channel_for(dir.path(), "tablet").unwrap();
-        let queued = channels(dir.path()).unwrap().pop().unwrap();
-        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
-        let release = Arc::new(tokio::sync::Notify::new());
-        let server_release = release.clone();
-        let app = Router::new().route(
-            "/{topic}",
-            post(move |AxumPath(topic): AxumPath<String>| {
-                let tx = started_tx.clone();
-                let release = server_release.clone();
-                async move {
-                    tx.send(topic).unwrap();
-                    release.notified().await;
-                    StatusCode::NO_CONTENT
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let path = dir.path().to_owned();
-        let task =
-            tokio::spawn(async move { publish(&local_client(), &url, &path, &payload()).await });
-        assert_ne!(started_rx.recv().await.unwrap(), queued.1.topic);
-        let path = dir.path().to_owned();
-        let revoker = tokio::spawn(async move {
-            let _guard = DEVICE_CHANNEL_LOCK.lock().await;
-            remove_channel(&path, &queued.0).unwrap();
-        });
-        tokio::task::yield_now().await;
-        release.notify_one();
-        revoker.await.unwrap();
-        assert_eq!(task.await.unwrap(), Delivery::Delivered);
-        assert!(started_rx.try_recv().is_err());
+        let pool = test_pool().await;
+        let (ticket, _) = devices::issue(&pool, 0).await.unwrap();
+        let device = devices::redeem(&pool, &ticket, "phone", 1).await.unwrap();
+        channel_for(dir.path(), &device.device_id).unwrap();
+        channel_for(dir.path(), "orphan").unwrap();
+        // Model a stale channel store that was restored independently of the database.
+        devices::revoke(&pool, &device.device_id).await.unwrap();
+        let result = publish(&local_client(), &url, dir.path(), &pool, &payload()).await;
         server.abort();
+        assert_eq!(result, Delivery::NoDevices);
+        assert!(posts.lock().unwrap().is_empty());
+        assert!(channels(dir.path()).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -745,7 +761,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let a = channel_for(dir.path(), "phone").unwrap();
         let b = channel_for(dir.path(), "tablet").unwrap();
-        let result = publish(&local_client(), &url, dir.path(), &payload()).await;
+        let pool = active_devices(&["phone", "tablet"]).await;
+        let result = publish(&local_client(), &url, dir.path(), &pool, &payload()).await;
         server.abort();
         let Delivery::Failed(error) = result else {
             panic!("expected delivery failure, got {result:?}")
@@ -779,7 +796,8 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let dir = tempfile::tempdir().unwrap();
         channel_for(dir.path(), "phone").unwrap();
-        let result = publish(&local_client(), &url, dir.path(), &payload()).await;
+        let pool = active_devices(&["phone"]).await;
+        let result = publish(&local_client(), &url, dir.path(), &pool, &payload()).await;
         server.abort();
         assert_eq!(result, Delivery::Failed("ntfy returned HTTP 303".into()));
         assert_eq!(requests.load(Ordering::Relaxed), 0);
@@ -789,8 +807,9 @@ mod tests {
     async fn publish_without_channels_returns_no_devices() {
         let (url, posts, server) = fake_ntfy(StatusCode::CREATED).await;
         let dir = tempfile::tempdir().unwrap();
+        let pool = active_devices(&[]).await;
         assert_eq!(
-            publish(&local_client(), &url, dir.path(), &payload()).await,
+            publish(&local_client(), &url, dir.path(), &pool, &payload()).await,
             Delivery::NoDevices
         );
         server.abort();

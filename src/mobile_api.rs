@@ -551,45 +551,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notify_revocation_removes_channel_before_next_delivery() {
+    async fn owner_revocation_during_publish_skips_the_queued_device_even_with_its_channel() {
         use crate::services::notify::{self, Delivery, Payload};
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+        use tokio::sync::{mpsc, Notify};
+
         let (dir, state, token) = fixture().await;
         let (ticket, _) = devices::issue(&state.app.pool, 2).await.unwrap();
-        let active = devices::redeem(&state.app.pool, &ticket, "tablet", 3)
+        let tablet = devices::redeem(&state.app.pool, &ticket, "tablet", 3)
             .await
             .unwrap();
-        async fn provision(state: &MobileState, token: &str) -> Value {
-            let response = router(state.clone(), RouteKind::Lan)
-                .oneshot(request("GET", "/v1/notify", token, ""))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            serde_json::from_slice(
-                &axum::body::to_bytes(response.into_body(), 4096)
-                    .await
-                    .unwrap(),
-            )
+        let phone = devices::device_for_credential(&state.app.pool, &token)
+            .await
             .unwrap()
-        }
-        let revoked = provision(&state, &token).await;
-        let active_channel = provision(&state, &active.credential).await;
-        let id: String = sqlx::query_scalar("SELECT id FROM devices WHERE credential = ?")
-            .bind(&token)
-            .fetch_one(&state.app.pool)
-            .await
             .unwrap();
-        let path = dir.path().join("notify").join(format!("{id}.json"));
-        assert!(path.exists());
-        assert_eq!(revoke_device(&state, &id).await.status(), StatusCode::OK);
-        assert!(!path.exists());
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let devices = [phone, tablet.device_id].map(|id| {
+            let channel = notify::channel_for(dir.path(), &id).unwrap();
+            (channel.topic, id)
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let release = Arc::new(Notify::new());
+        let server_release = release.clone();
+        let first = Arc::new(AtomicBool::new(true));
         let app = Router::new().route(
             "/{topic}",
             post(move |Path(topic): Path<String>| {
                 let tx = tx.clone();
+                let release = server_release.clone();
+                let hold = first.swap(false, Ordering::Relaxed);
                 async move {
                     tx.send(topic).unwrap();
+                    if hold {
+                        release.notified().await;
+                    }
                     StatusCode::NO_CONTENT
                 }
             }),
@@ -599,25 +596,46 @@ mod tests {
             .parse()
             .unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = notify::publisher_client(reqwest::Client::builder().no_proxy()).unwrap();
-        let result = notify::publish(
-            &client,
-            &url,
-            dir.path(),
-            &Payload {
-                v: 1,
-                rev: 1,
-                origin: "https://example.test".into(),
-                issued_at: 0,
-            },
-        )
-        .await;
-        assert_eq!(result, Delivery::Delivered);
-        let topic = rx.try_recv().unwrap();
-        assert_eq!(topic, active_channel["topic"].as_str().unwrap());
-        assert_ne!(topic, revoked["topic"].as_str().unwrap());
-        assert!(rx.try_recv().is_err());
+        let path = dir.path().to_owned();
+        let pool = state.app.pool.clone();
+        let send = tokio::spawn(async move {
+            let client = notify::publisher_client(reqwest::Client::builder().no_proxy()).unwrap();
+            notify::publish(
+                &client,
+                &url,
+                &path,
+                &pool,
+                &Payload {
+                    v: 1,
+                    rev: 1,
+                    origin: "https://example.test".into(),
+                    issued_at: 0,
+                },
+            )
+            .await
+        });
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, id) = devices.iter().find(|(topic, _)| topic != &first).unwrap();
+        let channel = dir.path().join("notify").join(format!("{id}.json"));
+        let backup = dir.path().join("channel-backup");
+        std::fs::copy(&channel, &backup).unwrap();
+
+        let mut revoke = std::pin::pin!(revoke_device(&state, id));
+        assert!(futures_util::poll!(&mut revoke).is_pending()); // Queue behind the first POST.
+        release.notify_one();
+        assert_eq!(revoke.await.status(), StatusCode::OK);
+        assert!(!channel.exists());
+        // Restore the identical file before the queued send gets another poll.
+        std::fs::rename(backup, &channel).unwrap();
+
+        assert_eq!(send.await.unwrap(), Delivery::Delivered);
         server.abort();
+        assert!(rx.try_recv().is_err());
+        assert!(!channel.exists());
+        assert!(!devices::is_active(&state.app.pool, id).await.unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
