@@ -1,0 +1,2 @@
+# <ảnh>: x,y,w,h — vùng được tô trắng
+09-feed.png: 430,445,452,30
