@@ -5,18 +5,19 @@ document.querySelectorAll('[data-copy]').forEach((button) => {
   let timer;
   input.addEventListener('click', () => input.select());
   button.addEventListener('click', async () => {
+    let copied = false;
     if (navigator.clipboard && navigator.clipboard.writeText) {
       try {
         await navigator.clipboard.writeText(input.value);
+        copied = true;
       } catch {
         input.select();
-        return;
       }
     } else {
       input.select();
     }
     clearTimeout(timer);
-    button.textContent = 'Đã sao chép';
+    button.textContent = copied ? 'Đã sao chép' : 'Hãy sao chép thủ công';
     timer = setTimeout(() => { button.textContent = label; }, 2000);
   });
 });

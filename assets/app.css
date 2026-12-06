@@ -281,6 +281,7 @@ progress.progress-native::-moz-progress-bar { background:var(--accent); border-r
 .sharing-modes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
 .sharing-mode.is-active { border:2px solid var(--accent); }
 .sharing-steps { list-style:none; padding:0; }
+.sharing-steps [aria-current="step"] { font-weight:700; color:var(--accent); }
 .sharing-url { display:flex; gap:8px; min-width:0; }
 .sharing-url input { flex:1; font-family:ui-monospace,monospace; text-overflow:ellipsis; }
 .sharing-warning { color:var(--muted); border-left:3px solid var(--line-strong); padding-left:12px; }

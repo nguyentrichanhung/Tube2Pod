@@ -956,6 +956,80 @@ mod tests {
         server.abort();
     }
 
+    struct FailingLauncher {
+        reconnect: bool,
+        origin: url::Url,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::services::tunnel::launcher::Launcher for FailingLauncher {
+        async fn start(
+            &self,
+        ) -> anyhow::Result<Box<dyn crate::services::tunnel::launcher::Running>> {
+            if self.reconnect {
+                Ok(Box::new(ExitedProcess(self.origin.clone())))
+            } else {
+                anyhow::bail!("launcher failed")
+            }
+        }
+    }
+
+    struct ExitedProcess(url::Url);
+
+    #[async_trait::async_trait]
+    impl crate::services::tunnel::launcher::Running for ExitedProcess {
+        fn origin(&self) -> &url::Url {
+            &self.0
+        }
+        async fn exited(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn stop(self: Box<Self>) {}
+    }
+
+    #[tokio::test]
+    async fn failed_tunnel_states_show_warning_and_notice_without_address() {
+        use crate::services::tunnel::runtime::TunnelState;
+        for reconnect in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = app(dir.path(), None).await;
+            let origin = url::Url::parse("https://hidden.example.com").unwrap();
+            state
+                .tunnel
+                .set_launcher(std::sync::Arc::new(FailingLauncher {
+                    reconnect,
+                    origin: origin.clone(),
+                }));
+            state.tunnel.enable(state.clone()).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let status = state.tunnel.status();
+                    if matches!(status.state, TunnelState::Reconnecting { .. }) && reconnect
+                        || status.state == TunnelState::Unavailable && !reconnect
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let notice = state.tunnel.status().last_error.unwrap();
+            let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+            assert!(html.contains("sharing-band sharing-band--warn"));
+            assert!(html.contains(if reconnect {
+                "Tunnel đang kết nối lại"
+            } else {
+                "Tunnel không chia sẻ được"
+            }));
+            assert!(html.contains(&format!("<p role=\"status\">{notice}")));
+            assert!(!html.contains(origin.as_str()));
+            assert!(!html.contains("id=\"tunnel-url\""));
+            assert!(!html.contains("data-copy=\"tunnel-url\""));
+            state.tunnel.shutdown().await;
+        }
+    }
+
     #[tokio::test]
     async fn feed_page_shows_tunnel_change_notice() {
         let dir = tempfile::tempdir().unwrap();
