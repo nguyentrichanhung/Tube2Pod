@@ -23,7 +23,7 @@ case "$1" in
         chmod 755 "$stage/usr/bin/tube2pod"
         cat > "$stage/DEBIAN/control" <<CONTROL
 Package: tube2pod
-Version: 0.3.0
+Version: 0.4.0
 Architecture: amd64
 Maintainer: Tube2Pod contributors
 Depends: ${depends}, xdg-utils
@@ -62,12 +62,12 @@ LAUNCH
 <key>CFBundleDisplayName</key><string>Tube2Pod</string>
 <key>CFBundleExecutable</key><string>launch</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
 </dict></plist>
 PLIST
         mkdir "$stage/resources"
         printf '%s\n' '<html><body><h2>Mở Tube2Pod từ Applications để hoàn tất thiết lập.</h2><p>Open Tube2Pod from Applications to finish setup.</p></body></html>' > "$stage/resources/conclusion.html"
-        pkgbuild --root "$stage/payload" --identifier org.tube2pod.desktop --version 0.3.0 --install-location / "$stage/component.pkg"
+        pkgbuild --root "$stage/payload" --identifier org.tube2pod.desktop --version 0.4.0 --install-location / "$stage/component.pkg"
         cat > "$stage/distribution.xml" <<'XML'
 <?xml version="1.0" encoding="UTF-8"?>
 <installer-gui-script minSpecVersion="1">
@@ -76,7 +76,7 @@ PLIST
 <options customize="never" require-scripts="false"/>
 <choices-outline><line choice="default"/></choices-outline>
 <choice id="default" visible="false"><pkg-ref id="org.tube2pod.desktop"/></choice>
-<pkg-ref id="org.tube2pod.desktop" version="0.3.0">component.pkg</pkg-ref>
+<pkg-ref id="org.tube2pod.desktop" version="0.4.0">component.pkg</pkg-ref>
 </installer-gui-script>
 XML
         mkdir "$stage/packages"
