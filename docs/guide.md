@@ -158,7 +158,7 @@ Mở **[http://localhost:8402](http://localhost:8402)** trên máy chạy server
 <a id="usage"></a>
 ## Tạo và chia sẻ podcast
 
-1. Mở **Cài đặt**: nhập tên/email chủ sở hữu và giới hạn thời lượng nguồn.
+1. Mở **Cài đặt**: nhập tên/email chủ sở hữu và giới hạn thời lượng nguồn. Giới hạn độ dài video: 30–1440 phút. Video dài hơn sẽ bị từ chối và không tự thử lại.
 2. Mở **Show**: tạo show, điền mô tả/ngôn ngữ/danh mục và kiểm tra ảnh bìa.
 3. Mở **Tạo tập**: dán URL YouTube có quyền sử dụng, chọn show, chờ preview và chọn bản audio.
 4. Nhấn **Tạo tập**, theo dõi hàng đợi; khi **Sẵn sàng**, mở tập để nghe thử.
@@ -169,7 +169,7 @@ Ghép điện thoại trong cùng Wi-Fi: **Kết nối → Tạo mã ghép cặp
 
 ## Chia sẻ qua tunnel
 
-Trong **Cài đặt → Chia sẻ ra Internet**, chọn **Qua tunnel — không cần cấu hình router**, xác nhận và bật chia sẻ. Chỉ một chế độ được bật: tunnel, IP trực tiếp hoặc tắt; bật một chế độ sẽ tắt chế độ kia. Tube2Pod tải và giám sát cloudflared, chỉ chuyển tiếp tới public router `http://<BIND_PUBLIC>` (mặc định `127.0.0.1:8401`), không đưa admin, owner hay API mobile qua tunnel.
+Trong **Cài đặt → Chia sẻ ra Internet**, chọn **Qua tunnel** → **Bật tunnel**, xác nhận và bật chia sẻ. Chỉ một chế độ được bật: tunnel, IP trực tiếp hoặc tắt; bật một chế độ sẽ tắt chế độ kia. Tube2Pod tải và giám sát cloudflared, chỉ chuyển tiếp tới public router `http://<BIND_PUBLIC>` (mặc định `127.0.0.1:8401`), không đưa admin, owner hay API mobile qua tunnel.
 
 Thông báo đổi địa chỉ qua ntfy được mã hoá và cần bản cập nhật app Tube2Pod trên điện thoại (phát hành riêng). Để nhận thông báo, ghép điện thoại cùng Wi-Fi/LAN: vào **Kết nối → Tạo mã ghép cặp**, rồi quét QR bằng app (mỗi thiết bị một QR mới). Thông báo không đảm bảo tức thì.
 
@@ -180,13 +180,13 @@ Cấu hình tuỳ chọn: `NTFY_URL` mặc định `https://ntfy.sh`; `CLOUDFLAR
 <a id="https"></a>
 ## Chia sẻ HTTPS bằng IP nhà
 
-Mở **Cài đặt → Chia sẻ ra Internet**, rồi bấm **Bật chia sẻ**. Tube2Pod sẽ mở cổng 443 trên router và công khai feed, file MP3 và ảnh bìa qua IP nhà bạn. Tube2Pod dùng UPnP mở TCP 443 với lease 1 giờ, tự làm mới, đồng thời xin và gia hạn chứng chỉ HTTPS.
+Mở **Cài đặt → Chia sẻ ra Internet**, rồi bấm **Qua IP nhà** → **Bật chia sẻ qua IP nhà**. Tube2Pod sẽ mở cổng 443 trên router và công khai feed, file MP3 và ảnh bìa qua IP nhà bạn. Tube2Pod dùng UPnP mở TCP 443 với lease 1 giờ, tự làm mới, đồng thời xin và gia hạn chứng chỉ HTTPS.
 
 Nếu router không hỗ trợ UPnP hoặc không tự mở được cổng, chuyển tiếp TCP `443 → <IP LAN>:8443` trên router (nếu đổi `BIND_SHARING`, dùng cổng tương ứng). Cho phép qua tường lửa; không chuyển tiếp 8400–8403 ra Internet. Bấm **Kiểm tra lại** sau khi cấu hình. Nếu máy có IP công khai trực tiếp, mở cổng 443 trên tường lửa và chuyển về cổng chia sẻ.
 
 Bật feed và kiểm tra feed, ảnh bìa, phát và tua MP3 từ 4G/5G hoặc mạng ngoài nhà. Wi-Fi nhà có thể không mở được link công khai nếu router thiếu NAT loopback; localhost không chứng minh truy cập Internet. CGNAT hoặc hai lớp NAT có thể ngăn kết nối vào; hỏi nhà mạng về IPv4 công khai. Cảnh báo IP lệch có thể do VPN và không tự nó chặn xin chứng chỉ.
 
-Khi IP đổi, link cũ không còn dùng được: gửi link mới cho người nghe. App mobile tự cập nhật các feed của máy nhà khi kết nối lại. Khi nâng cấp từ chia sẻ bằng tên miền cũ, chia sẻ tích hợp sẽ tắt; hãy bấm **Bật chia sẻ** lại và gửi link mới cho người nghe. Link Duck DNS cũ sẽ không còn dùng được và bạn có thể xoá tên miền phụ cũ. Sao lưu toàn bộ thư mục dữ liệu chứa khoá chứng chỉ, nên giữ bản sao riêng tư; sao lưu SQLite không chứa các khoá này.
+Khi IP đổi, link cũ không còn dùng được: gửi link mới cho người nghe. App mobile tự cập nhật các feed của máy nhà khi kết nối lại. Khi nâng cấp từ chia sẻ bằng tên miền cũ, chia sẻ tích hợp sẽ tắt; hãy bấm **Qua IP nhà** → **Bật chia sẻ qua IP nhà** lại và gửi link mới cho người nghe. Link Duck DNS cũ sẽ không còn dùng được và bạn có thể xoá tên miền phụ cũ. Sao lưu toàn bộ thư mục dữ liệu chứa khoá chứng chỉ, nên giữ bản sao riêng tư; sao lưu SQLite không chứa các khoá này.
 
 Tên miền riêng: dùng Caddy và đặt `PUBLIC_BASE_URL`; cấu hình này ưu tiên hơn chia sẻ tích hợp và relay. Xem [hướng dẫn HTTPS](../deploy/direct-https.md).
 
