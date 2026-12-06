@@ -545,6 +545,17 @@ mod tests {
     const TOKEN: &str = "11111111-2222-3333-4444-555555555555";
     const CSRF: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+    fn snapshot(env: &str, html: &str) {
+        if let Ok(path) = std::env::var(env) {
+            let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+            std::fs::write(
+                path,
+                html.replace("/assets/", &format!("file://{}/", assets.display())),
+            )
+            .unwrap();
+        }
+    }
+
     async fn request(
         state: &AppState,
         method: &str,
@@ -622,14 +633,7 @@ mod tests {
         assert!(html.contains("Chưa chia sẻ — chỉ máy này xem được podcast"));
         assert!(html.contains("Bật tunnel"));
         assert!(html.contains("Bật chia sẻ qua IP nhà"));
-        if let Ok(path) = std::env::var("T2P_SHARING_SNAPSHOT_OFF") {
-            let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-            std::fs::write(
-                path,
-                html.replace("/assets/", &format!("file://{}/", assets.display())),
-            )
-            .unwrap();
-        }
+        snapshot("T2P_SHARING_SNAPSHOT_OFF", &html);
     }
 
     #[tokio::test]
@@ -668,14 +672,7 @@ mod tests {
         assert!(html.contains("Đang kiểm tra từ Internet"));
         assert!(html.contains("Chuyển sang tunnel"));
         assert!(html.contains("Chia sẻ qua IP nhà sẽ tắt."));
-        if let Ok(path) = std::env::var("T2P_SHARING_SNAPSHOT_DIRECT") {
-            let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-            std::fs::write(
-                path,
-                html.replace("/assets/", &format!("file://{}/", assets.display())),
-            )
-            .unwrap();
-        }
+        snapshot("T2P_SHARING_SNAPSHOT_DIRECT", &html);
         state.sharing.shutdown().await;
     }
 
@@ -960,14 +957,7 @@ mod tests {
         );
         assert!(html.contains(origin.as_str()));
         assert!(html.contains("Chưa gửi được thông báo tới điện thoại"));
-        if let Ok(path) = std::env::var("T2P_SHARING_SNAPSHOT") {
-            let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-            std::fs::write(
-                path,
-                html.replace("/assets/", &format!("file://{}/", assets.display())),
-            )
-            .unwrap();
-        }
+        snapshot("T2P_SHARING_SNAPSHOT", &html);
         state.tunnel.shutdown().await;
         server.abort();
     }

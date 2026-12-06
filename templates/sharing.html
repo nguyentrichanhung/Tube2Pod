@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Chia sẻ ra Internet{% endblock %}
 {% block content %}
-<header class="page-header"><h1>Chia sẻ ra Internet</h1></header>
+<header class="page-header sharing-header"><h1>Chia sẻ ra Internet</h1></header>
 <div class="stack settings-form">
 {% if let Some(change) = change %}
   <section class="card stack" role="status"><p>{{ change.message }}</p>
