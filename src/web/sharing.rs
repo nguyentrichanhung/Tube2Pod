@@ -1,3 +1,4 @@
+use super::sharing_view::{status_band, tunnel_steps, Band, DirectHealth, Step};
 use crate::{
     db::now_ts,
     device::lan,
@@ -113,6 +114,10 @@ async fn dismiss_origin(mut request: Request, next: Next) -> Response {
 #[template(path = "sharing.html")]
 struct SharingTemplate {
     csrf: String,
+    band: Option<Band>,
+    steps: Vec<Step>,
+    transition: bool,
+    tunnel_refresh: bool,
     tunnel_enabled: bool,
     tunnel_state: &'static str,
     tunnel_notice: Option<String>,
@@ -200,6 +205,27 @@ async fn render(
     notice: Option<String>,
 ) -> AppResult<Html<String>> {
     use crate::services::tunnel::runtime::TunnelState;
+    let events = crate::db::publish_events::recent(&state.pool, 5)
+        .await?
+        .into_iter()
+        .filter_map(|event| {
+            Some(
+                match event.kind.as_str() {
+                    "TUNNEL_STARTED" => "Đã bật tunnel",
+                    "TUNNEL_DISCONNECTED" => "Mất kết nối tunnel",
+                    "TUNNEL_RECONNECTING" => "Đang kết nối lại",
+                    "TUNNEL_RECOVERED" => "Đã kết nối lại, địa chỉ giữ nguyên",
+                    "PUBLIC_URL_CHANGED" => "Địa chỉ đổi",
+                    "RSS_URL_CHANGED" => "Link feed đổi",
+                    "PUBLISHING_UNAVAILABLE" => "Không chia sẻ được",
+                    "NOTIFICATION_DELIVERY_FAILED" => "Chưa gửi được thông báo tới điện thoại",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        })
+        .collect();
+    let _mode_guard = MODE_LOCK.lock().await;
     let tunnel = state.tunnel.status();
     let tunnel_state = match tunnel.state {
         TunnelState::Off => "Đang tắt",
@@ -225,27 +251,31 @@ async fn render(
         TunnelState::Unavailable => tunnel.last_error,
         _ => None,
     };
-    let events = crate::db::publish_events::recent(&state.pool, 5)
-        .await?
-        .into_iter()
-        .filter_map(|event| {
-            Some(
-                match event.kind.as_str() {
-                    "TUNNEL_STARTED" => "Đã bật tunnel",
-                    "TUNNEL_DISCONNECTED" => "Mất kết nối tunnel",
-                    "TUNNEL_RECONNECTING" => "Đang kết nối lại",
-                    "TUNNEL_RECOVERED" => "Đã kết nối lại, địa chỉ giữ nguyên",
-                    "PUBLIC_URL_CHANGED" => "Địa chỉ đổi",
-                    "RSS_URL_CHANGED" => "Link feed đổi",
-                    "PUBLISHING_UNAVAILABLE" => "Không chia sẻ được",
-                    "NOTIFICATION_DELIVERY_FAILED" => "Chưa gửi được thông báo tới điện thoại",
-                    _ => return None,
-                }
-                .to_owned(),
-            )
-        })
-        .collect();
     let status = state.sharing.status();
+    let transition = tunnel.enabled && status.enabled;
+    let tunnel_refresh = tunnel.enabled
+        && matches!(
+            tunnel.state,
+            TunnelState::Installing
+                | TunnelState::Starting
+                | TunnelState::Verifying
+                | TunnelState::Reconnecting { .. }
+        );
+    let direct = DirectHealth {
+        enabled: status.enabled,
+        verified: matches!(status.cert, CertState::Verified { not_after, .. } if not_after > now_ts()),
+        expired: matches!(status.cert, CertState::Verified { not_after, .. } if not_after <= now_ts()),
+        pending: matches!(status.cert, CertState::Pending),
+        port_in_use: status.port_in_use,
+        cleanup_failed: status.network.mapping == Mapping::CleanupFailed,
+        port: state.cfg.bind_sharing.port(),
+    };
+    let band = state
+        .cfg
+        .public_base_url
+        .is_none()
+        .then(|| status_band(tunnel.enabled, tunnel.state, &direct));
+    let steps = tunnel_steps(tunnel.enabled, tunnel.state);
     let network = match local_time(status.network.checked_at) {
         Some(at) => format!("Đã kiểm tra mạng lúc {at}."),
         None => "Đang chờ kiểm tra mạng.".into(),
@@ -297,6 +327,10 @@ async fn render(
     Ok(Html(
         SharingTemplate {
             csrf: token.0,
+            band,
+            steps,
+            transition,
+            tunnel_refresh,
             tunnel_enabled: tunnel.enabled,
             tunnel_state,
             tunnel_notice,
@@ -526,6 +560,17 @@ mod tests {
     const TOKEN: &str = "11111111-2222-3333-4444-555555555555";
     const CSRF: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+    fn snapshot(env: &str, html: &str) {
+        if let Ok(path) = std::env::var(env) {
+            let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+            std::fs::write(
+                path,
+                html.replace("/assets/", &format!("file://{}/", assets.display())),
+            )
+            .unwrap();
+        }
+    }
+
     async fn request(
         state: &AppState,
         method: &str,
@@ -599,6 +644,109 @@ mod tests {
         let (code, html) = request(&state, "GET", "/settings/sharing", "").await;
         assert_eq!(code, StatusCode::OK);
         assert!(html.contains("Feed, MP3 và ảnh bìa sẽ đi qua Cloudflare; Cloudflare không cam kết dịch vụ này và có thể giới hạn audio; mỗi lần địa chỉ đổi bạn phải theo dõi lại trong Apple Podcasts"));
+        assert!(html.contains("Nội dung đi qua Cloudflare và không được mã hoá ở đó. Cloudflare không cam kết dịch vụ này và có thể giới hạn audio. Mỗi lần địa chỉ đổi, bạn phải theo dõi lại feed trong Apple Podcasts."));
+        assert!(html.contains("Chưa chia sẻ — chỉ máy này xem được podcast"));
+        assert!(html.contains("Bật tunnel"));
+        assert!(html.contains("Bật chia sẻ qua IP nhà"));
+        snapshot("T2P_SHARING_SNAPSHOT_OFF", &html);
+    }
+
+    #[tokio::test]
+    async fn tunnel_forget_asks_for_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app(dir.path(), None).await;
+        let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+        assert!(html.contains("data-confirm=\"Xoá thông tin tunnel đã lưu trên máy này?\""));
+    }
+
+    #[tokio::test]
+    async fn configured_origin_hides_mode_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app(dir.path(), Some("https://pod.example.com")).await;
+        let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+        assert!(!html.contains("sharing-band"));
+        assert!(!html.contains("Qua tunnel"));
+        assert!(!html.contains("Bật tunnel"));
+        assert!(html.contains("Đang dùng địa chỉ cấu hình sẵn"));
+    }
+
+    #[tokio::test]
+    async fn direct_sharing_band_and_switch_label() {
+        use crate::services::sharing::network::{Discovery, FakeNetwork, Mapping};
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        state.sharing = Default::default();
+        state.sharing.set_network(FakeNetwork::new(vec![Discovery {
+            ip: None,
+            mapping: Mapping::NoGateway,
+            lan: Some([192, 168, 7, 9].into()),
+            ..Default::default()
+        }]));
+        state.sharing.enable(state.clone()).await.unwrap();
+        let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+        assert!(html.contains("Đang kiểm tra từ Internet"));
+        assert!(html.contains("Chuyển sang tunnel"));
+        assert!(html.contains("Chia sẻ qua IP nhà sẽ tắt."));
+        snapshot("T2P_SHARING_SNAPSHOT_DIRECT", &html);
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn expired_certificate_is_not_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app(dir.path(), None).await;
+        assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
+        deliver_cert_event(
+            &state,
+            CertEvent::Issued {
+                fresh_validation: true,
+                not_after: now_ts() - 1,
+                renew_at: now_ts() - 2,
+            },
+        )
+        .await;
+        let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+        assert!(html.contains("Chứng chỉ HTTPS đã hết hạn."));
+        assert!(!html.contains("Đang chia sẻ qua IP nhà"));
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn contradictory_modes_hide_cards_and_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app(dir.path(), None).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin =
+            url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" })),
+            )
+            .await
+            .unwrap();
+        });
+        state
+            .tunnel
+            .set_launcher(std::sync::Arc::new(OnlineLauncher(origin)));
+        assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
+        state.tunnel.enable(state.clone()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.tunnel.status().state
+                != crate::services::tunnel::runtime::TunnelState::Online
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+        assert!(html.contains("Đang chuyển chế độ chia sẻ"));
+        assert!(!html.contains("Đang bật</span>"));
+        assert!(!html.contains("data-copy=\"tunnel-url\""));
+        server.abort();
+        state.tunnel.shutdown().await;
+        state.sharing.shutdown().await;
     }
 
     struct PendingLauncher;
@@ -791,7 +939,7 @@ mod tests {
         }
         let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
         let list = html
-            .split("<ul>")
+            .split("<ul class=\"sharing-activity\">")
             .nth(1)
             .unwrap()
             .split("</ul>")
@@ -804,7 +952,7 @@ mod tests {
         sqlx::query("DELETE FROM publish_events WHERE id IN (SELECT id FROM publish_events ORDER BY id DESC LIMIT 3)").execute(&state.pool).await.unwrap();
         let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
         let list = html
-            .split("<ul>")
+            .split("<ul class=\"sharing-activity\">")
             .nth(1)
             .unwrap()
             .split("</ul>")
@@ -873,19 +1021,92 @@ mod tests {
         .await
         .unwrap();
         let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
-        assert!(html.contains("<p>Đã kết nối</p>"));
+        assert!(html.contains("Đang chia sẻ qua tunnel"));
+        assert!(html.contains("data-copy=\"tunnel-url\""));
+        assert!(html.contains("Đã công khai địa chỉ"));
+        assert!(html.contains("Chuyển sang IP nhà"));
+        assert!(
+            html.contains("Tunnel sẽ tắt và địa chỉ tunnel ngừng hoạt động. Chuyển sang IP nhà?")
+        );
         assert!(html.contains(origin.as_str()));
         assert!(html.contains("Chưa gửi được thông báo tới điện thoại"));
-        if let Ok(path) = std::env::var("T2P_SHARING_SNAPSHOT") {
-            let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-            std::fs::write(
-                path,
-                html.replace("/assets/", &format!("file://{}/", assets.display())),
-            )
-            .unwrap();
-        }
+        snapshot("T2P_SHARING_SNAPSHOT", &html);
         state.tunnel.shutdown().await;
         server.abort();
+    }
+
+    struct FailingLauncher {
+        reconnect: bool,
+        origin: url::Url,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::services::tunnel::launcher::Launcher for FailingLauncher {
+        async fn start(
+            &self,
+        ) -> anyhow::Result<Box<dyn crate::services::tunnel::launcher::Running>> {
+            if self.reconnect {
+                Ok(Box::new(ExitedProcess(self.origin.clone())))
+            } else {
+                anyhow::bail!("launcher failed")
+            }
+        }
+    }
+
+    struct ExitedProcess(url::Url);
+
+    #[async_trait::async_trait]
+    impl crate::services::tunnel::launcher::Running for ExitedProcess {
+        fn origin(&self) -> &url::Url {
+            &self.0
+        }
+        async fn exited(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn stop(self: Box<Self>) {}
+    }
+
+    #[tokio::test]
+    async fn failed_tunnel_states_show_warning_and_notice_without_address() {
+        use crate::services::tunnel::runtime::TunnelState;
+        for reconnect in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = app(dir.path(), None).await;
+            let origin = url::Url::parse("https://hidden.example.com").unwrap();
+            state
+                .tunnel
+                .set_launcher(std::sync::Arc::new(FailingLauncher {
+                    reconnect,
+                    origin: origin.clone(),
+                }));
+            state.tunnel.enable(state.clone()).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let status = state.tunnel.status();
+                    if matches!(status.state, TunnelState::Reconnecting { .. }) && reconnect
+                        || status.state == TunnelState::Unavailable && !reconnect
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let notice = state.tunnel.status().last_error.unwrap();
+            let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+            assert!(html.contains("sharing-band sharing-band--warn"));
+            assert!(html.contains(if reconnect {
+                "Tunnel đang kết nối lại"
+            } else {
+                "Tunnel không chia sẻ được"
+            }));
+            assert!(html.contains(&format!("<p role=\"status\">{notice}")));
+            assert!(!html.contains(origin.as_str()));
+            assert!(!html.contains("id=\"tunnel-url\""));
+            assert!(!html.contains("data-copy=\"tunnel-url\""));
+            state.tunnel.shutdown().await;
+        }
     }
 
     #[tokio::test]
@@ -1251,7 +1472,7 @@ mod tests {
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
         let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
         assert!(!html.contains(TOKEN));
-        assert!(html.contains("hx-confirm"));
+        assert!(html.contains("data-confirm"));
         assert_eq!(
             request(
                 &state,
