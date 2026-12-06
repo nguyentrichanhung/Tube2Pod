@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Removed when the sharing page consumes this module.
-
 use crate::services::tunnel::runtime::TunnelState;
 
 pub(super) struct Band {

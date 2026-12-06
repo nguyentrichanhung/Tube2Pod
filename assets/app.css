@@ -271,3 +271,18 @@ progress.progress-native::-moz-progress-bar { background:var(--accent); border-r
 
 /* Show detail: keep tabs in reach while the episode table scrolls */
 .tabs { position:sticky; top:0; z-index:3; background:var(--cream); padding-top:8px; }
+
+.sharing-band { display:flex; gap:12px; padding:12px 16px; border:1px solid var(--line); border-radius:var(--radius); background:var(--paper); }
+.sharing-band::before { content:""; flex:0 0 10px; height:10px; margin-top:.5em; border-radius:50%; background:var(--muted); }
+.sharing-band--ok { background:var(--tint); }
+.sharing-band--ok::before { background:var(--accent); }
+.sharing-band--warn { background:var(--err-bg); }
+.sharing-band--warn::before { background:var(--danger); }
+.sharing-modes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+.sharing-mode.is-active { border:2px solid var(--accent); }
+.sharing-steps { list-style:none; padding:0; }
+.sharing-url { display:flex; gap:8px; min-width:0; }
+.sharing-url input { flex:1; font-family:ui-monospace,monospace; text-overflow:ellipsis; }
+.sharing-warning { color:var(--muted); border-left:3px solid var(--line-strong); padding-left:12px; }
+.btn:active,button:active,.button:active { transform:translateY(1px); }
+@media (max-width:768px) { .sharing-modes { grid-template-columns:1fr; } }

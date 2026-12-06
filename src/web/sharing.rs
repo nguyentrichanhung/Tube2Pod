@@ -1,3 +1,4 @@
+use super::sharing_view::{status_band, tunnel_steps, Band, DirectHealth, Step};
 use crate::{
     db::now_ts,
     device::lan,
@@ -113,6 +114,8 @@ async fn dismiss_origin(mut request: Request, next: Next) -> Response {
 #[template(path = "sharing.html")]
 struct SharingTemplate {
     csrf: String,
+    band: Option<Band>,
+    steps: Vec<Step>,
     tunnel_enabled: bool,
     tunnel_state: &'static str,
     tunnel_notice: Option<String>,
@@ -246,6 +249,20 @@ async fn render(
         })
         .collect();
     let status = state.sharing.status();
+    let direct = DirectHealth {
+        enabled: status.enabled,
+        verified: matches!(status.cert, CertState::Verified { .. }),
+        pending: matches!(status.cert, CertState::Pending),
+        port_in_use: status.port_in_use,
+        cleanup_failed: status.network.mapping == Mapping::CleanupFailed,
+        port: state.cfg.bind_sharing.port(),
+    };
+    let band = state
+        .cfg
+        .public_base_url
+        .is_none()
+        .then(|| status_band(tunnel.enabled, tunnel.state, &direct));
+    let steps = tunnel_steps(tunnel.enabled, tunnel.state);
     let network = match local_time(status.network.checked_at) {
         Some(at) => format!("Đã kiểm tra mạng lúc {at}."),
         None => "Đang chờ kiểm tra mạng.".into(),
@@ -297,6 +314,8 @@ async fn render(
     Ok(Html(
         SharingTemplate {
             csrf: token.0,
+            band,
+            steps,
             tunnel_enabled: tunnel.enabled,
             tunnel_state,
             tunnel_notice,
@@ -599,6 +618,49 @@ mod tests {
         let (code, html) = request(&state, "GET", "/settings/sharing", "").await;
         assert_eq!(code, StatusCode::OK);
         assert!(html.contains("Feed, MP3 và ảnh bìa sẽ đi qua Cloudflare; Cloudflare không cam kết dịch vụ này và có thể giới hạn audio; mỗi lần địa chỉ đổi bạn phải theo dõi lại trong Apple Podcasts"));
+        assert!(html.contains("Nội dung đi qua Cloudflare và không được mã hoá ở đó. Cloudflare không cam kết dịch vụ này và có thể giới hạn audio. Mỗi lần địa chỉ đổi, bạn phải theo dõi lại feed trong Apple Podcasts."));
+        assert!(html.contains("Chưa chia sẻ — chỉ máy này xem được podcast"));
+        assert!(html.contains("Bật tunnel"));
+        assert!(html.contains("Bật chia sẻ qua IP nhà"));
+    }
+
+    #[tokio::test]
+    async fn tunnel_forget_asks_for_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app(dir.path(), None).await;
+        let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+        assert!(html.contains("hx-confirm=\"Xoá thông tin tunnel đã lưu trên máy này?\""));
+    }
+
+    #[tokio::test]
+    async fn configured_origin_hides_mode_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app(dir.path(), Some("https://pod.example.com")).await;
+        let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+        assert!(!html.contains("sharing-band"));
+        assert!(!html.contains("Qua tunnel"));
+        assert!(!html.contains("Bật tunnel"));
+        assert!(html.contains("Đang dùng địa chỉ cấu hình sẵn"));
+    }
+
+    #[tokio::test]
+    async fn direct_sharing_band_and_switch_label() {
+        use crate::services::sharing::network::{Discovery, FakeNetwork, Mapping};
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = fixture(dir.path(), "127.0.0.1:0", None).await;
+        state.sharing = Default::default();
+        state.sharing.set_network(FakeNetwork::new(vec![Discovery {
+            ip: None,
+            mapping: Mapping::NoGateway,
+            lan: Some([192, 168, 7, 9].into()),
+            ..Default::default()
+        }]));
+        state.sharing.enable(state.clone()).await.unwrap();
+        let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+        assert!(html.contains("Đang kiểm tra từ Internet"));
+        assert!(html.contains("Chuyển sang tunnel"));
+        assert!(html.contains("Chia sẻ qua IP nhà sẽ tắt."));
+        state.sharing.shutdown().await;
     }
 
     struct PendingLauncher;
@@ -873,7 +935,13 @@ mod tests {
         .await
         .unwrap();
         let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
-        assert!(html.contains("<p>Đã kết nối</p>"));
+        assert!(html.contains("Đang chia sẻ qua tunnel"));
+        assert!(html.contains("data-copy=\"tunnel-url\""));
+        assert!(html.contains("Công khai địa chỉ"));
+        assert!(html.contains("Chuyển sang IP nhà"));
+        assert!(
+            html.contains("Tunnel sẽ tắt và địa chỉ tunnel ngừng hoạt động. Chuyển sang IP nhà?")
+        );
         assert!(html.contains(origin.as_str()));
         assert!(html.contains("Chưa gửi được thông báo tới điện thoại"));
         if let Ok(path) = std::env::var("T2P_SHARING_SNAPSHOT") {
