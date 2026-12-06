@@ -169,7 +169,7 @@ DATA_DIR=C:\Tube2Pod data
 
 ## 通过 tunnel 分享
 
-在 **Cài đặt → Chia sẻ ra Internet** 中选择 **Qua tunnel — không cần cấu hình router**，确认并启用分享。同一时间只能启用 tunnel、直接 IP 或关闭；启用一种会关闭另一种。Tube2Pod 下载并监控 cloudflared，仅转发到 public 路由 `http://<BIND_PUBLIC>`（默认 `127.0.0.1:8401`）；admin、owner 和手机 API 不经过 tunnel。
+在 **Cài đặt → Chia sẻ ra Internet** 中选择 **Qua tunnel** → **Bật tunnel**，确认并启用分享。同一时间只能启用 tunnel、直接 IP 或关闭；启用一种会关闭另一种。Tube2Pod 下载并监控 cloudflared，仅转发到 public 路由 `http://<BIND_PUBLIC>`（默认 `127.0.0.1:8401`）；admin、owner 和手机 API 不经过 tunnel。
 
 通过 ntfy 接收加密的地址变更通知，需要更新 Tube2Pod 手机应用（新版将单独发布）。要接收通知，请先让手机与服务器连接同一 Wi-Fi/局域网，然后打开 **Kết nối → Tạo mã ghép cặp**，用应用扫码配对（每台设备生成新二维码）。通知不保证即时送达。
 
@@ -180,13 +180,13 @@ DATA_DIR=C:\Tube2Pod data
 <a id="https"></a>
 ## 使用家庭 IP 进行 HTTPS 分享
 
-在 Tube2Pod 电脑上打开 **Cài đặt → Chia sẻ ra Internet**，点击 **Bật chia sẻ**。同意提示为：“Tube2Pod sẽ mở cổng 443 trên router và công khai feed, file MP3 và ảnh bìa qua IP nhà bạn”。Tube2Pod 通过 UPnP 打开 TCP 443，租期为 1 小时并在运行时续租，同时申请和续期 HTTPS 证书。
+在 Tube2Pod 电脑上打开 **Cài đặt → Chia sẻ ra Internet**，点击 **Qua IP nhà** → **Bật chia sẻ qua IP nhà**。同意提示为：“Tube2Pod sẽ mở cổng 443 trên router và công khai feed, file MP3 và ảnh bìa qua IP nhà bạn”。Tube2Pod 通过 UPnP 打开 TCP 443，租期为 1 小时并在运行时续租，同时申请和续期 HTTPS 证书。
 
 如果 UPnP 不可用或无法自动打开端口，请在路由器手动转发 TCP `443 → <局域网 IP>:8443`（如果更改了 `BIND_SHARING`，使用对应端口）。在防火墙中放行；不要将 8400–8403 转发到互联网。配置后点击 **Kiểm tra lại**。如果电脑直接拥有公网 IP，请在防火墙打开 443 并转发到分享端口。
 
 启用订阅源后，从 4G/5G 或其他外部网络测试订阅源、封面、MP3 播放和拖动进度。路由器不支持 NAT loopback 时，家庭 Wi-Fi 可能无法打开公网链接；本机测试不能证明公网可访问。CGNAT 或双重 NAT 可能阻止外部连接，请向运营商咨询公网 IPv4。IP 不匹配也可能由 VPN 引起，本身不会阻止申请证书。
 
-公网 IP 变化后旧链接失效，请向听众发送新链接。手机应用重新连接后会自动更新家庭订阅源。从旧版域名分享升级时，内置分享会关闭；请再次点击 **Bật chia sẻ**，并将新链接发送给听众。旧的 Duck DNS 链接将失效，您可以删除旧的子域名。完整数据目录备份包含证书私钥，请妥善保管；SQLite 备份不包含这些密钥。
+公网 IP 变化后旧链接失效，请向听众发送新链接。手机应用重新连接后会自动更新家庭订阅源。从旧版域名分享升级时，内置分享会关闭；请再次点击 **Qua IP nhà** → **Bật chia sẻ qua IP nhà**，并将新链接发送给听众。旧的 Duck DNS 链接将失效，您可以删除旧的子域名。完整数据目录备份包含证书私钥，请妥善保管；SQLite 备份不包含这些密钥。
 
 自有域名可使用 Caddy 并设置 `PUBLIC_BASE_URL`，它优先于内置分享和 relay。参阅 [HTTPS 指南](../deploy/direct-https.md)。
 

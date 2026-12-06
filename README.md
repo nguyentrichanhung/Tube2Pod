@@ -65,8 +65,6 @@ Video tiếng Việt khoảng 2 phút đi qua từng bước: cài đặt, tạo
 5. Trong **Cài đặt → Chia sẻ ra Internet**, chọn **Bật tunnel** và xác nhận cảnh báo, hoặc chọn **Bật chia sẻ qua IP nhà**. Dùng **Tải lại trạng thái** cho đến khi dải trạng thái ghi **Đang chia sẻ qua tunnel** hoặc **Đang chia sẻ qua IP nhà**. Sau đó vào show → **Feed RSS**, hoàn tất checklist, bật feed và phát hành tập.
 6. Trong **Feed RSS**, bấm **Sao chép liên kết** (không dùng nút **Sao chép** trên màn hình chia sẻ) để theo dõi URL feed trong app podcast. Feed dùng IP không dành để gửi lên thư mục Apple Podcasts; khả năng phát trên Apple Podcasts chưa được kiểm chứng.
 
-**Với v0.4.0:** màn hình cũ chưa có thẻ và dải trạng thái. Trong phần tunnel bấm **Bật tunnel** và xác nhận; tải lại trang bằng trình duyệt đến khi thấy **Đã kết nối**. Với IP nhà, trong phần **IP trực tiếp** bấm **Bật**, dùng **Tải lại trạng thái** đến khi **Truy cập từ Internet** báo **Đã xác minh từ Internet**. Địa chỉ IP xuất hiện chưa có nghĩa là đã xác minh. Sau đó tiếp tục với **Feed RSS** như trên. Chỉ một cách chia sẻ được bật tại một thời điểm.
-
 | | Qua tunnel | Qua IP nhà |
 |---|---|---|
 | Cần chỉnh router | Không | Có (UPnP hoặc mở cổng 443) |

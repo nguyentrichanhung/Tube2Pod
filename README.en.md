@@ -65,8 +65,6 @@ A two-minute walkthrough (Vietnamese narration and subtitles): install, create a
 5. Under **Cài đặt → Chia sẻ ra Internet** (Settings → Share on the Internet), select **Bật tunnel** (Enable tunnel) and confirm the warning, or select **Bật chia sẻ qua IP nhà** (Enable home IP sharing). Use **Tải lại trạng thái** (Reload status) until the status bar reads **Đang chia sẻ qua tunnel** (Sharing through tunnel) or **Đang chia sẻ qua IP nhà** (Sharing through home IP). Then open the show's **Feed RSS**, complete the checklist, enable the feed and publish the episode.
 6. In **Feed RSS**, select **Sao chép liên kết** (Copy link), not **Sao chép** on the sharing screen, to follow the feed URL in a podcast app. IP feeds are not for submission to the Apple Podcasts directory; playback in Apple Podcasts has not been verified.
 
-**For v0.4.0:** the older screen has no cards or status bar. In the tunnel section select **Bật tunnel** and confirm; reload the page in your browser until it says **Đã kết nối** (Connected). For home IP, select **Bật** (Enable) under **IP trực tiếp** (Direct IP), then use **Tải lại trạng thái** until **Truy cập từ Internet** (Internet access) says **Đã xác minh từ Internet** (Verified from the Internet). An IP address appearing does not mean verification succeeded. Then continue with **Feed RSS** as above. Only one sharing method can be active at a time.
-
 | | Via tunnel | Via home IP |
 |---|---|---|
 | Router configuration | No | Yes (UPnP or open port 443) |

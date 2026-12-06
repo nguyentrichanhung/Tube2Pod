@@ -65,8 +65,6 @@ Windows 和 macOS 安装包没有开发者签名；如果系统阻止安装，�
 5. 在 **Cài đặt → Chia sẻ ra Internet**（设置 → 分享到互联网）中点击 **Bật tunnel**（启用 tunnel）并确认警告，或点击 **Bật chia sẻ qua IP nhà**（启用家庭 IP 分享）。使用 **Tải lại trạng thái**（重新加载状态），直到状态栏显示 **Đang chia sẻ qua tunnel**（正在通过 tunnel 分享）或 **Đang chia sẻ qua IP nhà**（正在通过家庭 IP 分享）。然后打开节目的 **Feed RSS**，完成检查清单、启用订阅源并发布单集。
 6. 在 **Feed RSS** 中点击 **Sao chép liên kết**（复制链接），不要使用分享页面的 **Sao chép**（复制）按钮，然后在播客应用中通过该订阅源 URL 关注。IP 订阅源不用于提交到 Apple Podcasts 目录；尚未验证在 Apple Podcasts 中的播放。
 
-**v0.4.0 用户：**旧页面没有卡片和状态栏。在 tunnel 部分点击 **Bật tunnel** 并确认；在浏览器中重新加载页面，直到显示 **Đã kết nối**（已连接）。使用家庭 IP 时，在 **IP trực tiếp**（直接 IP）部分点击 **Bật**（启用），再使用 **Tải lại trạng thái**，直到 **Truy cập từ Internet**（互联网访问）显示 **Đã xác minh từ Internet**（已从互联网验证）。IP 地址出现并不代表验证成功。之后按上述步骤使用 **Feed RSS**。同一时间只能启用一种分享方式。
-
 | | 通过 tunnel | 通过家庭 IP |
 |---|---|---|
 | 需要配置路由器 | 否 | 是（UPnP 或打开 443 端口） |
