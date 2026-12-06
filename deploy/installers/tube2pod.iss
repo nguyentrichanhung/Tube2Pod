@@ -7,7 +7,7 @@
 [Setup]
 AppId={{A56FC2D1-5EBB-48E1-A8B0-6DDB59F8B171}
 AppName=Tube2Pod
-AppVersion=0.4.0
+AppVersion=0.5.0
 DefaultDirName={localappdata}\Programs\Tube2Pod
 DefaultGroupName=Tube2Pod
 PrivilegesRequired=lowest
