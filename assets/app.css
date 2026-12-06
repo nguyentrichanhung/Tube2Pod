@@ -284,6 +284,7 @@ progress.progress-native::-moz-progress-bar { background:var(--accent); border-r
 .sharing-steps [aria-current="step"] { font-weight:700; color:var(--accent); }
 .sharing-url { display:flex; gap:8px; min-width:0; }
 .sharing-url input { flex:1; font-family:ui-monospace,monospace; text-overflow:ellipsis; }
-.sharing-warning { color:var(--muted); border-left:3px solid var(--line-strong); padding-left:12px; }
+.sharing-warning { color:var(--ink); border-left:3px solid var(--line-strong); padding-left:12px; }
+.sharing-mode p.muted { color:var(--ink); }
 .btn:active,button:active,.button:active { transform:translateY(1px); }
 @media (max-width:768px) { .sharing-modes { grid-template-columns:1fr; } }

@@ -622,6 +622,14 @@ mod tests {
         assert!(html.contains("Chưa chia sẻ — chỉ máy này xem được podcast"));
         assert!(html.contains("Bật tunnel"));
         assert!(html.contains("Bật chia sẻ qua IP nhà"));
+        if let Ok(path) = std::env::var("T2P_SHARING_SNAPSHOT_OFF") {
+            let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+            std::fs::write(
+                path,
+                html.replace("/assets/", &format!("file://{}/", assets.display())),
+            )
+            .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -660,6 +668,14 @@ mod tests {
         assert!(html.contains("Đang kiểm tra từ Internet"));
         assert!(html.contains("Chuyển sang tunnel"));
         assert!(html.contains("Chia sẻ qua IP nhà sẽ tắt."));
+        if let Ok(path) = std::env::var("T2P_SHARING_SNAPSHOT_DIRECT") {
+            let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+            std::fs::write(
+                path,
+                html.replace("/assets/", &format!("file://{}/", assets.display())),
+            )
+            .unwrap();
+        }
         state.sharing.shutdown().await;
     }
 
