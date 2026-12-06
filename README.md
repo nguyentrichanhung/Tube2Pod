@@ -62,10 +62,10 @@ Các gói Windows và macOS chưa có chữ ký nhà phát hành; xem hướng d
 2. Mở **Show**, tạo show và điền thông tin cùng ảnh bìa.
 3. Mở **Tạo tập**, dán URL YouTube có quyền sử dụng, chọn show và bản audio sau khi preview.
 4. Nhấn **Tạo tập**, theo dõi hàng đợi và nghe thử khi tập **Sẵn sàng**.
-5. Vào show → **Feed RSS**, hoàn tất checklist, bật feed và phát hành tập. Bạn cần địa chỉ công khai hợp lệ để bật feed.
+5. Trong **Cài đặt → Chia sẻ ra Internet**, chọn thẻ **Qua tunnel** hoặc **Qua IP nhà** và bật chia sẻ. Chờ có địa chỉ công khai hợp lệ, rồi vào show → **Feed RSS**, hoàn tất checklist, bật feed và phát hành tập trước khi tiếp tục.
 6. Sao chép toàn bộ URL feed để theo dõi bằng URL trong app podcast. Feed dùng IP không dành để gửi lên thư mục Apple Podcasts; khả năng phát trên Apple Podcasts chưa được kiểm chứng.
 
-Trong **Cài đặt → Chia sẻ ra Internet**, chọn thẻ **Qua tunnel** hoặc **Qua IP nhà** và bật chia sẻ; dải trạng thái cho biết tình trạng kết nối. Chỉ một cách chia sẻ được bật tại một thời điểm.
+Dải trạng thái cho biết tình trạng kết nối. Chỉ một cách chia sẻ được bật tại một thời điểm.
 
 | | Qua tunnel | Qua IP nhà |
 |---|---|---|
@@ -96,15 +96,17 @@ Với lỗi media tool, ffmpeg hoặc cổng, xem [hướng dẫn khắc phục 
 ```mermaid
 flowchart TB
   browser["Trình duyệt chủ máy"] --> owner["Web chủ máy<br/>127.0.0.1:8402"]
-  owner --> admin["Web quản trị<br/>127.0.0.1:8400"]
-  admin --> queue["Hàng đợi worker"]
+  admin["Web quản trị<br/>127.0.0.1:8400"] -.->|"dùng chung route"| routes["Route quản trị"]
+  owner -.->|"dùng chung route"| routes
+  routes --> queue["Hàng đợi worker"]
   queue --> tools["yt-dlp · ffmpeg/ffprobe"]
   tools --> data["SQLite + thư mục dữ liệu"]
-  data --> public["Public router<br/>127.0.0.1:8401"]
-  public --> tunnel["cloudflared Quick Tunnel"]
-  public --> https["HTTPS chia sẻ<br/>0.0.0.0:8443 + UPnP + ACME"]
-  tunnel --> listener["Người nghe"]
-  https --> listener
+  listener["Người nghe"] --> tunnel["cloudflared Quick Tunnel"]
+  tunnel --> public["Listener công khai<br/>127.0.0.1:8401"]
+  listener --> https["HTTPS chia sẻ<br/>0.0.0.0:8443 + UPnP + ACME"]
+  public -.->|"dùng chung route"| publicroutes["Public router"]
+  https -.->|"dùng chung route"| publicroutes
+  publicroutes --> data
   ntfy["ntfy"] --> mobile["App mobile"]
   mobile <--> api["Mobile API LAN<br/>0.0.0.0:8403"]
 ```
