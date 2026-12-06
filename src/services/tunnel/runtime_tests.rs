@@ -251,6 +251,13 @@ impl Fixture {
     }
 }
 
+async fn settle() {
+    let until = std::time::Instant::now() + Duration::from_millis(200);
+    while std::time::Instant::now() < until {
+        tokio::task::yield_now().await;
+    }
+}
+
 async fn advance_past(duration: Duration) {
     // Tokio rounds timer deadlines up to millisecond boundaries.
     time::advance(duration + Duration::from_millis(1)).await;
@@ -693,6 +700,9 @@ async fn transient_health_failure_resets_the_one_minute_streak() {
         advance_past(Duration::from_secs(61)).await;
         f.wait_for(|| f.endpoints.health_checks.load(SeqCst) == checks)
             .await;
+        // The counter moves when the request arrives; let the client read the
+        // response before the next jump, or its 10 s timeout fires first.
+        settle().await;
         assert_eq!(f.state.tunnel.status().state, TunnelState::Online);
     }
     assert_eq!(f.launcher.starts.load(SeqCst), 1);
