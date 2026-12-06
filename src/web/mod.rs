@@ -8,6 +8,7 @@ pub mod pagination;
 pub mod public;
 pub mod settings;
 mod sharing;
+mod sharing_view;
 pub mod shows;
 pub mod studio;
 mod uninstall;
