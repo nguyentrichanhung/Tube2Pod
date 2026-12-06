@@ -116,6 +116,8 @@ struct SharingTemplate {
     csrf: String,
     band: Option<Band>,
     steps: Vec<Step>,
+    transition: bool,
+    tunnel_refresh: bool,
     tunnel_enabled: bool,
     tunnel_state: &'static str,
     tunnel_notice: Option<String>,
@@ -203,6 +205,27 @@ async fn render(
     notice: Option<String>,
 ) -> AppResult<Html<String>> {
     use crate::services::tunnel::runtime::TunnelState;
+    let events = crate::db::publish_events::recent(&state.pool, 5)
+        .await?
+        .into_iter()
+        .filter_map(|event| {
+            Some(
+                match event.kind.as_str() {
+                    "TUNNEL_STARTED" => "Đã bật tunnel",
+                    "TUNNEL_DISCONNECTED" => "Mất kết nối tunnel",
+                    "TUNNEL_RECONNECTING" => "Đang kết nối lại",
+                    "TUNNEL_RECOVERED" => "Đã kết nối lại, địa chỉ giữ nguyên",
+                    "PUBLIC_URL_CHANGED" => "Địa chỉ đổi",
+                    "RSS_URL_CHANGED" => "Link feed đổi",
+                    "PUBLISHING_UNAVAILABLE" => "Không chia sẻ được",
+                    "NOTIFICATION_DELIVERY_FAILED" => "Chưa gửi được thông báo tới điện thoại",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        })
+        .collect();
+    let _mode_guard = MODE_LOCK.lock().await;
     let tunnel = state.tunnel.status();
     let tunnel_state = match tunnel.state {
         TunnelState::Off => "Đang tắt",
@@ -228,30 +251,20 @@ async fn render(
         TunnelState::Unavailable => tunnel.last_error,
         _ => None,
     };
-    let events = crate::db::publish_events::recent(&state.pool, 5)
-        .await?
-        .into_iter()
-        .filter_map(|event| {
-            Some(
-                match event.kind.as_str() {
-                    "TUNNEL_STARTED" => "Đã bật tunnel",
-                    "TUNNEL_DISCONNECTED" => "Mất kết nối tunnel",
-                    "TUNNEL_RECONNECTING" => "Đang kết nối lại",
-                    "TUNNEL_RECOVERED" => "Đã kết nối lại, địa chỉ giữ nguyên",
-                    "PUBLIC_URL_CHANGED" => "Địa chỉ đổi",
-                    "RSS_URL_CHANGED" => "Link feed đổi",
-                    "PUBLISHING_UNAVAILABLE" => "Không chia sẻ được",
-                    "NOTIFICATION_DELIVERY_FAILED" => "Chưa gửi được thông báo tới điện thoại",
-                    _ => return None,
-                }
-                .to_owned(),
-            )
-        })
-        .collect();
     let status = state.sharing.status();
+    let transition = tunnel.enabled && status.enabled;
+    let tunnel_refresh = tunnel.enabled
+        && matches!(
+            tunnel.state,
+            TunnelState::Installing
+                | TunnelState::Starting
+                | TunnelState::Verifying
+                | TunnelState::Reconnecting { .. }
+        );
     let direct = DirectHealth {
         enabled: status.enabled,
-        verified: matches!(status.cert, CertState::Verified { .. }),
+        verified: matches!(status.cert, CertState::Verified { not_after, .. } if not_after > now_ts()),
+        expired: matches!(status.cert, CertState::Verified { not_after, .. } if not_after <= now_ts()),
         pending: matches!(status.cert, CertState::Pending),
         port_in_use: status.port_in_use,
         cleanup_failed: status.network.mapping == Mapping::CleanupFailed,
@@ -316,6 +329,8 @@ async fn render(
             csrf: token.0,
             band,
             steps,
+            transition,
+            tunnel_refresh,
             tunnel_enabled: tunnel.enabled,
             tunnel_state,
             tunnel_notice,
@@ -641,7 +656,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = app(dir.path(), None).await;
         let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
-        assert!(html.contains("hx-confirm=\"Xoá thông tin tunnel đã lưu trên máy này?\""));
+        assert!(html.contains("data-confirm=\"Xoá thông tin tunnel đã lưu trên máy này?\""));
     }
 
     #[tokio::test]
@@ -673,6 +688,64 @@ mod tests {
         assert!(html.contains("Chuyển sang tunnel"));
         assert!(html.contains("Chia sẻ qua IP nhà sẽ tắt."));
         snapshot("T2P_SHARING_SNAPSHOT_DIRECT", &html);
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn expired_certificate_is_not_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app(dir.path(), None).await;
+        assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
+        deliver_cert_event(
+            &state,
+            CertEvent::Issued {
+                fresh_validation: true,
+                not_after: now_ts() - 1,
+                renew_at: now_ts() - 2,
+            },
+        )
+        .await;
+        let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+        assert!(html.contains("Chứng chỉ HTTPS đã hết hạn."));
+        assert!(!html.contains("Đang chia sẻ qua IP nhà"));
+        state.sharing.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn contradictory_modes_hide_cards_and_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app(dir.path(), None).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin =
+            url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" })),
+            )
+            .await
+            .unwrap();
+        });
+        state
+            .tunnel
+            .set_launcher(std::sync::Arc::new(OnlineLauncher(origin)));
+        assert_eq!(enable(&state).await, StatusCode::SEE_OTHER);
+        state.tunnel.enable(state.clone()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.tunnel.status().state
+                != crate::services::tunnel::runtime::TunnelState::Online
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
+        assert!(html.contains("Đang chuyển chế độ chia sẻ"));
+        assert!(!html.contains("Đang bật</span>"));
+        assert!(!html.contains("data-copy=\"tunnel-url\""));
+        server.abort();
+        state.tunnel.shutdown().await;
         state.sharing.shutdown().await;
     }
 
@@ -866,7 +939,7 @@ mod tests {
         }
         let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
         let list = html
-            .split("<ul>")
+            .split("<ul class=\"sharing-activity\">")
             .nth(1)
             .unwrap()
             .split("</ul>")
@@ -879,7 +952,7 @@ mod tests {
         sqlx::query("DELETE FROM publish_events WHERE id IN (SELECT id FROM publish_events ORDER BY id DESC LIMIT 3)").execute(&state.pool).await.unwrap();
         let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
         let list = html
-            .split("<ul>")
+            .split("<ul class=\"sharing-activity\">")
             .nth(1)
             .unwrap()
             .split("</ul>")
@@ -950,7 +1023,7 @@ mod tests {
         let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
         assert!(html.contains("Đang chia sẻ qua tunnel"));
         assert!(html.contains("data-copy=\"tunnel-url\""));
-        assert!(html.contains("Công khai địa chỉ"));
+        assert!(html.contains("Đã công khai địa chỉ"));
         assert!(html.contains("Chuyển sang IP nhà"));
         assert!(
             html.contains("Tunnel sẽ tắt và địa chỉ tunnel ngừng hoạt động. Chuyển sang IP nhà?")
@@ -1399,7 +1472,7 @@ mod tests {
         state.sharing.start_if_enabled(state.clone()).await.unwrap();
         let (_, html) = request(&state, "GET", "/settings/sharing", "").await;
         assert!(!html.contains(TOKEN));
-        assert!(html.contains("hx-confirm"));
+        assert!(html.contains("data-confirm"));
         assert_eq!(
             request(
                 &state,

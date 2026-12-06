@@ -21,3 +21,10 @@ document.querySelectorAll('[data-copy]').forEach((button) => {
     timer = setTimeout(() => { button.textContent = label; }, 2000);
   });
 });
+
+document.querySelectorAll("form[data-confirm]").forEach((form) => {
+  form.addEventListener("submit", (event) => {
+    if (!window.confirm(form.dataset.confirm)) event.preventDefault();
+  });
+  form.querySelectorAll("button[type=submit]").forEach((button) => { button.disabled = false; });
+});

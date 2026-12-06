@@ -10,6 +10,7 @@ pub(super) struct DirectHealth {
     pub enabled: bool,
     pub verified: bool,
     pub pending: bool,
+    pub expired: bool,
     pub port_in_use: bool,
     pub cleanup_failed: bool,
     pub port: u16,
@@ -67,6 +68,12 @@ pub(super) fn status_band(
             "Chia sẻ qua IP nhà đang gặp lỗi",
             Some("Không xác nhận được quy tắc cổng trên router.".to_owned()),
         )
+    } else if direct.expired {
+        (
+            "warn",
+            "Chia sẻ qua IP nhà đang gặp lỗi",
+            Some("Chứng chỉ HTTPS đã hết hạn.".to_owned()),
+        )
     } else if direct.verified {
         (
             "ok",
@@ -106,7 +113,11 @@ pub(super) fn tunnel_steps(tunnel_enabled: bool, state: TunnelState) -> Vec<Step
         "Tải công cụ kết nối",
         "Mở kết nối",
         "Kiểm tra feed và MP3 từ Internet",
-        "Công khai địa chỉ",
+        if progress == 4 {
+            "Đã công khai địa chỉ"
+        } else {
+            "Công khai địa chỉ"
+        },
     ]
     .into_iter()
     .enumerate()
@@ -128,6 +139,7 @@ mod tests {
             enabled: true,
             verified: false,
             pending: false,
+            expired: false,
             port_in_use: false,
             cleanup_failed: false,
             port: 8443,
@@ -216,6 +228,13 @@ mod tests {
     }
 
     #[test]
+    fn verified_direct_sharing_has_ok_tone() {
+        let mut health = direct();
+        health.verified = true;
+        assert_eq!(status_band(false, TunnelState::Off, &health).tone, "ok");
+    }
+
+    #[test]
     fn tunnel_wins_when_both_enabled() {
         let mut health = direct();
         health.verified = true;
@@ -268,7 +287,11 @@ mod tests {
                     "Tải công cụ kết nối",
                     "Mở kết nối",
                     "Kiểm tra feed và MP3 từ Internet",
-                    "Công khai địa chỉ"
+                    if state == TunnelState::Online {
+                        "Đã công khai địa chỉ"
+                    } else {
+                        "Công khai địa chỉ"
+                    }
                 ]
             );
             assert_eq!(steps.iter().map(|s| s.done).collect::<Vec<_>>(), done);
