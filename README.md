@@ -42,8 +42,8 @@ Feed là đường link mà app podcast theo dõi để tự nhận tập mới.
 <a id="installation"></a>
 ## Tải và cài đặt
 
-1. Trong [Releases](https://github.com/nguyentrichanhung/Tube2Pod/releases/latest), chọn gói ZIP đúng máy: **Windows x64**, **Ubuntu 24.04 x64**, **Mac Apple Silicon** hoặc **Mac Intel**. Trên Mac, xem loại chip trong menu Apple → **Giới thiệu về máy Mac này**.
-2. Giải nén gói, mở bộ cài rồi mở **Tube2Pod** từ danh sách ứng dụng.
+1. Trong [Releases](https://github.com/nguyentrichanhung/Tube2Pod/releases/latest), chọn bộ cài đúng máy trong **Assets**: **Windows x64**, **Ubuntu 24.04 x64**, **Mac Apple Silicon** hoặc **Mac Intel**. Trên Mac, xem loại chip trong menu Apple → **Giới thiệu về máy Mac này**.
+2. Mở trực tiếp bộ cài đã tải (Windows `.exe`, Ubuntu `.deb` hoặc macOS `.pkg`), không cần giải nén; sau khi cài, mở **Tube2Pod** từ danh sách ứng dụng.
 3. Kết nối Internet và bấm **Cài đặt** để tải công cụ lần đầu. Khi màn hình báo sẵn sàng, bấm **Mở Tube2Pod**.
 
 Các gói Windows và macOS chưa có chữ ký nhà phát hành; xem hướng dẫn cho [Windows](docs/install/windows.md) hoặc [macOS](docs/install/macos.md) nếu hệ điều hành chặn bộ cài.
@@ -58,14 +58,14 @@ Video tiếng Việt khoảng 2 phút đi qua từng bước: cài đặt, tạo
 <a id="usage"></a>
 ## Tạo và chia sẻ podcast
 
-1. Mở **Cài đặt**, nhập tên/email chủ sở hữu và giới hạn thời lượng nguồn.
+1. Mở **Cài đặt**, nhập tên podcast và email bạn sẵn sàng công khai làm tên/email chủ sở hữu, cùng giới hạn thời lượng nguồn. Cả tên và email đều có trong feed được xuất bản.
 2. Mở **Show**, tạo show và điền thông tin cùng ảnh bìa.
 3. Mở **Tạo tập**, dán URL YouTube có quyền sử dụng, chọn show và bản audio sau khi preview.
 4. Nhấn **Tạo tập**, theo dõi hàng đợi và nghe thử khi tập **Sẵn sàng**.
-5. Trong **Cài đặt → Chia sẻ ra Internet**, chọn thẻ **Qua tunnel** hoặc **Qua IP nhà** và bật chia sẻ. Chờ có địa chỉ công khai hợp lệ, rồi vào show → **Feed RSS**, hoàn tất checklist, bật feed và phát hành tập trước khi tiếp tục.
-6. Sao chép toàn bộ URL feed để theo dõi bằng URL trong app podcast. Feed dùng IP không dành để gửi lên thư mục Apple Podcasts; khả năng phát trên Apple Podcasts chưa được kiểm chứng.
+5. Trong **Cài đặt → Chia sẻ ra Internet**, chọn **Bật tunnel** và xác nhận cảnh báo, hoặc chọn **Bật chia sẻ qua IP nhà**. Dùng **Tải lại trạng thái** cho đến khi dải trạng thái ghi **Đang chia sẻ qua tunnel** hoặc **Đang chia sẻ qua IP nhà**. Sau đó vào show → **Feed RSS**, hoàn tất checklist, bật feed và phát hành tập.
+6. Trong **Feed RSS**, bấm **Sao chép liên kết** (không dùng nút **Sao chép** trên màn hình chia sẻ) để theo dõi URL feed trong app podcast. Feed dùng IP không dành để gửi lên thư mục Apple Podcasts; khả năng phát trên Apple Podcasts chưa được kiểm chứng.
 
-Dải trạng thái cho biết tình trạng kết nối. Chỉ một cách chia sẻ được bật tại một thời điểm.
+**Với v0.4.0:** màn hình cũ chưa có thẻ và dải trạng thái. Trong phần tunnel bấm **Bật tunnel** và xác nhận; tải lại trang bằng trình duyệt đến khi thấy **Đã kết nối**. Với IP nhà, trong phần **IP trực tiếp** bấm **Bật**, dùng **Tải lại trạng thái** đến khi **Truy cập từ Internet** báo **Đã xác minh từ Internet**. Địa chỉ IP xuất hiện chưa có nghĩa là đã xác minh. Sau đó tiếp tục với **Feed RSS** như trên. Chỉ một cách chia sẻ được bật tại một thời điểm.
 
 | | Qua tunnel | Qua IP nhà |
 |---|---|---|

@@ -42,8 +42,8 @@ Screenshots from the real application.
 <a id="installation"></a>
 ## Download and install
 
-1. In [Releases](https://github.com/nguyentrichanhung/Tube2Pod/releases/latest), choose the ZIP for your computer: **Windows x64**, **Ubuntu 24.04 x64**, **Mac Apple Silicon** or **Mac Intel**. On a Mac, check the chip in the Apple menu → **About This Mac**.
-2. Extract the package, open the installer, then open **Tube2Pod** from your applications list.
+1. In [Releases](https://github.com/nguyentrichanhung/Tube2Pod/releases/latest), choose the installer for your computer under **Assets**: **Windows x64**, **Ubuntu 24.04 x64**, **Mac Apple Silicon** or **Mac Intel**. On a Mac, check the chip in the Apple menu → **About This Mac**.
+2. Open the downloaded installer directly (Windows `.exe`, Ubuntu `.deb`, or macOS `.pkg`); no extraction is needed. After installation, open **Tube2Pod** from your applications list.
 3. Connect to the Internet and select **Cài đặt** (Install) to download the tools on first setup. When ready, select **Mở Tube2Pod** (Open Tube2Pod).
 
 The Windows and macOS packages are unsigned; see the [Windows](docs/install/windows.md) or [macOS](docs/install/macos.md) instructions if your system blocks the installer.
@@ -58,14 +58,14 @@ A two-minute walkthrough (Vietnamese narration and subtitles): install, create a
 <a id="usage"></a>
 ## Create and share a podcast
 
-1. Open **Settings / Cài đặt**, enter the owner's name and email and the source duration limit.
+1. Open **Settings / Cài đặt**, enter a podcast name and an email address you are comfortable sharing as the owner's name and email, plus the source duration limit. Both the name and email are included in the published feed.
 2. Open **Show**, create a show and fill in its details and artwork.
 3. Open **Create episode / Tạo tập**, paste a YouTube URL you have permission to use, select a show and choose an audio track after previewing.
 4. Select **Tạo tập**, watch the queue and preview the episode when it is **Ready / Sẵn sàng**.
-5. Under **Cài đặt → Chia sẻ ra Internet** (Settings → Share on the Internet), choose **Qua tunnel** (via tunnel) or **Qua IP nhà** (via home IP) and enable sharing. Wait for a valid public address, then open the show's **Feed RSS**, complete the checklist, enable the feed and publish the episode before continuing.
-6. Copy the complete feed URL to follow it by URL in a podcast app. IP feeds are not for submission to the Apple Podcasts directory; playback in Apple Podcasts has not been verified.
+5. Under **Cài đặt → Chia sẻ ra Internet** (Settings → Share on the Internet), select **Bật tunnel** (Enable tunnel) and confirm the warning, or select **Bật chia sẻ qua IP nhà** (Enable home IP sharing). Use **Tải lại trạng thái** (Reload status) until the status bar reads **Đang chia sẻ qua tunnel** (Sharing through tunnel) or **Đang chia sẻ qua IP nhà** (Sharing through home IP). Then open the show's **Feed RSS**, complete the checklist, enable the feed and publish the episode.
+6. In **Feed RSS**, select **Sao chép liên kết** (Copy link), not **Sao chép** on the sharing screen, to follow the feed URL in a podcast app. IP feeds are not for submission to the Apple Podcasts directory; playback in Apple Podcasts has not been verified.
 
-The status bar shows the connection state. Only one sharing method can be active at a time.
+**For v0.4.0:** the older screen has no cards or status bar. In the tunnel section select **Bật tunnel** and confirm; reload the page in your browser until it says **Đã kết nối** (Connected). For home IP, select **Bật** (Enable) under **IP trực tiếp** (Direct IP), then use **Tải lại trạng thái** until **Truy cập từ Internet** (Internet access) says **Đã xác minh từ Internet** (Verified from the Internet). An IP address appearing does not mean verification succeeded. Then continue with **Feed RSS** as above. Only one sharing method can be active at a time.
 
 | | Via tunnel | Via home IP |
 |---|---|---|

@@ -42,8 +42,8 @@ flowchart LR
 <a id="installation"></a>
 ## 下载与安装
 
-1. 在 [Releases](https://github.com/nguyentrichanhung/Tube2Pod/releases/latest) 中选择适合电脑的 ZIP 包：**Windows x64**、**Ubuntu 24.04 x64**、**Mac Apple Silicon** 或 **Mac Intel**。Mac 用户可从苹果菜单 → **关于本机**查看芯片类型。
-2. 解压安装包，打开安装程序，然后从应用列表打开 **Tube2Pod**。
+1. 在 [Releases](https://github.com/nguyentrichanhung/Tube2Pod/releases/latest) 中在 **Assets**（资源）中选择适合电脑的安装程序：**Windows x64**、**Ubuntu 24.04 x64**、**Mac Apple Silicon** 或 **Mac Intel**。Mac 用户可从苹果菜单 → **关于本机**查看芯片类型。
+2. 直接打开下载的安装程序（Windows `.exe`、Ubuntu `.deb` 或 macOS `.pkg`），无需解压；安装后从应用列表打开 **Tube2Pod**。
 3. 连接互联网，点击 **Cài đặt**（安装）以在首次设置时下载工具。准备就绪后点击 **Mở Tube2Pod**（打开 Tube2Pod）。
 
 Windows 和 macOS 安装包没有开发者签名；如果系统阻止安装，请参阅 [Windows](docs/install/windows.md) 或 [macOS](docs/install/macos.md) 说明。
@@ -58,14 +58,14 @@ Windows 和 macOS 安装包没有开发者签名；如果系统阻止安装，�
 <a id="usage"></a>
 ## 创建和分享播客
 
-1. 打开 **设置 / Cài đặt**，填写所有者姓名、邮箱及源视频时长限制。
+1. 打开 **设置 / Cài đặt**，将愿意公开的播客名称和邮箱填写为所有者姓名和邮箱，并设置源视频时长限制。姓名和邮箱都会包含在发布的订阅源中。
 2. 打开 **Show**，创建节目并填写信息和封面。
 3. 打开 **创建单集 / Tạo tập**，粘贴有权使用的 YouTube URL，选择节目，预览后选择音轨。
 4. 点击 **Tạo tập**，查看队列；单集 **就绪 / Sẵn sàng** 后试听。
-5. 在 **Cài đặt → Chia sẻ ra Internet**（设置 → 分享到互联网）中选择 **Qua tunnel**（通过 tunnel）或 **Qua IP nhà**（通过家庭 IP）并启用分享。等待有效的公开地址，然后打开节目的 **Feed RSS**，完成检查清单、启用订阅源并发布单集，再继续下一步。
-6. 复制完整的订阅源 URL，在播客应用中通过 URL 关注。IP 订阅源不用于提交到 Apple Podcasts 目录；尚未验证在 Apple Podcasts 中的播放。
+5. 在 **Cài đặt → Chia sẻ ra Internet**（设置 → 分享到互联网）中点击 **Bật tunnel**（启用 tunnel）并确认警告，或点击 **Bật chia sẻ qua IP nhà**（启用家庭 IP 分享）。使用 **Tải lại trạng thái**（重新加载状态），直到状态栏显示 **Đang chia sẻ qua tunnel**（正在通过 tunnel 分享）或 **Đang chia sẻ qua IP nhà**（正在通过家庭 IP 分享）。然后打开节目的 **Feed RSS**，完成检查清单、启用订阅源并发布单集。
+6. 在 **Feed RSS** 中点击 **Sao chép liên kết**（复制链接），不要使用分享页面的 **Sao chép**（复制）按钮，然后在播客应用中通过该订阅源 URL 关注。IP 订阅源不用于提交到 Apple Podcasts 目录；尚未验证在 Apple Podcasts 中的播放。
 
-状态栏显示连接状态。同一时间只能启用一种分享方式。
+**v0.4.0 用户：**旧页面没有卡片和状态栏。在 tunnel 部分点击 **Bật tunnel** 并确认；在浏览器中重新加载页面，直到显示 **Đã kết nối**（已连接）。使用家庭 IP 时，在 **IP trực tiếp**（直接 IP）部分点击 **Bật**（启用），再使用 **Tải lại trạng thái**，直到 **Truy cập từ Internet**（互联网访问）显示 **Đã xác minh từ Internet**（已从互联网验证）。IP 地址出现并不代表验证成功。之后按上述步骤使用 **Feed RSS**。同一时间只能启用一种分享方式。
 
 | | 通过 tunnel | 通过家庭 IP |
 |---|---|---|
