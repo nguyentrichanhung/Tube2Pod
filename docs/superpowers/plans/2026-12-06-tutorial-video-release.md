@@ -28,7 +28,7 @@ cho từng đoạn. Một script shell ghép ảnh + tiếng + phụ đề bằn
 ## Review Focus
 
 1. OmniVoice đọc sai "Tube2Pod", "RSS", "YouTube", "tunnel", "MP3", "Apple Podcasts" → mỗi đoạn có trường `say` viết theo cách đọc; kiểm tra bằng nghe/ASR (Task 3).
-2. Lời đọc dài hơn hình hoặc ngược lại → hình mỗi đoạn được kéo đúng bằng độ dài WAV cộng 0,4 giây nghỉ; phụ đề lấy cùng mốc thời gian (Task 3 self-check).
+2. Lời đọc dài hơn hình hoặc ngược lại → hình mỗi đoạn được kéo đúng bằng độ dài WAV cộng 1,2 giây nghỉ; phụ đề lấy cùng mốc thời gian (Task 3 self-check).
 3. Ảnh chụp lộ thông tin riêng (URL feed có token, IP LAN, đường dẫn home) → rà từng ảnh trước khi ghép (Task 2).
 4. GPU đang bận (máy dùng chung) → script tạo giọng chạy tuần tự, có thể chạy lại từng đoạn, bỏ qua đoạn đã có WAV.
 5. Video phát được trên trình phát phổ biến → `+faststart`, `yuv420p`; kiểm tra bằng `ffprobe` và mở thử trong Chrome.
@@ -46,9 +46,9 @@ cho từng đoạn. Một script shell ghép ảnh + tiếng + phụ đề bằn
 - Produces: `script.vi.json` = mảng `{ "id": "01-intro", "text": "<phụ đề>", "say": "<chữ đưa cho TTS, mặc định = text>", "shots": ["01-intro.png", …] }`.
   `tts.py --script docs/video/script.vi.json --out /tmp/t2p-video/voice [--only ID] [--force]` ghi `<id>.wav` (24 kHz mono) và `durations.json` `{id: seconds}`.
 
-Kịch bản (8–10 đoạn, tổng ~350–450 từ, theo spec §7): giới thiệu Tube2Pod và sơ đồ đi từ YouTube tới điện thoại → tải đúng gói, cài, bấm Cài đặt tải công cụ → nhập chủ sở hữu, tạo show → dán link YouTube, tạo tập, chờ Sẵn sàng, nghe thử → Chia sẻ ra Internet, bật tunnel, sao chép địa chỉ → bật feed RSS, sao chép link, theo dõi trong app podcast → lưu ý địa chỉ tunnel có thể đổi, máy phải luôn bật → kết.
+Kịch bản (13 đoạn, tổng ~450–600 từ, theo spec §7): giới thiệu Tube2Pod và sơ đồ đi từ YouTube tới điện thoại → tải đúng gói, cài, bấm Cài đặt tải công cụ → nhập chủ sở hữu, tạo show → dán link YouTube, tạo tập, chờ Sẵn sàng, nghe thử → Chia sẻ ra Internet, bật tunnel, sao chép địa chỉ → bật feed RSS, sao chép link, theo dõi trong app podcast → lưu ý địa chỉ tunnel có thể đổi, máy phải luôn bật → kết.
 
-- [ ] **Step 1: Viết test tự kiểm** trong `tts.py` (hàm `validate_script(items) -> None` chạy khi gọi `--check`): id duy nhất, khớp `^\d{2}-[a-z-]+$`; `text` không rỗng; mỗi `shots` không rỗng; tổng số chữ của `say` 300–500.
+- [ ] **Step 1: Viết test tự kiểm** trong `tts.py` (hàm `validate_script(items) -> None` chạy khi gọi `--check`): id duy nhất, khớp `^\d{2}-[a-z-]+$`; `text` không rỗng; mỗi `shots` không rỗng; tổng số chữ của `say` 300–650.
 - [ ] **Step 2: Chạy** `/home/workspace/omnivoice/.venv/bin/python docs/video/tts.py --check --script docs/video/script.vi.json` → lỗi khi chưa có kịch bản.
 - [ ] **Step 3: Viết** `script.vi.json` và phần tạo giọng của `tts.py`: thêm `/home/workspace/omnivoice` vào `sys.path`, `from epub_to_audio import REF_TEXT`, dựng `VoiceProfile` như `make_voice_profile` (đo `measure_reference`), `OmnivoiceEngine().load()`, `make_voice`, `generate([say], voice, presets["balanced"])` với preset từ `engine.presets.load_presets`; ghi WAV bằng `soundfile`; bỏ qua đoạn đã có file trừ khi `--force`.
 - [ ] **Step 4: Chạy** `--check` → OK; rồi tạo giọng cho đoạn đầu `--only 01-intro`, nghe thử file. Sau đó chạy toàn bộ; `durations.json` có đủ id, tổng 110–170 giây.
@@ -74,7 +74,7 @@ Kịch bản (8–10 đoạn, tổng ~350–450 từ, theo spec §7): giới thi
 - Consumes: `script.vi.json`, `/tmp/t2p-video/voice/<id>.wav`, `durations.json`, `/tmp/t2p-video/shots/*.png`, vùng che trong `capture.md`.
 - Produces: `/tmp/t2p-video/Huong-dan-Tube2Pod.mp4`, `/tmp/t2p-video/Huong-dan-Tube2Pod.srt`.
 
-- [ ] **Step 1: Viết** `build.sh`: với mỗi đoạn, thời lượng = `durations[id] + 0.4`; chia đều cho các ảnh trong `shots`, mỗi ảnh fade 0,3 giây; nối đoạn; ghép audio (WAV nối + 0,4 giây lặng sau mỗi đoạn, chuẩn hoá `loudnorm=I=-16`); tạo SRT từ `text` với mốc cộng dồn; mux `-c:v libx264 -pix_fmt yuv420p -r 30 -c:a aac -b:a 128k -c:s mov_text -metadata:s:s:0 language=vie -movflags +faststart`. Cuối script tự kiểm: `ffprobe` thấy đủ ba luồng h264/aac/mov_text, độ dài trong 120–180 giây, độ lệch giữa độ dài video và tổng `durations + 0.4×n` < 0,5 giây; sai thì `exit 1`.
+- [ ] **Step 1: Viết** `build.sh`: với mỗi đoạn, thời lượng = `durations[id] + 1.2`; chia đều cho các ảnh trong `shots`, mỗi ảnh fade 0,3 giây; nối đoạn; ghép audio (WAV nối + 1,2 giây lặng sau mỗi đoạn, chuẩn hoá `loudnorm=I=-16`); tạo SRT từ `text` với mốc cộng dồn; mux `-c:v libx264 -pix_fmt yuv420p -r 30 -c:a aac -b:a 128k -c:s mov_text -metadata:s:s:0 language=vie -movflags +faststart`. Cuối script tự kiểm: `ffprobe` thấy đủ ba luồng h264/aac/mov_text, độ dài trong 120–180 giây, độ lệch giữa độ dài video và tổng `durations + 1.2×n` < 0,5 giây; sai thì `exit 1`.
 - [ ] **Step 2: Chạy** `bash docs/video/build.sh` → tự kiểm PASS.
 - [ ] **Step 3: Kiểm tra phát âm**: chép lời bằng faster-whisper trong venv omnivoice (`WhisperModel("small", device="cpu")`, language `vi`) trên từng WAV, so với `text`; đoạn nào lệch tên riêng/từ khoá thì sửa `say`, chạy lại `tts.py --only <id> --force` và `build.sh`. Nghe lại toàn bộ một lượt.
 - [ ] **Step 4: Xem lại** video trong Chrome (mở file qua MCP), tua qua từng đoạn: hình khớp lời, phụ đề hiện, không lộ dữ liệu riêng.

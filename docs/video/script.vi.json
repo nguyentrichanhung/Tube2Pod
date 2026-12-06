@@ -1,0 +1,80 @@
+[
+  {
+    "id": "01-intro",
+    "text": "Xin chào! Đây là hướng dẫn dùng Tube2Pod. Tube2Pod biến video YouTube thành podcast, lưu ngay trên máy tính nhà bạn.",
+    "say": "Xin chào! Đây là hướng dẫn dùng Tiu tu pót. Tiu tu pót biến video Diu túp thành pót cát, lưu ngay trên máy tính nhà bạn.",
+    "shots": ["01-banner.png"]
+  },
+  {
+    "id": "02-how",
+    "text": "Cách hoạt động rất đơn giản: máy nhà bạn lấy âm thanh từ video, làm thành file MP3 và tạo một đường link feed. Người nghe chỉ cần theo dõi link đó trong ứng dụng podcast trên điện thoại.",
+    "say": "Cách hoạt động rất đơn giản: máy nhà bạn lấy âm thanh từ video, làm thành tệp em pê ba, và tạo một đường link phít. Người nghe chỉ cần theo dõi link đó trong ứng dụng pót cát trên điện thoại.",
+    "shots": ["02-diagram.png"]
+  },
+  {
+    "id": "03-install",
+    "text": "Đầu tiên, vào trang tải về của Tube2Pod trên GitHub, chọn gói đúng cho máy của bạn: Windows, Ubuntu, hay Mac. Mở bộ cài rồi mở Tube2Pod. Lần đầu, bấm Cài đặt để tải công cụ, chờ báo sẵn sàng, rồi bấm Mở Tube2Pod.",
+    "say": "Đầu tiên, vào trang tải về của Tiu tu pót trên Ghít hấp, chọn gói đúng cho máy của bạn: Uyn đâu, U bun tu, hay Mác. Mở bộ cài rồi mở Tiu tu pót. Lần đầu, bấm Cài đặt để tải công cụ, chờ báo sẵn sàng, rồi bấm Mở Tiu tu pót.",
+    "shots": ["03-releases.png", "03-setup.png"]
+  },
+  {
+    "id": "04-settings",
+    "text": "Trong trang Cài đặt, nhập tên và email của chủ sở hữu podcast, rồi bấm Lưu cài đặt.",
+    "say": "Trong trang Cài đặt, nhập tên và i meo của chủ sở hữu pót cát, rồi bấm Lưu cài đặt.",
+    "shots": ["04-settings.png"]
+  },
+  {
+    "id": "05-show",
+    "text": "Tiếp theo, mở mục Show và tạo một show mới. Điền mô tả, ngôn ngữ, danh mục, và kiểm tra ảnh bìa.",
+    "say": "Tiếp theo, mở mục Sô và tạo một sô mới. Điền mô tả, ngôn ngữ, danh mục, và kiểm tra ảnh bìa.",
+    "shots": ["05-shows.png", "05-show-detail.png"]
+  },
+  {
+    "id": "06-episode",
+    "text": "Để tạo tập, dán link YouTube mà bạn có quyền sử dụng, chọn show, chờ xem trước rồi bấm Tạo tập. Khi tập báo Sẵn sàng, mở ra để nghe thử.",
+    "say": "Để tạo tập, dán link Diu túp mà bạn có quyền sử dụng, chọn sô, chờ xem trước, rồi bấm Tạo tập. Khi tập báo Sẵn sàng, mở ra để nghe thử.",
+    "shots": ["06-studio.png", "06-episode.png"]
+  },
+  {
+    "id": "07-sharing",
+    "text": "Để người nghe ở xa cũng nghe được, vào Cài đặt, chọn Chia sẻ ra Internet. Cách dễ nhất là Qua tunnel, không cần chỉnh router. Bấm Bật tunnel, chờ các bước hoàn tất, rồi sao chép địa chỉ công khai.",
+    "say": "Để người nghe ở xa cũng nghe được, vào Cài đặt, chọn Chia sẻ ra In tơ nét. Cách dễ nhất là Qua tăn nồ, không cần chỉnh rao tơ. Bấm Bật tăn nồ, chờ các bước hoàn tất, rồi sao chép địa chỉ công khai.",
+    "shots": ["07-sharing-off.png", "07-sharing-on.png"]
+  },
+  {
+    "id": "08-choose",
+    "text": "Nếu router nhà bạn hỗ trợ mở cổng, bạn có thể chọn Qua IP nhà. Địa chỉ ổn định hơn và nội dung không đi qua bên thứ ba. Mỗi lúc chỉ bật được một cách.",
+    "say": "Nếu rao tơ nhà bạn hỗ trợ mở cổng, bạn có thể chọn Qua ai pi nhà. Địa chỉ ổn định hơn, và nội dung không đi qua bên thứ ba. Mỗi lúc chỉ bật được một cách.",
+    "shots": ["08-sharing-ip.png"]
+  },
+  {
+    "id": "09-feed",
+    "text": "Bây giờ, mở show và vào Feed RSS. Hoàn tất danh sách kiểm tra, bấm Bật feed và phát hành các tập. Sao chép link feed và theo dõi nó trong ứng dụng podcast.",
+    "say": "Bây giờ, mở sô, và vào mục phít. Hoàn tất danh sách kiểm tra, bấm Bật phít, và phát hành các tập. Sao chép link phít, và theo dõi nó trong ứng dụng pót cát.",
+    "shots": ["09-feed.png"]
+  },
+  {
+    "id": "10-phone",
+    "text": "Nếu bạn dùng app Tube2Pod trên điện thoại, hãy ghép cặp khi điện thoại và máy tính dùng chung Wi-Fi: vào Kết nối, tạo mã ghép cặp và quét mã QR. App sẽ báo cho bạn khi địa chỉ feed thay đổi.",
+    "say": "Nếu bạn dùng áp Tiu tu pót trên điện thoại, hãy ghép cặp khi điện thoại và máy tính dùng chung oai phai: vào Kết nối, tạo mã ghép cặp, và quét mã kiu a. Áp sẽ báo cho bạn khi địa chỉ phít thay đổi.",
+    "shots": ["10-connection.png"]
+  },
+  {
+    "id": "11-notes",
+    "text": "Lưu ý: máy nhà phải luôn bật thì người nghe mới tải được tập. Địa chỉ tunnel có thể đổi khi máy khởi động lại; khi đó bạn cần theo dõi lại feed mới.",
+    "say": "Lưu ý: máy nhà phải luôn bật, thì người nghe mới tải được tập. Địa chỉ tăn nồ có thể đổi khi máy khởi động lại; khi đó bạn cần theo dõi lại phít mới.",
+    "shots": ["11-library.png"]
+  },
+  {
+    "id": "12-trouble",
+    "text": "Nếu chia sẻ gặp lỗi, dải trạng thái ở đầu trang Chia sẻ ra Internet sẽ đổi màu và cho biết lý do. Xem thêm mục Hoạt động gần đây ở cuối trang để biết chuyện gì đã xảy ra.",
+    "say": "Nếu chia sẻ gặp lỗi, dải trạng thái ở đầu trang Chia sẻ ra In tơ nét sẽ đổi màu, và cho biết lý do. Xem thêm mục Hoạt động gần đây, ở cuối trang, để biết chuyện gì đã xảy ra.",
+    "shots": ["12-activity.png"]
+  },
+  {
+    "id": "13-outro",
+    "text": "Vậy là xong! Chúc bạn có những tập podcast thật hay cùng Tube2Pod.",
+    "say": "Vậy là xong! Chúc bạn có những tập pót cát thật hay, cùng Tiu tu pót.",
+    "shots": ["01-banner.png"]
+  }
+]
