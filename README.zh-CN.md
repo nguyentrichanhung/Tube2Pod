@@ -53,7 +53,7 @@ Windows 和 macOS 安装包没有开发者签名；如果系统阻止安装，�
 <a id="video"></a>
 ## 视频教程
 
-[观看 Tube2Pod 视频教程](https://github.com/nguyentrichanhung/Tube2Pod/releases/latest/download/Huong-dan-Tube2Pod.mp4)。
+约两分钟的分步演示（越南语旁白和字幕）：安装、创建节目和单集、通过隧道分享，并在手机上订阅 feed。[观看 Tube2Pod 视频教程](https://github.com/nguyentrichanhung/Tube2Pod/releases/latest/download/Huong-dan-Tube2Pod.mp4)。
 
 <a id="usage"></a>
 ## 创建和分享播客

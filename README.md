@@ -53,7 +53,7 @@ Các gói Windows và macOS chưa có chữ ký nhà phát hành; xem hướng d
 <a id="video"></a>
 ## Video hướng dẫn
 
-[Xem video hướng dẫn Tube2Pod](https://github.com/nguyentrichanhung/Tube2Pod/releases/latest/download/Huong-dan-Tube2Pod.mp4).
+Video tiếng Việt khoảng 2 phút đi qua từng bước: cài đặt, tạo show, tạo tập, chia sẻ qua tunnel và theo dõi feed trên điện thoại. [Xem video hướng dẫn Tube2Pod](https://github.com/nguyentrichanhung/Tube2Pod/releases/latest/download/Huong-dan-Tube2Pod.mp4).
 
 <a id="usage"></a>
 ## Tạo và chia sẻ podcast

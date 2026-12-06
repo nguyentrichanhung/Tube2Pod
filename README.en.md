@@ -53,7 +53,7 @@ The Windows and macOS packages are unsigned; see the [Windows](docs/install/wind
 <a id="video"></a>
 ## Video tutorial
 
-[Watch the Tube2Pod tutorial](https://github.com/nguyentrichanhung/Tube2Pod/releases/latest/download/Huong-dan-Tube2Pod.mp4).
+A two-minute walkthrough (Vietnamese narration and subtitles): install, create a show and an episode, share through the tunnel and follow the feed on a phone. [Watch the Tube2Pod tutorial](https://github.com/nguyentrichanhung/Tube2Pod/releases/latest/download/Huong-dan-Tube2Pod.mp4).
 
 <a id="usage"></a>
 ## Create and share a podcast
